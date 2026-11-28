@@ -295,6 +295,79 @@
     };
   }
 
+  function ttkbAllCourses() {
+    const seen = new Map();
+    for (const a of TTKB_AREAS) {
+      for (const c of (a.courses || [])) {
+        const nc = ttkbNorm(c);
+        if (nc && !seen.has(nc)) seen.set(nc, c);
+      }
+    }
+    const specialLabels = [
+      'Rehberlik ve Yönlendirme', 'Proje Tasarımı ve Uygulamaları', 'Satranç',
+      'Zekâ Oyunları', 'Adabı Muaşeret', 'Görgü Kuralları ve Nezaket',
+      'Okul Temelli Sosyal Sorumluluk Çalışmaları', 'Drama', 'Türk İslam Sanatları',
+      'Oyun ve Oyun Etkinlikleri', 'Geleneksel Sanatlar', 'Şehrimiz',
+      'Sağlık Bilgisi ve Trafik Kültürü', 'Halk Oyunları', 'Fütüvvet', 'Ahilik Kültürü'
+    ];
+    for (const c of specialLabels) {
+      const nc = ttkbNorm(c);
+      if (nc && !seen.has(nc)) seen.set(nc, c);
+    }
+    return [...seen.values()].sort((a, b) => a.localeCompare(b, 'tr'));
+  }
+
+  /**
+   * Belirli bir dersi okulunuzdaki hangi öğretmenlerin okutabileceğini
+   * (Ana branş / TTKB 9 Sayılı Karar aylık karşılığı / Elle tanımlı / TTKB sertifikalı / Diğer)
+   * gruplayarak döndürür.
+   */
+  function ttkbTeachersForCourse(S, courseName, subjKey, defaultBranch) {
+    const teachers = (S && Array.isArray(S.teachers)) ? S.teachers : [];
+    const subjs = (S && S.subjects) || {};
+    const defBr = defaultBranch || (subjKey && subjs[subjKey] ? subjs[subjKey][2] : '');
+    const cInfo = ttkbEligibleAreasForCourse(courseName);
+    const primary = [];
+    const ttkb = [];
+    const extra = [];
+    const cert = [];
+    const other = [];
+    const isRehb = defBr === (EP.REHB || 'Sınıf rehber öğretmeni');
+
+    for (const t of teachers) {
+      if (isRehb || (defBr && t.branch === defBr)) {
+        primary.push({ teacher: t, reason: isRehb ? 'Rehberlik (tüm öğretmenler)' : 'Ana branşı (' + t.branch + ')' });
+        continue;
+      }
+      const chk = ttkbCheckCourse(t.branch, courseName, defBr);
+      if (chk && chk.eligible && (chk.kind === 'ttkb' || chk.kind === 'direct')) {
+        ttkb.push({ teacher: t, areaNo: chk.areaNo, areaName: chk.areaName, matchedCourse: chk.matchedCourse, reason: chk.reason, note: chk.note || '' });
+        continue;
+      }
+      if (subjKey && Array.isArray(t.extra) && t.extra.includes(subjKey)) {
+        extra.push({ teacher: t, reason: 'Öğretmen profilinde branş dışı olarak tanımlı' });
+        continue;
+      }
+      if (chk && chk.eligible && (chk.kind === 'all_cert' || chk.kind === 'all_any')) {
+        cert.push({ teacher: t, kind: chk.kind, reason: chk.reason, note: chk.note || '' });
+        continue;
+      }
+      other.push({ teacher: t, reason: chk ? chk.reason : '' });
+    }
+    return {
+      courseName,
+      subjKey: subjKey || '',
+      defaultBranch: defBr,
+      areas: cInfo.areas,
+      special: cInfo.special,
+      primary,
+      ttkb,
+      extra,
+      cert,
+      other
+    };
+  }
+
   Object.assign(EP, {
     TTKB_META,
     TTKB_AREAS,
@@ -303,6 +376,8 @@
     ttkbAreasForBranch,
     ttkbCoursesForBranch,
     ttkbEligibleAreasForCourse,
-    ttkbCheckCourse
+    ttkbCheckCourse,
+    ttkbAllCourses,
+    ttkbTeachersForCourse
   });
 })(typeof window !== 'undefined' ? window : globalThis);

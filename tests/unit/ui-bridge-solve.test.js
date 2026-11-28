@@ -591,4 +591,11 @@ test('TTKB 9 Sayılı Karar monthly-salary course matching, smart auto-assign & 
   const info = EP.ttkbInfoFor(S, S.teachers[1], cardMuzik.subj);
   assert.equal(info.eligible, false);
   assert.ok(info.suggestedAreas.some(a => /Müzik/i.test(a)));
+
+  // 5. Reverse lookup: Course -> eligible teachers & official TTKB areas
+  assert.ok(EP.ttkbAllCourses().length >= 250, 'Expected full deduplicated TTKB course catalog');
+  const revMedya = EP.ttkbTeachersForCourse(S, 'Medya Okuryazarlığı', kMedya, 'Türkçe');
+  assert.ok(revMedya.areas.length >= 3, 'Medya Okuryazarlığı must list multiple official TTKB areas');
+  assert.ok(revMedya.ttkb.some(x => x.teacher.id === 'tBil'), 'Reverse lookup must find Bilişim teacher for Medya Okuryazarlığı');
+  assert.ok(revMedya.other.some(x => x.teacher.id === 'tMat'), 'Matematik teacher must appear in other (non-blocking)');
 });

@@ -1128,25 +1128,168 @@
       <div class="card" style="margin-bottom:12px"><h2>Yeni ders ekle</h2><div class="fields" style="margin-top:10px">
         <label class="f">Ders adı<input id="nsN" placeholder="ör. Matematik Etüdü"></label><label class="f">Kısa ad<input id="nsS" placeholder="otomatik"></label><label class="f">Branş<input id="nsB" list="brlist" placeholder="ör. Matematik"></label></div>
         <button class="btn pri" data-act="subjAdd" style="margin-top:12px">Dersi ekle</button></div>
-      <div class="card scroll"><table class="tbl"><thead><tr><th>Ders adı</th><th>Kısa ad</th><th>Branş</th><th class="n">Kart</th><th></th></tr></thead><tbody>${keys.map(k => `<tr>
-        <td><input data-subj="${k}" data-i="0" value="${esc(SN(k))}" style="min-width:220px"></td>
-        <td><input data-subj="${k}" data-i="1" value="${esc(SS(k))}" style="width:90px"></td>
-        <td><input data-subj="${k}" data-i="2" value="${esc(SB(k))}" list="brlist" style="min-width:190px"></td>
+      <div class="card scroll"><table class="tbl"><thead><tr><th>Ders adı</th><th>Kısa ad</th><th>Branş</th><th>Okutabilecekler</th><th class="n">Kart</th><th></th></tr></thead><tbody>${keys.map(k => {
+        const res = typeof EP.ttkbTeachersForCourse === 'function' ? EP.ttkbTeachersForCourse(S, SN(k), k, SB(k)) : null;
+        const okCnt = res ? (res.primary.length + res.ttkb.length + res.extra.length) : 0;
+        const areaCnt = res ? res.areas.length : 0;
+        return `<tr>
+        <td><input data-subj="${k}" data-i="0" value="${esc(SN(k))}" style="min-width:210px"></td>
+        <td><input data-subj="${k}" data-i="1" value="${esc(SS(k))}" style="width:84px"></td>
+        <td><input data-subj="${k}" data-i="2" value="${esc(SB(k))}" list="brlist" style="min-width:175px"></td>
+        <td style="white-space:nowrap"><button class="btn sm ghost" data-act="ttkbOpenCourse" data-name="${esc(SN(k))}" data-subj="${esc(k)}" data-br="${esc(SB(k))}" title="Bu dersi okutabilecek öğretmenleri ve TTKB alanlarını gör">${okCnt} öğretmen · ${areaCnt || 1} alan →</button></td>
         <td class="n">${used[k] || 0}</td>
-        <td style="text-align:right"><button class="btn sm ghost" data-act="subjDel" data-id="${k}" ${used[k] ? 'disabled title="Kartlarda kullanılıyor"' : ''}>Sil</button></td></tr>`).join('')}</tbody></table></div>`;
+        <td style="text-align:right"><button class="btn sm ghost" data-act="subjDel" data-id="${k}" ${used[k] ? 'disabled title="Kartlarda kullanılıyor"' : ''}>Sil</button></td></tr>`;
+      }).join('')}</tbody></table></div>`;
+  }
+
+  function ttkbCourseLookupTab() {
+    if (typeof EP.ttkbTeachersForCourse !== 'function') {
+      return '<div class="empty">TTKB 9 Sayılı Karar modülü yüklenemedi.</div>';
+    }
+    const T = EP.typeOf(S);
+    const showAllTtkb = Boolean(S.ui.ttkbAllCourses);
+    const q = (S.ui.ttkbCourseQ || '').toLocaleLowerCase('tr').trim();
+    const L = EP.loads(S);
+
+    // Ders kataloğunu topla: Okuldaki dersler + (seçiliyse) tüm TTKB 9 Sayılı Karar dersleri
+    const byNorm = new Map();
+    const put = (name, subjKey, branch, source) => {
+      const nm = String(name || '').trim();
+      if (!nm) return;
+      const nk = EP.ttkbNorm(nm);
+      if (!nk) return;
+      const prev = byNorm.get(nk);
+      if (!prev) {
+        byNorm.set(nk, { name: nm, subjKey: subjKey || '', branch: branch || '', source });
+      } else {
+        if (!prev.subjKey && subjKey) prev.subjKey = subjKey;
+        if (!prev.branch && branch) prev.branch = branch;
+        if (source === 'school') prev.source = 'school';
+      }
+    };
+
+    for (const k of SK) put(SN(k), k, SB(k), 'school');
+    if (T) {
+      for (const r of T.z) put(r[0], EP.findSubj(S, r[0], false) || '', EP.branchOf(r[0], T.grades[0], S.school.type), 'catalog');
+      for (const r of T.pool) put(r[0], EP.findSubj(S, r[0], false) || '', EP.branchOf(r[0], T.poolGrades[0], S.school.type), 'catalog');
+    }
+    for (const x of (S.custom || [])) put(x.name, EP.findSubj(S, x.name, false) || '', x.branch || '', 'school');
+    if (showAllTtkb && typeof EP.ttkbAllCourses === 'function') {
+      for (const nm of EP.ttkbAllCourses()) put(nm, EP.findSubj(S, nm, false) || '', '', 'ttkb');
+    }
+
+    const courses = [...byNorm.values()].sort((a, b) => {
+      const as = a.source === 'school' ? 0 : a.source === 'catalog' ? 1 : 2;
+      const bs = b.source === 'school' ? 0 : b.source === 'catalog' ? 1 : 2;
+      return as - bs || a.name.localeCompare(b.name, 'tr');
+    });
+
+    const selectedName = S.ui.ttkbCourse || (courses[0] ? courses[0].name : '');
+    const cur = courses.find(c => c.name === selectedName) || courses[0] || null;
+    const detail = cur ? EP.ttkbTeachersForCourse(S, cur.name, cur.subjKey, cur.branch) : null;
+    const curCards = cur && cur.subjKey ? S.cards.filter(c => c.subj === cur.subjKey) : [];
+    const freeCards = curCards.filter(c => !c.teacherId);
+
+    const renderTeacherRow = (item, badgeHtml, subTxt) => {
+      const t = item.teacher;
+      const ld = L[t.id] || 0, op = EP.openOf(S, t).tot;
+      const cls = ld > op ? 'err' : ld === op && ld ? 'warn' : 'ok';
+      return `<div class="row" style="justify-content:space-between;background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:8px 11px;gap:8px">
+        <div style="min-width:0">
+          <div class="row" style="gap:6px">
+            <b>${esc(t.name)}</b>
+            <span class="small muted">· ${esc(t.branch || 'Branş yok')}</span>
+            ${badgeHtml}
+          </div>
+          ${subTxt ? `<div class="small muted" style="margin-top:2px">${esc(subTxt)}</div>` : ''}
+        </div>
+        <div class="row" style="gap:6px;flex-wrap:nowrap">
+          <span class="pill ${cls}">${ld}/${op} sa</span>
+          ${freeCards.length ? `<button class="btn sm pri" data-act="ttkbAssignFree" data-id="${freeCards[0].id}" data-t="${t.id}" title="${esc(cName(freeCards[0].classId))} şubesindeki boş derse ata">+ ${esc(cName(freeCards[0].classId))} Ata</button>` : ''}
+          <button class="btn sm ghost" data-act="goTAssign" data-id="${t.id}" title="Öğretmenin görevlendirmelerini aç">Görevler →</button>
+        </div>
+      </div>`;
+    };
+
+    const listHtml = courses.map(c => {
+      const res = EP.ttkbTeachersForCourse(S, c.name, c.subjKey, c.branch);
+      const okCnt = res.primary.length + res.ttkb.length + res.extra.length;
+      const searchStr = (c.name + ' ' + (c.branch || '') + ' ' + res.areas.map(a => a.area).join(' ')).toLocaleLowerCase('tr');
+      const isOn = cur && cur.name === c.name;
+      return `<div class="tl ttkb-citem ${isOn ? 'on' : ''}" data-act="ttkbPickCourse" data-name="${esc(c.name)}" data-q="${esc(searchStr)}" ${q && !searchStr.includes(q) ? 'style="display:none"' : ''}>
+        <div style="min-width:0">
+          <b style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.name)}</b>
+          <small>${esc(c.branch || (res.areas[0] ? res.areas[0].area : 'TTKB dersi'))}${res.areas.length > 1 ? ` · ${res.areas.length} alan` : ''}</small>
+        </div>
+        <span class="pill ${okCnt ? 'ok' : ''}">${okCnt} öğr</span>
+      </div>`;
+    }).join('');
+
+    return `<div class="board" style="grid-template-columns:300px minmax(0,1fr)">
+      <div>
+        <input id="ttkbCourseQ" value="${esc(S.ui.ttkbCourseQ || '')}" placeholder="Ders veya alan ara (${courses.length})…" style="width:100%;min-height:36px;margin-bottom:8px;font-size:13.5px">
+        <label class="row small" style="gap:6px;margin-bottom:8px;cursor:pointer"><input type="checkbox" data-ui="ttkbAllCourses" ${showAllTtkb ? 'checked' : ''}> Tüm TTKB 9 Sayılı Karar derslerini dahil et</label>
+        <div class="tlist">${listHtml || '<p class="small muted">Listelenecek ders yok.</p>'}</div>
+      </div>
+      ${cur && detail ? `<div class="card">
+        <div class="row" style="justify-content:space-between;align-items:flex-start;margin-bottom:12px;gap:10px">
+          <div>
+            <h2>${esc(cur.name)}</h2>
+            <p class="small muted" style="margin-top:3px">
+              Varsayılan branş: <b>${esc(cur.branch || (detail.areas[0] ? detail.areas[0].area : 'Belirtilmemiş'))}</b>
+              ${curCards.length ? ` · Okulda <b>${curCards.length} şubede</b> ders kartı var${freeCards.length ? ` (<span style="color:var(--err)">${freeCards.length} boşta</span>)` : ' (tümü atanmış)'}` : ' · Henüz sınıflara eklenmemiş'}
+            </p>
+          </div>
+          ${curCards.length ? `<button class="btn sm" data-act="goFix" data-go="assignments" data-id="">6. Görevlendirmeleri Aç →</button>` : ''}
+        </div>
+
+        <div class="ttkb-box">
+          <div class="row" style="justify-content:space-between;gap:8px">
+            <b style="font-size:13.5px;color:var(--info)">Resmî TTKB 9 Sayılı Karar — Bu Dersi Okutabilecek Alanlar</b>
+            <span class="tag" style="background:var(--paper);color:var(--info)">${detail.areas.length} resmî alan</span>
+          </div>
+          ${detail.areas.length
+            ? `<div class="ttkb-chips">${detail.areas.map(a => `<span class="ttkb-chip">Sıra ${a.no} · ${esc(a.area)}</span>`).join('')}</div>`
+            : '<p class="small muted" style="margin-top:6px">Bu ders adı için TTKB 9 Sayılı Karar çizelgesinde doğrudan alan eşleşmesi bulunmadı.</p>'}
+          ${detail.special ? `<p class="small" style="margin-top:8px;color:var(--info)"><b>Özel Kural:</b> ${esc(detail.special.note)}</p>` : ''}
+        </div>
+
+        <h3 style="margin:14px 0 8px">Okulunuzda Bu Dersi Okutabilecek Öğretmenler</h3>
+        ${!S.teachers.length
+          ? '<div class="empty">Henüz öğretmen eklenmemiş. 3. Öğretmenler menüsünden öğretmen ekledikçe burada otomatik listelenir.</div>'
+          : (detail.primary.length || detail.ttkb.length || detail.extra.length || detail.cert.length)
+            ? `<div class="diag" style="gap:8px">
+                ${detail.primary.map(it => renderTeacherRow(it, '<span class="tag" style="background:var(--okBg);color:var(--ok)">Ana Branş</span>', it.reason)).join('')}
+                ${detail.ttkb.map(it => renderTeacherRow(it, '<span class="tag" style="background:var(--infoBg);color:var(--info)">TTKB Aylık Karşılığı ✓</span>', `TTKB Sıra ${it.areaNo} (${it.areaName}) — "${it.matchedCourse}"`)).join('')}
+                ${detail.extra.map(it => renderTeacherRow(it, '<span class="tag" style="background:var(--warnBg);color:var(--warn)">Branş Dışı (Tanımlı)</span>', it.reason)).join('')}
+                ${detail.cert.map(it => renderTeacherRow(it, '<span class="tag" style="background:var(--infoBg);color:var(--info)">TTKB Sertifikalı / Tüm Alan</span>', it.reason)).join('')}
+              </div>`
+            : `<div class="msg warn" style="margin-top:6px"><span class="ic">!</span><div><b>Okulunuzda bu dersin ana branşına veya TTKB 9 Sayılı Karar alanlarına uyan öğretmen bulunamadı.</b><br><span class="small">Yukarıdaki resmî alanlardan bir öğretmen ekleyebilir veya 6. Ders Görevlendirmeleri ekranından istediğiniz öğretmene serbestçe atama yapabilirsiniz (son karar sizdedir).</span></div><span></span></div>`}
+
+        <p class="small muted" style="margin-top:12px">Not: Bu ekran <b>TTKB 9 Sayılı Karar</b> rehberliği sunar; isterseniz bu listede yer almayan bir öğretmeni de <b>6. Ders Görevlendirmeleri</b> ekranından dilediğiniz gibi atayabilirsiniz.</p>
+      </div>` : '<div class="empty">Görüntülenecek ders bulunamadı.</div>'}
+    </div>`;
   }
 
   function vHavuz() {
     const T = EP.typeOf(S), tab = S.ui.htab || 'z';
-    const tabs = `<div class="tabs" style="margin-bottom:14px;display:inline-flex">${[['z', 'Zorunlu dersler'], ['s', 'Seçmeli ders havuzu'], ['b', 'Ders blokları'], ['o', 'Okulun ders listesi']].map(x => `<button data-act="htab" data-v="${x[0]}" class="${tab === x[0] ? 'on' : ''}">${x[1]}</button>`).join('')}</div>`;
-    const head = H('Dersler ve Bloklar', T ? `${esc(T.ad)} haftalık ders çizelgesi ve blok yapısı. Kaynak: <a href="${T.src}" target="_blank" rel="noopener">${esc(T.kaynak)}</a>.` : 'Okul türü seçilmedi; Okul Ayarları adımından seçin veya kendi derslerinizi ekleyin.');
+    const tabs = `<div class="tabs" style="margin-bottom:14px;display:inline-flex">${[['z', 'Zorunlu dersler'], ['s', 'Seçmeli ders havuzu'], ['b', 'Ders blokları'], ['o', 'Okulun ders listesi'], ['t', 'Dersi Okutabilecekler (TTKB)']].map(x => `<button data-act="htab" data-v="${x[0]}" class="${tab === x[0] ? 'on' : ''}">${x[1]}</button>`).join('')}</div>`;
+    const head = H('Dersler ve Bloklar', T ? `${esc(T.ad)} haftalık ders çizelgesi, blok yapısı ve TTKB 9 Sayılı Karar ders-öğretmen eşleştirmesi. Kaynak: <a href="${T.src}" target="_blank" rel="noopener">${esc(T.kaynak)}</a>.` : 'Okul türü seçilmedi; Okul Ayarları adımından seçin veya kendi derslerinizi ekleyin.');
+    if (tab === 't') return head + tabs + ttkbCourseLookupTab();
     if (tab === 'o') return head + tabs + subjList();
     if (tab === 'b') return head + tabs + blocksTab();
     if (!T) return head + tabs + '<div class="empty">Bu sekme için Okul Ayarları ekranından okul türü seçin.</div>';
+    const ttkbLinkBtn = (name, br) => {
+      if (typeof EP.ttkbTeachersForCourse !== 'function') return '';
+      const k = EP.findSubj(S, name, false) || '';
+      const res = EP.ttkbTeachersForCourse(S, name, k, br);
+      const okCnt = res.primary.length + res.ttkb.length + res.extra.length;
+      return ` <button class="tlink small" style="font-weight:500;color:var(--info);margin-left:4px" data-act="ttkbOpenCourse" data-name="${esc(name)}" data-subj="${esc(k)}" data-br="${esc(br)}" title="Bu dersi okutabilecek öğretmenleri ve resmî TTKB alanlarını incele">(${okCnt} öğr)</button>`;
+    };
     if (tab === 'z') {
       const G = T.grades, zt = G.map((g, i) => T.z.reduce((a, r) => a + (r[0] === 'Serbest Etkinlikler' ? 0 : r[1][i]), 0));
       return head + tabs + `<div class="card scroll"><table class="tbl"><thead><tr><th>Zorunlu ders</th><th>Varsayılan branş</th>${G.map(g => `<th class="n">${EP.gradeLabel(g)}</th>`).join('')}</tr></thead><tbody>
-        ${T.z.map(r => { const fg = G.find((g, i) => r[1][i] > 0); return `<tr><td>${esc(r[0])}</td><td class="small muted">${esc(EP.branchOf(r[0], fg != null ? fg : G[0], S.school.type))}</td>${r[1].map(h => `<td class="n" style="color:${h ? 'inherit' : 'var(--line)'}">${h || '–'}</td>`).join('')}</tr>`; }).join('')}
+        ${T.z.map(r => { const fg = G.find((g, i) => r[1][i] > 0); const br = EP.branchOf(r[0], fg != null ? fg : G[0], S.school.type); return `<tr><td>${esc(r[0])}</td><td class="small muted">${esc(br)}${ttkbLinkBtn(r[0], br)}</td>${r[1].map(h => `<td class="n" style="color:${h ? 'inherit' : 'var(--line)'}">${h || '–'}</td>`).join('')}</tr>`; }).join('')}
         <tr><td><b>Zorunlu ders toplamı</b></td><td></td>${zt.map(v => `<td class="n"><b>${v}</b></td>`).join('')}</tr>
         <tr><td><b>Seçmeli ders saati</b></td><td></td>${T.sec.map(v => `<td class="n"><b>${v || '–'}</b></td>`).join('')}</tr>
         <tr><td><b>Toplam ders saati</b></td><td></td>${T.total.map(v => `<td class="n"><b>${v}</b></td>`).join('')}</tr></tbody></table></div>` + customList('zorunlu') + customForm('zorunlu');
@@ -1156,7 +1299,7 @@
       `<p class="small muted" style="margin-bottom:10px">Seçmeli saat sınırı: ${PG.map(g => `${EP.gradeLabel(g)} ${EP.secLimit(T, g)}`).join(', ')}.</p>` +
       T.groups.map(gk => {
         const rows = T.pool.filter(r => r[1] === gk); if (!rows.length) return '';
-        return `<div class="card scroll" style="margin-bottom:12px"><h3 style="margin-bottom:6px">${EP.GRP[gk]}</h3><table class="tbl"><thead><tr><th>Ders</th><th>Varsayılan branş</th>${PG.map(g => `<th class="n">${EP.gradeLabel(g)}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr><td>${esc(r[0])} <span class="muted">(${r[2]})</span></td><td class="small muted">${esc(EP.branchOf(r[0], PG[0], S.school.type))}</td>${r[3].split('|').map(o => `<td class="n" style="color:${o ? 'inherit' : 'var(--line)'}">${o ? o.split('/').join(' / ') : '–'}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+        return `<div class="card scroll" style="margin-bottom:12px"><h3 style="margin-bottom:6px">${EP.GRP[gk]}</h3><table class="tbl"><thead><tr><th>Ders</th><th>Varsayılan branş</th>${PG.map(g => `<th class="n">${EP.gradeLabel(g)}</th>`).join('')}</tr></thead><tbody>${rows.map(r => { const br = EP.branchOf(r[0], PG[0], S.school.type); return `<tr><td>${esc(r[0])} <span class="muted">(${r[2]})</span></td><td class="small muted">${esc(br)}${ttkbLinkBtn(r[0], br)}</td>${r[3].split('|').map(o => `<td class="n" style="color:${o ? 'inherit' : 'var(--line)'}">${o ? o.split('/').join(' / ') : '–'}</td>`).join('')}</tr>`; }).join('')}</tbody></table></div>`;
       }).join('') + customList('secmeli') + customForm('secmeli');
   }
 
@@ -3498,6 +3641,22 @@
       case 'stab': S.ui.stab = a.dataset.v; render(); break;
       case 'dtab': S.ui.dtab = a.dataset.v; render(); break;
       case 'htab': S.ui.htab = a.dataset.v; render(); break;
+      case 'ttkbPickCourse': S.ui.ttkbCourse = a.dataset.name || ''; save(); render(); break;
+      case 'ttkbOpenCourse':
+        S.ui.htab = 't';
+        S.ui.ttkbCourse = a.dataset.name || '';
+        save();
+        if (step !== 'subjects') go('subjects'); else render();
+        break;
+      case 'ttkbAssignFree': {
+        const c = S.cards.find(x => x.id === id), t = S.teachers.find(x => x.id === a.dataset.t);
+        if (!c || !t) break;
+        snap(); c.teacherId = t.id;
+        if (SB(c.subj) === EP.REHB) { const cl = S.classes.find(x => x.id === c.classId); if (cl) cl.rehber = t.id; }
+        const fb = ttkbFeedback(t, c);
+        commit();
+        toast(`${cName(c.classId)} ${SN(c.subj)} → ${t.name} üzerine atandı.` + fb);
+      } break;
       case 'rtab': S.ui.rtab = a.dataset.v; render(); break;
       case 'csel': S.ui.csel = id; render(); break;
       case 'applyP': { const T = EP.typeOf(S); if (T) { snap(); S.school.P = T.P; commit(); } } break;
@@ -4215,6 +4374,12 @@
       S.ui.tAssignQ = e.target.value;
       const q = e.target.value.toLocaleLowerCase('tr').trim();
       document.querySelectorAll('.tassign-item').forEach(r => { r.style.display = !q || r.dataset.q.includes(q) ? '' : 'none'; });
+      return;
+    }
+    if (e.target.id === 'ttkbCourseQ') {
+      S.ui.ttkbCourseQ = e.target.value;
+      const q = e.target.value.toLocaleLowerCase('tr').trim();
+      document.querySelectorAll('.ttkb-citem').forEach(r => { r.style.display = !q || r.dataset.q.includes(q) ? '' : 'none'; });
       return;
     }
     if (e.target.id === 'bQ') { const q = e.target.value.toLocaleLowerCase('tr').trim(); document.querySelectorAll('.bqi').forEach(r => { r.style.display = !q || r.dataset.q.includes(q) ? '' : 'none'; }); return; }
