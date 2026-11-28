@@ -262,8 +262,12 @@ function canHotPatch() {
   const prevNoAsar = process.noAsar;
   process.noAsar = true;
   try {
-    fs.accessSync(process.resourcesPath, fs.constants.W_OK);
-    return fs.existsSync(path.join(process.resourcesPath, 'app.asar'));
+    if (!fs.existsSync(path.join(process.resourcesPath, 'app.asar'))) return false;
+    // Windows'ta fs.accessSync(W_OK) NTFS izinlerini (Program Files vb.) dogru test etmez; gercek yazma testi yap
+    const probe = path.join(process.resourcesPath, `.ep-write-test-${process.pid}.tmp`);
+    fs.writeFileSync(probe, 'ok');
+    fs.unlinkSync(probe);
+    return true;
   } catch {
     return false;
   } finally {
@@ -442,8 +446,9 @@ async function tryHotPatchInstall(info) {
     `$logPath = '${psEsc(logPath)}'`,
     "try { Wait-Process -Id $appPid -Timeout 4 -ErrorAction SilentlyContinue } catch {}",
     "$exeName = [System.IO.Path]::GetFileNameWithoutExtension($exePath)",
+    "try { & taskkill /F /IM ($exeName + '.exe') /T 2>$null | Out-Null } catch {}",
     "try { Get-Process -Name $exeName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue } catch {}",
-    "Start-Sleep -Milliseconds 600",
+    "Start-Sleep -Milliseconds 900",
     "$targetAsar = Join-Path $resDir 'app.asar'",
     "$bakAsar = Join-Path $resDir 'app.asar.bak'",
     "$targetUi = Join-Path $resDir 'ui-shared\\public'",
@@ -452,14 +457,19 @@ async function tryHotPatchInstall(info) {
     "  if (Test-Path $bakAsar) { Remove-Item $bakAsar -Force -ErrorAction SilentlyContinue }",
     "  if (Test-Path $bakUi) { Remove-Item $bakUi -Recurse -Force -ErrorAction SilentlyContinue }",
     "  $copied = $false",
-    "  for ($i = 0; $i -lt 25; $i++) {",
+    "  $lastErr = ''",
+    "  for ($i = 0; $i -lt 30; $i++) {",
     "    try {",
-    "      if (Test-Path $targetAsar) { Copy-Item $targetAsar $bakAsar -Force }",
-    "      Copy-Item $newAsar $targetAsar -Force",
+    "      if (Test-Path $targetAsar) { Move-Item -LiteralPath $targetAsar -Destination $bakAsar -Force }",
+    "      Copy-Item -LiteralPath $newAsar -Destination $targetAsar -Force",
     "      $copied = $true; break",
-    "    } catch { Start-Sleep -Milliseconds 300 }",
+    "    } catch {",
+    "      $lastErr = $_.Exception.Message",
+    "      try { & taskkill /F /IM ($exeName + '.exe') /T 2>$null | Out-Null } catch {}",
+    "      Start-Sleep -Milliseconds 350",
+    "    }",
     "  }",
-    "  if (-not $copied) { throw 'app.asar yazilamadi (dosya kilitli).' }",
+    "  if (-not $copied) { throw ('app.asar yazilamadi: ' + $lastErr) }",
     "  if (Test-Path $targetUi) { Move-Item $targetUi $bakUi -Force }",
     "  New-Item -ItemType Directory -Path (Split-Path $targetUi -Parent) -Force | Out-Null",
     "  Copy-Item $newUi $targetUi -Recurse -Force",
