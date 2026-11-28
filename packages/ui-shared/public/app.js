@@ -702,13 +702,15 @@
   }
 
   function vOkul() {
-    const s = S.school, tm = EP.times(S), T = EP.typeOf(S), stab = S.ui.stab === 'rooms' ? 'rooms' : 'genel';
+    const s = S.school, tm = EP.times(S), T = EP.typeOf(S), stab = S.ui.stab === 'rooms' ? 'rooms' : S.ui.stab === 'classes' ? 'classes' : 'genel';
     const hasCustomTimes = Array.isArray(s.customTimes) && s.customTimes.some(x => x && (x.start || x.end));
-    const head = H('Okul Ayarları', 'Okul adı, okul müdürü, müdür yardımcısı, ders/zil saatleri ve derslik ayarlarını tek merkezden belirleyin; tüm raporlarda ve çıktılarda otomatik kullanılır.');
+    const head = H('Okul Ayarları', 'Okul adı, okul müdürü, müdür yardımcısı, ders/zil saatleri, sınıflar/şubeler ve derslik ayarlarını tek merkezden belirleyin; tüm raporlarda ve çıktılarda otomatik kullanılır.');
     const tabs = `<div class="tabs" style="margin-bottom:14px;display:inline-flex">
       <button data-act="stab" data-v="genel" class="${stab === 'genel' ? 'on' : ''}">Genel Bilgiler, Zil ve Yönetim</button>
+      <button data-act="stab" data-v="classes" class="${stab === 'classes' ? 'on' : ''}">Sınıflar ve Şubeler (${S.classes.length} şube)</button>
       <button data-act="stab" data-v="rooms" class="${stab === 'rooms' ? 'on' : ''}">Derslikler ve Binalar (${(S.rooms || []).length} derslik · ${(S.buildings || []).length} bina)</button>
     </div>`;
+    if (stab === 'classes') return head + tabs + classesContent();
     if (stab === 'rooms') return head + tabs + roomsContent();
     return head + tabs +
       `<div class="grid2"><div class="card"><h2>Kurum, Yönetim ve Okul Türü</h2><div class="fields" style="margin-top:12px">
@@ -1076,13 +1078,20 @@
       </div>` : ''}</div>` : '<div class="empty">Henüz öğretmen yok.</div>');
   }
 
-  /* 4. Sınıflar ve Şubeler */
-  function vSinif() {
+  /* Sınıflar ve Şubeler (2. Okul Ayarları içinde sekme olarak) */
+  function classesContent() {
     const op = S.ui.openCls, T = EP.typeOf(S), G = T ? T.grades : [5, 6, 7, 8];
     const showShift = S.school.educationMode === 'dual_shift' || S.classes.some(c => c.shift && c.shift !== 'full');
     const colSpan = showShift ? 9 : 8;
-    return H('Sınıflar ve şubeler', `Şubeleri ekleyin. Toplu eklemede ${T ? esc(T.ad) + ' çizelgesindeki' : 'şablondaki'} zorunlu dersler kendiliğinden eklenir ve öğretmenler otomatik atanır.`,
-      `<button class="btn pri" data-act="bulkCls">Toplu sınıf ekle</button><button class="btn" data-act="importClasses">Excel / e-Okul'dan Aktar</button><button class="btn" data-act="addCls">Tek şube ekle</button><button class="btn" data-act="rehAuto">Rehber öğretmenleri dağıt</button>`) +
+    return `<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px;gap:10px">
+        <p class="small muted">Şubeleri ekleyin. Toplu eklemede ${T ? esc(T.ad) + ' çizelgesindeki' : 'şablondaki'} zorunlu dersler kendiliğinden eklenir ve öğretmenler otomatik atanır.</p>
+        <div class="row" style="gap:8px">
+          <button class="btn pri" data-act="bulkCls">Toplu sınıf ekle</button>
+          <button class="btn" data-act="importClasses">Excel / e-Okul'dan Aktar</button>
+          <button class="btn" data-act="addCls">Tek şube ekle</button>
+          <button class="btn" data-act="rehAuto">Rehber öğretmenleri dağıt</button>
+        </div>
+      </div>` +
       `<div class="card" style="display:${S.ui.bulk ? 'block' : 'none'};margin-bottom:16px"><h2>Toplu sınıf ekle</h2><div class="fields" style="margin-top:12px">
         ${G.map(g => `<label class="f">${EP.gradeLabel(g)} şube sayısı<input type="number" min="0" max="20" value="${S.classes.some(c => c.grade === g) ? 0 : 1}" id="bg${g}"></label>`).join('')}
       </div><div class="row" style="margin-top:12px"><button class="btn pri" data-act="bulkGo">Ekle ve zorunlu dersleri oluştur</button><button class="btn ghost" data-act="bulkCls">Vazgeç</button></div></div>` +
@@ -1661,17 +1670,132 @@
       ${rows.length ? `<div class="card scroll" style="padding:6px"><table class="tbl tbl-compact">${TH_CARD(true, Boolean(S.ui.showAdvCards) || rows.some(x => x.coTeacherId || x.syncGroup))}<tbody>${rows.map(c => cardRow(c, true, Boolean(S.ui.showAdvCards) || rows.some(x => x.coTeacherId || x.syncGroup))).join('')}</tbody></table></div>` : '<div class="empty">Gösterilecek ders kartı yok.</div>'}`;
   }
 
+  function vEksikBostaBody() {
+    const T = EP.typeOf(S);
+    const unassigned = S.cards
+      .filter(c => !c.teacherId)
+      .sort((a, b) => cName(a.classId).localeCompare(cName(b.classId), 'tr') || SN(a.subj).localeCompare(SN(b.subj), 'tr'));
+    const unassignedHrs = unassigned.reduce((a, c) => a + (+c.hours || 0), 0);
+
+    // Sınıflara eklenmemiş zorunlu dersler
+    const missingZor = [];
+    // Seçmeli saat eksikliği olan şubeler
+    const missingSec = [];
+    for (const c of S.classes) {
+      const clsCards = S.cards.filter(x => x.classId === c.id);
+      const haveNames = new Set(clsCards.map(x => SN(x.subj).toLocaleLowerCase('tr')));
+      for (const z of EP.zFor(S, T, c.grade)) {
+        const so = c.grade >= 1 && c.grade <= 4 && EP.SO_SET.has(z.name);
+        const k = EP.findSubj(S, z.name, so) || '';
+        const exists = (k && EP.findClassSubjCard(S, c.id, k)) || haveNames.has(z.name.toLocaleLowerCase('tr'));
+        if (!exists) {
+          const br = k && S.subjects[k] ? SB(k) : EP.branchOf(z.name, c.grade, S.school.type);
+          missingZor.push({ cls: c, name: z.name, hours: z.hours, branch: br, subjKey: k });
+        }
+      }
+      const secLim = EP.secLimit(T, c.grade);
+      if (secLim > 0) {
+        const st = EP.clsStat(S, c);
+        if (st.sec < secLim) {
+          missingSec.push({ cls: c, have: st.sec, need: secLim, diff: secLim - st.sec });
+        }
+      }
+    }
+    const missingZorHrs = missingZor.reduce((a, x) => a + (+x.hours || 0), 0);
+    const missingSecHrs = missingSec.reduce((a, x) => a + x.diff, 0);
+
+    return `<div class="kpis">
+      <div class="kpi"><small>Öğretmenlere atanmamış ders</small><b style="color:${unassigned.length ? 'var(--err)' : 'var(--ok)'}">${unassigned.length}</b><span>${unassignedHrs} saat boşta</span></div>
+      <div class="kpi"><small>Sınıflara eklenmemiş zorunlu</small><b style="color:${missingZor.length ? 'var(--warn)' : 'var(--ok)'}">${missingZor.length}</b><span>${missingZorHrs} saat eksik</span></div>
+      <div class="kpi"><small>Seçmeli saati eksik şube</small><b style="color:${missingSec.length ? 'var(--warn)' : 'var(--ok)'}">${missingSec.length}</b><span>${missingSecHrs} saat eksik</span></div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px">
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px">
+        <div>
+          <h2>1. Öğretmenlere Atanmamış Dersler (${unassigned.length})</h2>
+          <p class="small muted" style="margin-top:2px">Sınıflara eklenmiş ancak henüz öğretmeni belirlenmemiş ders kartları. Doğrudan buradan öğretmen seçebilir veya tek tıkla otomatik atayabilirsiniz.</p>
+        </div>
+        ${unassigned.length ? '<button class="btn pri sm" data-act="autoAssign">Tümünü Otomatik Ata</button>' : ''}
+      </div>
+      ${unassigned.length ? `<div class="scroll"><table class="tbl tbl-compact"><thead><tr><th>Şube</th><th>Ders</th><th class="n">Saat</th><th>Öğretmen Ata (TTKB Önerili)</th><th></th></tr></thead><tbody>
+        ${unassigned.map(c => {
+          const res = typeof EP.ttkbTeachersForCourse === 'function' ? EP.ttkbTeachersForCourse(S, SN(c.subj), c.subj, SB(c.subj)) : null;
+          const okCnt = res ? (res.primary.length + res.ttkb.length + res.extra.length) : 0;
+          return `<tr>
+            <td style="white-space:nowrap"><b>${esc(cName(c.classId))}</b></td>
+            <td><span class="tag ${colorOf(c.subj)}">${esc(SS(c.subj))}</span> ${esc(SN(c.subj))} <span class="small muted">· ${c.kind === 'secmeli' ? 'Seçmeli' : c.kind === 'ek' ? 'Ek' : 'Zorunlu'}</span></td>
+            <td class="n">${c.hours} sa</td>
+            <td><select data-card="${c.id}" data-f="teacherId" style="width:100%;max-width:260px" aria-label="Öğretmen">${tOptions(c)}</select></td>
+            <td style="white-space:nowrap;text-align:right"><button class="btn sm ghost" data-act="ttkbCardModal" data-id="${c.id}">Kimler okutabilir? (${okCnt})</button></td>
+          </tr>`;
+        }).join('')}
+      </tbody></table></div>` : '<div class="msg ok"><span class="ic">✓</span><div><b>Harika!</b> Sınıflardaki tüm ders kartlarına öğretmen atanmış.</div><span></span></div>'}
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px">
+          <div>
+            <h2>2. Sınıflara Eklenmemiş Zorunlu Dersler (${missingZor.length})</h2>
+            <p class="small muted" style="margin-top:2px">Okul türünüzün MEB çizelgesinde olup ilgili şubeye henüz eklenmemiş zorunlu dersler.</p>
+          </div>
+          ${missingZor.length ? '<button class="btn pri sm" data-act="addAllMissingZor">Tüm Eksik Zorunluları Ekle</button>' : ''}
+        </div>
+        ${missingZor.length ? `<div class="scroll" style="max-height:360px"><table class="tbl tbl-compact"><thead><tr><th>Şube</th><th>Eksik Ders</th><th class="n">Saat</th><th>Branş</th><th></th></tr></thead><tbody>
+          ${missingZor.map(m => `<tr>
+            <td style="white-space:nowrap"><b>${esc(m.cls.name)}</b></td>
+            <td>${esc(m.name)}</td>
+            <td class="n">${m.hours} sa</td>
+            <td class="small muted">${esc(m.branch)}</td>
+            <td style="text-align:right;white-space:nowrap"><button class="btn sm" data-act="zorOneAdd" data-id="${m.cls.id}" data-n="${esc(m.name)}" data-h="${m.hours}">+ Ekle</button></td>
+          </tr>`).join('')}
+        </tbody></table></div>` : '<div class="msg ok"><span class="ic">✓</span><div>Tüm şubelerin zorunlu dersleri eksiksiz eklenmiş.</div><span></span></div>'}
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px">
+          <div>
+            <h2>3. Seçmeli Ders Saati Eksik Şubeler (${missingSec.length})</h2>
+            <p class="small muted" style="margin-top:2px">Haftalık seçmeli ders saati kotası henüz tamamlanmamış şubeler.</p>
+          </div>
+        </div>
+        ${missingSec.length ? `<div class="scroll" style="max-height:360px"><table class="tbl tbl-compact"><thead><tr><th>Şube</th><th class="n">Ekli / Hedef</th><th class="n">Eksik</th><th></th></tr></thead><tbody>
+          ${missingSec.map(m => `<tr>
+            <td><b>${esc(m.cls.name)}</b> <span class="small muted">(${EP.gradeLabel(m.cls.grade)})</span></td>
+            <td class="n">${m.have} / ${m.need} sa</td>
+            <td class="n"><span class="tag" style="background:var(--warnBg);color:var(--warn)">${m.diff} sa eksik</span></td>
+            <td style="text-align:right;white-space:nowrap"><button class="btn sm" data-act="goCls" data-id="${m.cls.id}">Seçmeli Ekle →</button></td>
+          </tr>`).join('')}
+        </tbody></table></div>` : '<div class="msg ok"><span class="ic">✓</span><div>Tüm şubelerin seçmeli ders saatleri tamamlanmış.</div><span></span></div>'}
+      </div>
+    </div>`;
+  }
+
   function vDersler() {
     const T = EP.typeOf(S), tab = S.ui.dtab || 'sinif';
-    const head = H('Ders Görevlendirmeleri', 'Sınıf bazında, öğretmen bazında (ekleme, düzenleme, sürükle-bırak aktarma ve takas) veya tüm ders kartları olarak görevlendirmeleri yönetin. TTKB 9 Sayılı Karar aylık karşılığı dersler otomatik önerilir; son karar her zaman sizdedir.',
+    const unCnt = S.cards.filter(c => !c.teacherId).length;
+    let missZorCnt = 0;
+    for (const c of S.classes) {
+      const haveNames = new Set(S.cards.filter(x => x.classId === c.id).map(x => SN(x.subj).toLocaleLowerCase('tr')));
+      for (const z of EP.zFor(S, T, c.grade)) {
+        const so = c.grade >= 1 && c.grade <= 4 && EP.SO_SET.has(z.name);
+        const k = EP.findSubj(S, z.name, so) || '';
+        if (!((k && EP.findClassSubjCard(S, c.id, k)) || haveNames.has(z.name.toLocaleLowerCase('tr')))) missZorCnt++;
+      }
+    }
+    const eksikTot = unCnt + missZorCnt;
+    const head = H('Ders Görevlendirmeleri', 'Sınıf bazında, öğretmen bazında, ders bazında (TTKB) veya eksik/boşta dersler olarak tüm görevlendirmeleri yönetin. TTKB 9 Sayılı Karar aylık karşılığı dersler otomatik önerilir; son karar her zaman sizdedir.',
       `<label class="f">Otomatik öğretmen atama<select data-ui="amode"><option value="brans_ek" ${S.ui.amode === 'brans_ek' ? 'selected' : ''}>Ana branş → TTKB → Branş dışı</option><option value="brans_ttkb" ${S.ui.amode === 'brans_ttkb' ? 'selected' : ''}>Ana branş + TTKB aylık karşılığı</option><option value="brans" ${S.ui.amode === 'brans' ? 'selected' : ''}>Yalnızca ana branş</option><option value="off" ${S.ui.amode === 'off' ? 'selected' : ''}>Kapalı (elle seçerim)</option></select></label><button class="btn pri" data-act="autoAssign">Boştaki derslere ata</button>`);
     const tabs = `<div class="tabs" style="margin-bottom:14px;display:inline-flex">
       <button data-act="dtab" data-v="sinif" class="${tab === 'sinif' ? 'on' : ''}">Sınıf bazında</button>
       <button data-act="dtab" data-v="ogretmen" class="${tab === 'ogretmen' ? 'on' : ''}">Öğretmen bazında</button>
       <button data-act="dtab" data-v="ders" class="${tab === 'ders' ? 'on' : ''}">Ders bazında (TTKB)</button>
       <button data-act="dtab" data-v="tum" class="${tab === 'tum' ? 'on' : ''}">Tüm ders kartları</button>
+      <button data-act="dtab" data-v="eksik" class="${tab === 'eksik' ? 'on' : ''}">Eksik ve Boşta Dersler${eksikTot ? ` (${eksikTot})` : ' ✓'}</button>
     </div>`;
 
+    if (tab === 'eksik') return head + tabs + vEksikBostaBody();
     if (tab === 'ders') return head + tabs + ttkbCourseLookupTab(true);
     if (tab === 'tum') return head + tabs + vKartBody();
 
@@ -3248,7 +3372,7 @@
   function setPath(path, val) { const k = path.split('.'); let o = S; for (let i = 0; i < k.length - 1; i++) o = o[k[i]]; o[k.at(-1)] = val; }
   function go(s) {
     closePop();
-    if (s === 'rooms') { S.ui.stab = 'rooms'; s = 'school'; }
+    if (s === 'rooms' || s === 'classes') { S.ui.stab = s; s = 'school'; }
     step = s;
     try { history.replaceState(null, '', '#' + s); } catch (_) { location.hash = s; }
     sel = '';
@@ -3273,8 +3397,8 @@
     applyTheme(S.ui.theme || 'auto');
     applySideCollapsed();
 
-    const menuGroups = { 0: 'Kurulum', 7: 'Program & Analiz', 10: 'Yönetim & Çıktı', 12: 'Sistem' };
-    $('#sideMenu').innerHTML = EP.MENUS.map((m, i) => (menuGroups[i] ? `<div class="menu-grp">${menuGroups[i]}</div>` : '') + `<a href="#${m[0]}" class="${step === m[0] ? 'on' : ''}" data-step="${m[0]}"><i>${i + 1}</i><span>${m[1]}</span>${m[0] === 'auto_schedule' && pc.some(x => x.lvl === 'err') ? '<b class="dot" title="Çakışma var"></b>' : ''}</a>`).join('');
+    const menuGroups = { dashboard: 'Kurulum', auto_schedule: 'Program & Analiz', duty: 'Yönetim & Çıktı', backup_sync: 'Sistem' };
+    $('#sideMenu').innerHTML = EP.MENUS.map((m, i) => (menuGroups[m[0]] ? `<div class="menu-grp">${menuGroups[m[0]]}</div>` : '') + `<a href="#${m[0]}" class="${step === m[0] ? 'on' : ''}" data-step="${m[0]}"><i>${i + 1}</i><span>${m[1]}</span>${m[0] === 'auto_schedule' && pc.some(x => x.lvl === 'err') ? '<b class="dot" title="Çakışma var"></b>' : ''}</a>`).join('');
     $('#topSchoolName').textContent = S.school.name + ' · ' + S.school.year + (S.school.donem && S.school.donem !== 'Yıllık' ? ' · ' + S.school.donem : '');
     const rtEl = $('#topRuntime');
     rtEl.textContent = isMember() ? ('Üye: ' + (authUser.displayName || authUser.username)) : (bridge ? 'Masaüstü' : webApi ? 'Web' : 'Çevrimdışı');
@@ -3286,7 +3410,7 @@
     document.querySelectorAll('#mobNav button').forEach(b => b.classList.toggle('on', b.dataset.nav === step));
 
     const views = {
-      dashboard: vDashboard, school: vOkul, teachers: vOgretmen, classes: vSinif,
+      dashboard: vDashboard, school: vOkul, teachers: vOgretmen, classes: () => { S.ui.stab = 'classes'; return vOkul(); },
       subjects: vHavuz, rooms: () => { S.ui.stab = 'rooms'; return vOkul(); }, assignments: vDersler, constraints: vKural,
       auto_schedule: vDagitim, timetables: vTimetables, analytics: vAnalytics, duty: vDuty,
       reports: () => EP.vRapor(S, H, isMember()), backup_sync: vProje, account: vAccount,
@@ -3730,6 +3854,26 @@
       case 'htab': S.ui.htab = a.dataset.v; render(); break;
       case 'ttkbPickCourse': S.ui.ttkbCourse = a.dataset.name || ''; save(); render(); break;
       case 'ttkbCardModal': openCourseEligibleModal(id); break;
+      case 'addAllMissingZor': {
+        const T = EP.typeOf(S);
+        if (!T) { toast('Önce Okul Ayarları ekranından okul türü seçin.'); break; }
+        snap();
+        const made = [];
+        for (const c of S.classes) {
+          const haveNames = new Set(S.cards.filter(x => x.classId === c.id).map(x => SN(x.subj).toLocaleLowerCase('tr')));
+          for (const z of EP.zFor(S, T, c.grade)) {
+            const so = c.grade >= 1 && c.grade <= 4 && EP.SO_SET.has(z.name);
+            const k0 = EP.findSubj(S, z.name, so) || '';
+            if ((k0 && EP.findClassSubjCard(S, c.id, k0)) || haveNames.has(z.name.toLocaleLowerCase('tr'))) continue;
+            const k = EP.ensureSubj(S, z.name, c.grade); syncSubj();
+            const nc = EP.newCard(S, c.id, k, z.hours, 'zorunlu');
+            if (nc) { made.push(nc); haveNames.add(z.name.toLocaleLowerCase('tr')); }
+          }
+        }
+        const r = made.length && S.ui.amode !== 'off' ? EP.assignCards(S, made) : null;
+        commit();
+        toast(made.length ? `${made.length} eksik zorunlu ders sınıflara eklendi. ` + (r ? assignMsg(r) : '') : 'Eksik zorunlu ders bulunmadı.');
+      } break;
       case 'ttkbOpenCourse':
         S.ui.htab = 't';
         S.ui.ttkbCourse = a.dataset.name || '';

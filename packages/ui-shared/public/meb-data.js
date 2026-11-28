@@ -426,7 +426,6 @@
     ['dashboard', 'Ana Panel'],
     ['school', 'Okul Ayarları'],
     ['teachers', 'Öğretmenler'],
-    ['classes', 'Sınıflar ve Şubeler'],
     ['subjects', 'Dersler ve Bloklar'],
     ['assignments', 'Ders Görevlendirmeleri'],
     ['constraints', 'Kural ve Kısıt Yönetimi'],
