@@ -173,6 +173,9 @@
     return EP.scheduleInputHash(S) !== S.lastSolvedHash;
   }
   function commit() {
+    if (S && step === 'auto_schedule' && Array.isArray(S.altPlans) && S.altPlans.length) {
+      syncActiveAltTabFromState();
+    }
     if (S && S.place && Object.keys(S.place).length && TRACKED_EDIT_MENUS[step]) {
       if (!S.lastSolvedHash && typeof EP.scheduleInputHash === 'function') {
         // İlk kez düzenleme yapılıyorsa mevcut hash'i işaretleyip değişiklik uyarısını etkinleştir
@@ -2268,167 +2271,56 @@
     }
   }
 
-  let pendingAltRun = null;
-
-  function ensureMainAltBackup() {
+  function ensureAltTabsInitialized() {
     S.altPlans = Array.isArray(S.altPlans) ? S.altPlans : [];
-    if (!S.altMainBackup && S.place && Object.keys(S.place).length) {
-      S.altMainBackup = {
-        place: JSON.parse(JSON.stringify(S.place || {})),
-        last: S.last ? JSON.parse(JSON.stringify(S.last)) : null,
-        lastSolvedHash: S.lastSolvedHash || '',
-        pendingChangeMenus: (S.pendingChangeMenus || []).slice()
-      };
-    }
-    if (!S.altPlans.length && S.place && Object.keys(S.place).length) {
+    if (!S.altPlans.length) {
       const mainId = 'alt_main_' + Date.now().toString(36);
       S.altPlans.push({
         id: mainId,
-        name: 'Ana Program (İlk Dağıtım)',
+        name: 'Ana Program',
         createdAt: S.lastSolvedAt || new Date().toISOString(),
         place: JSON.parse(JSON.stringify(S.place || {})),
         last: S.last ? JSON.parse(JSON.stringify(S.last)) : null,
         stats: snapScheduleMetrics(S.place),
-        qualityScore: S.last && S.last.qualityScore != null ? S.last.qualityScore : null,
-        prio: S.ui.prio || 'gaps',
-        note: 'Mevcut ana program'
+        qualityScore: S.last && S.last.qualityScore != null ? S.last.qualityScore : null
       });
       S.activeAltId = mainId;
+      S.ui.altTabId = mainId;
+    }
+    if (!S.activeAltId || !S.altPlans.some(p => p.id === S.activeAltId)) {
+      S.activeAltId = S.altPlans[0].id;
+    }
+    if (!S.ui.altTabId || !S.altPlans.some(p => p.id === S.ui.altTabId)) {
+      S.ui.altTabId = S.activeAltId;
     }
   }
 
-  function restoreMainFromPreview() {
-    if (S.altMainBackup) {
-      S.place = JSON.parse(JSON.stringify(S.altMainBackup.place || {}));
-      S.last = S.altMainBackup.last ? JSON.parse(JSON.stringify(S.altMainBackup.last)) : null;
-      S.lastSolvedHash = S.altMainBackup.lastSolvedHash || '';
-      S.pendingChangeMenus = (S.altMainBackup.pendingChangeMenus || []).slice();
-      delete S.altMainBackup;
+  function syncActiveAltTabFromState() {
+    if (!S || !Array.isArray(S.altPlans) || !S.altPlans.length) return;
+    const curId = S.ui.altTabId || S.activeAltId;
+    const cur = S.altPlans.find(p => p.id === curId);
+    if (!cur) return;
+    cur.place = JSON.parse(JSON.stringify(S.place || {}));
+    cur.last = S.last ? JSON.parse(JSON.stringify(S.last)) : null;
+    cur.stats = snapScheduleMetrics(S.place);
+    cur.qualityScore = S.last && S.last.qualityScore != null ? S.last.qualityScore : cur.qualityScore;
+  }
+
+  function loadAltTabIntoState(targetId) {
+    if (!S || !Array.isArray(S.altPlans)) return;
+    const tgt = S.altPlans.find(p => p.id === targetId);
+    if (!tgt) return;
+    S.place = JSON.parse(JSON.stringify(tgt.place || {}));
+    S.last = tgt.last ? JSON.parse(JSON.stringify(tgt.last)) : null;
+    S.ui.altTabId = tgt.id;
+  }
+
+  function restoreMainAltBeforeLeaving() {
+    if (!S || !Array.isArray(S.altPlans) || !S.altPlans.length) return;
+    syncActiveAltTabFromState();
+    if (S.activeAltId && S.ui.altTabId !== S.activeAltId) {
+      loadAltTabIntoState(S.activeAltId);
     }
-    S.ui.altPreviewId = '';
-  }
-
-  function finalizeAltSolveIfPending() {
-    if (!pendingAltRun) return;
-    const req = pendingAltRun;
-    pendingAltRun = null;
-    S.altPlans = Array.isArray(S.altPlans) ? S.altPlans : [];
-    const altId = 'alt_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
-    const stats = snapScheduleMetrics(S.place);
-    const num = S.altPlans.length + 1;
-    const newAlt = {
-      id: altId,
-      name: req.name || `Alternatif #${num}`,
-      createdAt: new Date().toISOString(),
-      place: JSON.parse(JSON.stringify(S.place || {})),
-      last: S.last ? JSON.parse(JSON.stringify(S.last)) : null,
-      stats,
-      qualityScore: S.last && S.last.qualityScore != null ? S.last.qualityScore : null,
-      prio: S.ui.prio || 'gaps',
-      note: req.keepLocks ? 'Kilitler korunarak üretildi' : 'Sıfırdan üretildi'
-    };
-    S.altPlans.push(newAlt);
-    S.ui.altPreviewId = altId;
-    save();
-    render();
-    toast(`"${newAlt.name}" alternatif listesine eklendi (${stats.pl}/${stats.tot} blok). Ana program yapmak için “★ Ana Program Yap” düğmesine tıklayın.`);
-  }
-
-  function vAltDagitimBody(o, tot, pl) {
-    const dirty = hasPendingScheduleChanges();
-    const menus = (S.pendingChangeMenus && S.pendingChangeMenus.length) ? S.pendingChangeMenus : ['3–6. menüler'];
-    const plans = Array.isArray(S.altPlans) ? S.altPlans : [];
-    const mainPlan = plans.find(p => p.id === S.activeAltId) || null;
-    const previewId = S.ui.altPreviewId || S.activeAltId || '';
-    const previewPlan = plans.find(p => p.id === previewId) || null;
-    const isPreviewingNonMain = Boolean(previewPlan && S.activeAltId && previewPlan.id !== S.activeAltId);
-    const basePlaceRef = (S.altMainBackup && S.altMainBackup.place) || (mainPlan && mainPlan.place) || {};
-
-    const diffCount = pPlace => {
-      const a = pPlace || {}, b = basePlaceRef || {};
-      const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
-      let d = 0;
-      for (const k of keys) {
-        if (!a[k] || !b[k] || a[k].d !== b[k].d || a[k].p !== b[k].p) d++;
-      }
-      return d;
-    };
-
-    const listHtml = plans.length
-      ? `<div class="card" style="margin-bottom:14px">
-          <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px">
-            <div>
-              <h2>Hazırlanan Alternatif Programlar (${plans.length})</h2>
-              <p class="small muted" style="margin-top:2px">İstediğiniz kadar alternatif üretip karşılaştırın; hangisini beğenirseniz <b>★ Ana Program Yap</b> ile tüm rapor, çıktı ve haftalık programlara uygulayın.</p>
-            </div>
-          </div>
-          <div class="scroll">
-            <table class="tbl tbl-compact">
-              <thead><tr><th>Alternatif Adı</th><th class="n">Yerleşen</th><th class="n">Boş Pencere</th><th class="n">Kalite</th><th class="n">Ana Programla Fark</th><th>Durum</th><th style="text-align:right">İşlemler</th></tr></thead>
-              <tbody>
-                ${plans.map(p => {
-                  const isMain = p.id === S.activeAltId;
-                  const isPrev = p.id === previewId;
-                  const st = p.stats || { pl: 0, tot, un: 0, gaps: 0 };
-                  const df = isMain ? 0 : diffCount(p.place);
-                  const dt = p.createdAt ? new Date(p.createdAt).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }) : '';
-                  return `<tr style="${isMain ? 'background:var(--okBg)' : isPrev ? 'background:var(--infoBg)' : ''}">
-                    <td>
-                      <input data-altname="${p.id}" value="${esc(p.name)}" style="min-height:30px;font-size:13px;font-weight:600;max-width:220px">
-                      <div class="small muted">${esc(p.note || '')}${dt ? ' · ' + dt : ''}</div>
-                    </td>
-                    <td class="n"><b>${st.pl}/${st.tot}</b>${st.un ? ` <span style="color:var(--err)">(${st.un} boş)</span>` : ''}</td>
-                    <td class="n">${st.gaps}</td>
-                    <td class="n">${p.qualityScore != null ? p.qualityScore + '/100' : '—'}</td>
-                    <td class="n">${isMain ? '<span class="muted">Referans</span>' : df + ' blok'}</td>
-                    <td style="white-space:nowrap">
-                      ${isMain ? '<span class="pill ok">★ Ana Program</span>' : ''}
-                      ${isPrev && !isMain ? '<span class="pill" style="background:var(--infoBg);color:var(--info)">Önizleniyor</span>' : ''}
-                      ${!isMain && !isPrev ? '<span class="small muted">Hazır</span>' : ''}
-                    </td>
-                    <td style="text-align:right;white-space:nowrap">
-                      <button class="btn sm ${isPrev ? 'pri' : ''}" data-act="altPreview" data-id="${p.id}" ${running ? 'disabled' : ''}>${isPrev ? 'Önizlemede' : 'Önizle'}</button>
-                      ${isMain ? '' : `<button class="btn sm pri" data-act="altSetMain" data-id="${p.id}" ${running ? 'disabled' : ''}>★ Ana Program Yap</button>`}
-                      <button class="btn sm danger-ghost" data-act="altDel" data-id="${p.id}" ${running ? 'disabled' : ''}>Sil</button>
-                    </td>
-                  </tr>`;
-                }).join('')}
-              </tbody>
-            </table>
-          </div>
-        </div>`
-      : '<div class="msg info" style="margin-bottom:14px"><span class="ic">i</span><div>Henüz alternatif program üretilmedi. Yukarıdan <b>+ Yeni Alternatif Üret</b> düğmeleriyle birden fazla alternatif hazırlayıp karşılaştırabilir, dilediğinizi <b>★ Ana Program</b> olarak belirleyebilirsiniz.</div><span></span></div>';
-
-    const previewBanner = isPreviewingNonMain ? `<div class="msg info" style="margin-bottom:12px">
-      <span class="ic">👁</span>
-      <div><b>Önizleme Modu:</b> Şu an aşağıda <b>${esc(previewPlan.name)}</b> önizleniyor (henüz Ana Program yapılmadı; raporlar ve çıktılar mevcut Ana Programınızı kullanmaya devam eder).</div>
-      <div class="row" style="gap:6px;flex-wrap:nowrap">
-        <button class="btn sm pri" data-act="altSetMain" data-id="${previewPlan.id}">★ Bunu Ana Program Yap</button>
-        <button class="btn sm" data-act="altBackToMain">↩ Ana Programa Dön</button>
-      </div>
-    </div>` : '';
-
-    return `<div class="card" style="margin-bottom:14px">
-      <h2>Çoklu Alternatif Program Üretici</h2>
-      <p class="small muted" style="margin-top:4px">
-        ${dirty
-          ? `Son dağıtımdan sonra <b>${esc(menus.join(', '))}</b> bölümünde değişiklik yapıldı. Mevcut Ana Programınızı bozmadan birden fazla alternatif dağıtım üretip karşılaştırabilir, en beğendiğinizi <b>★ Ana Program</b> yapabilirsiniz.`
-          : 'Mevcut Ana Programınızı koruyarak farklı önceliklerle birden fazla alternatif program üretin, aşağıda yan yana karşılaştırın ve en uygun olanı <b>★ Ana Program</b> olarak belirleyin.'}
-      </p>
-      <div class="row" style="margin-top:12px;gap:8px;flex-wrap:wrap">
-        <input id="altNewName" placeholder="Alternatif adı (ör. Boşluksuz Plan)" style="min-height:36px;max-width:210px;font-size:13px">
-        <button class="btn pri" data-act="altSolve" data-keep="1" ${running || !tot ? 'disabled' : ''}>+ Yeni Alternatif Üret (Kilitleri Koru)</button>
-        <button class="btn" data-act="altSolve" data-keep="0" ${running || !tot ? 'disabled' : ''}>+ Yeni Alternatif Üret (Sıfırdan)</button>
-        <button class="btn ghost" data-act="altSaveCurrent" ${running || !pl ? 'disabled' : ''} title="Mevcut şablondaki yerleşimi alternatif listesine ekler">Mevcut Programı Listeye Ekle</button>
-        ${running ? `<button class="btn danger-ghost" data-act="stop">Durdur</button>` : ''}
-        <select data-ui="prio" style="min-height:36px;font-size:13px;margin-left:auto" aria-label="Öncelik"><option value="gaps" ${S.ui.prio === 'gaps' ? 'selected' : ''}>Boşlukları azalt</option><option value="bal" ${S.ui.prio === 'bal' ? 'selected' : ''}>Dengeli dağıt</option></select>
-        <select data-ui="time" style="min-height:36px;font-size:13px" aria-label="Süre sınırı">${EP.TIME_PRESETS.map(([v, l]) => `<option value="${v}" ${+S.ui.time === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
-      </div>
-      ${running ? `<div class="stats" style="margin-top:10px;padding-top:8px">
-        <div><small>Yerleşen blok</small><b id="kPl">${live.placed || 0} / ${tot}</b><div class="bar"><i id="kBar" style="width:${tot ? Math.round(100 * (live.placed || 0) / tot) : 0}%"></i></div></div>
-        <div><small>Süre</small><b id="kMs">${fmtMs(live.ms)}</b> <span id="kSt" class="small muted">Yeni alternatif program üretiliyor…</span></div>
-      </div>` : ''}
-    </div>` + listHtml + previewBanner + board(o, true) + reasonsHtml(o);
   }
 
   function vDagitim() {
@@ -2439,31 +2331,64 @@
     const plansCnt = Array.isArray(S.savedPlans) ? S.savedPlans.length : 0;
     const dtool = S.ui.dtool || (errs ? 'diag' : '');
     const dirty = hasPendingScheduleChanges();
-    const agtab = S.ui.agtab || 'main';
     const dirtyMenus = (S.pendingChangeMenus && S.pendingChangeMenus.length) ? S.pendingChangeMenus.join(', ') : '3, 4, 5 veya 6. menüler';
+
+    const plans = Array.isArray(S.altPlans) && S.altPlans.length ? S.altPlans : null;
+    const curTabId = plans ? (S.ui.altTabId || S.activeAltId || plans[0].id) : '__single__';
+    const curPlan = plans ? (plans.find(p => p.id === curTabId) || plans[0]) : null;
+    const mainPlan = plans ? (plans.find(p => p.id === S.activeAltId) || plans[0]) : null;
+    const isMainTab = !plans || (curPlan && curPlan.id === S.activeAltId);
+
+    // Yan yana sekmeler: [ ★ Ana Program ] [ Alternatif #2 ] [ Alternatif #3 ] [ + Yeni Alternatif ]
+    const tabBar = `<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px;gap:8px;flex-wrap:wrap">
+      <div class="tabs" style="display:inline-flex;flex-wrap:wrap">
+        ${plans
+          ? plans.map(p => {
+              const isM = p.id === S.activeAltId;
+              const isOn = p.id === curTabId;
+              const st = isOn ? { pl, tot } : (p.stats || { pl: 0, tot });
+              return `<button data-act="altSwitch" data-id="${p.id}" class="${isOn ? 'on' : ''}" ${running ? 'disabled' : ''}>${isM ? '★ ' : ''}${esc(p.name)} <span class="small muted" style="font-weight:500">(${st.pl}/${st.tot})</span></button>`;
+            }).join('')
+          : `<button class="on">★ Ana Program <span class="small muted" style="font-weight:500">(${pl}/${tot})</span></button>`}
+        <button data-act="altAddTab" ${running ? 'disabled' : ''} style="color:var(--info);font-weight:700" title="Mevcut Ana Programı bozmadan yeni bir alternatif çalışma sekmesi aç">+ Yeni Alternatif</button>
+      </div>
+      ${plans && curPlan && !isMainTab ? (() => {
+        const curM = snapScheduleMetrics(S.place);
+        const mainPlace = (mainPlan && mainPlan.place) || {};
+        const keys = new Set([...Object.keys(S.place || {}), ...Object.keys(mainPlace)]);
+        let diff = 0;
+        for (const k of keys) {
+          const a = (S.place || {})[k], b = mainPlace[k];
+          if (!a || !b || a.d !== b.d || a.p !== b.p) diff++;
+        }
+        return `<div class="row" style="gap:6px;flex-wrap:wrap">
+          <input data-altname="${curPlan.id}" value="${esc(curPlan.name)}" title="Sekme adını düzenle" style="min-height:34px;max-width:170px;font-size:13px;font-weight:600">
+          <span class="pill" style="background:var(--infoBg);color:var(--info)" title="Boş pencere ve Ana Programla blok farkı">${curM.gaps} boş · ${diff} blok fark</span>
+          <button class="btn sm pri" data-act="altSetMain" data-id="${curPlan.id}" ${running ? 'disabled' : ''}>★ Ana Program Yap</button>
+          <button class="btn sm danger-ghost" data-act="altDel" data-id="${curPlan.id}" ${running ? 'disabled' : ''}>Sekmeyi Sil</button>
+        </div>`;
+      })() : (plans && curPlan ? `<div class="row" style="gap:6px">
+        <span class="pill ok">★ Aktif Ana Program</span>
+      </div>` : '')}
+    </div>`;
 
     const changeBanner = dirty ? `<div class="msg warn" style="margin-bottom:12px">
       <span class="ic">!</span>
       <div>
         <b>Değişiklik Algılandı (${esc(dirtyMenus)}) — Yeniden Dağıtım Önerilir</b>
-        <div class="sug">Mevcut programınız son değişikliklerden önce dağıtılmıştı. Değişikliklerin programa sağlıklı yansıması için yeniden dağıtım yapabilir veya mevcut programınızı bozmadan <b>Alternatif Dağıtım</b> sekmesinde karşılaştırmalı deneyebilirsiniz.</div>
+        <div class="sug">Mevcut programınız son değişikliklerden önce dağıtılmıştı. Değişiklikleri mevcut programınızı bozmadan yeni bir sekmede denemek için <b>+ Yeni Alternatif</b> açabilir veya doğrudan <b>Baştan dağıt</b> yapabilirsiniz.</div>
       </div>
       <div class="row" style="gap:6px;flex-wrap:nowrap">
-        <button class="btn sm pri" data-act="agtab" data-v="alt">Alternatif Dağıtım →</button>
+        <button class="btn sm pri" data-act="altAddTab" ${running ? 'disabled' : ''}>+ Yeni Alternatif Aç</button>
         <button class="btn sm" data-act="solve" ${running || !tot ? 'disabled' : ''}>Yeniden Dağıt</button>
       </div>
     </div>` : '';
 
-    const altCnt = Array.isArray(S.altPlans) ? S.altPlans.length : 0;
-    const agTabs = `<div class="tabs" style="margin-bottom:12px;display:inline-flex">
-      <button data-act="agtab" data-v="main" class="${agtab === 'main' ? 'on' : ''}">Mevcut Ana Program &amp; Pano</button>
-      <button data-act="agtab" data-v="alt" class="${agtab === 'alt' ? 'on' : ''}">Alternatif Programlar${altCnt ? ` (${altCnt})` : ''}${dirty ? ' · Değişiklik var!' : ''}</button>
-    </div>`;
-
-    if (agtab === 'alt') {
-      return H('Dağıtım ve Program', '3, 4, 5 ve 6. menülerdeki değişiklikleri mevcut programınızı bozmadan Alternatif Dağıtım sekmesinde test edip karşılaştırabilirsiniz.') +
-        agTabs + vAltDagitimBody(o, tot, pl);
-    }
+    const altInfoStrip = !isMainTab && curPlan ? `<div class="msg info" style="margin-bottom:10px">
+      <span class="ic">i</span>
+      <div><b>${esc(curPlan.name)}</b> sekmesindesiniz — burada yaptığınız dağıtım, iyileştirme, kilitleme ve sürükle-bırak değişiklikleri <b>★ Ana Program</b>'ı etkilemez. Hazır olduğunuzda sağ üstten <b>★ Ana Program Yap</b> diyerek onaylayabilirsiniz.</div>
+      <span></span>
+    </div>` : '';
 
     const eng = `<div class="card" style="margin-bottom:10px;padding:12px 16px">
       <div class="row" style="justify-content:space-between">
@@ -2510,8 +2435,8 @@
       activePanel = savedPlansCard(true).replace('<details class="card"', '<details class="card" open');
     }
 
-    return H('Dağıtım ve Program', 'Dolu derse çift tıklayarak kilitleyin/açın; gün başlığına çift tıklayarak o günü kapatın/açın; boş hücreye çift tıklayarak o saati kapatın/açın.') +
-      agTabs + changeBanner + eng + toolBar + activePanel + board(o, true) + reasonsHtml(o);
+    return H('Dağıtım ve Program', 'Üstten yan yana alternatif sekmeler açıp her birinde bağımsız dağıtım yapabilir, beğendiğinizi ★ Ana Program olarak belirleyebilirsiniz. Dolu derse çift tıklayarak kilitleyin/açın.') +
+      tabBar + changeBanner + altInfoStrip + eng + toolBar + activePanel + board(o, true) + reasonsHtml(o);
   }
 
   /* 9. Haftalık Ders Programları */
@@ -3096,11 +3021,7 @@
         };
         hist('Dağıtım tamamlandı');
         commit();
-        if (pendingAltRun) {
-          finalizeAltSolveIfPending();
-        } else {
-          toast(`Program ${fmtMs(S.last.ms)} içinde hazırlandı: ${count}/${tot} blok, kalite ${score}/100.`);
-        }
+        toast(`Program ${fmtMs(S.last.ms)} içinde hazırlandı: ${count}/${tot} blok, kalite ${score}/100.`);
       } else {
         // Tam çözüm bulunamadıysa (ör. çakışmalı okul) sığan maksimum dersleri şablona işle ki dağıtılamayanlar açıkça görünsün
         applyMaxFinishPartial(live.bestPlacements, Date.now() - t0);
@@ -3133,7 +3054,6 @@
     S.place = np; info.patChanged = pcN; S.last = info; running = null;
     if (wk) { wk.terminate(); wk = null; }
     runCtx = null; commit();
-    if (pendingAltRun) finalizeAltSolveIfPending();
   }
 
   function runBrowserSolve(kind) {
@@ -3645,8 +3565,8 @@
   function setPath(path, val) { const k = path.split('.'); let o = S; for (let i = 0; i < k.length - 1; i++) o = o[k[i]]; o[k.at(-1)] = val; }
   function go(s) {
     closePop();
-    if (s !== 'auto_schedule' && S && S.altMainBackup) {
-      restoreMainFromPreview();
+    if (s !== 'auto_schedule') {
+      restoreMainAltBeforeLeaving();
     }
     if (s === 'rooms' || s === 'classes') { S.ui.stab = s; s = 'school'; }
     step = s;
@@ -3771,88 +3691,56 @@
       case 'saveJson': downloadBlob(fileName('json'), projJson(), 'application/json'); break;
       case 'copyJson': showText('Proje JSON', projJson()); break;
       case 'solve': runSolve('full'); break;
-      case 'agtab': {
-        const nextTab = a.dataset.v || 'main';
-        if (nextTab === 'main' && S.altMainBackup) {
-          restoreMainFromPreview();
-        }
-        S.ui.agtab = nextTab;
-        save(); render();
-      } break;
-      case 'altSolve': {
-        const keep = a.dataset.keep !== '0';
-        ensureMainAltBackup();
-        const nameInp = ($('#altNewName') || {}).value || '';
-        const cleanName = nameInp.replace(/\s+/g, ' ').trim();
-        // Eğer bir alternatif önizlemesindeysek önce ana program kilitlerini baz al
-        if (S.altMainBackup && S.altMainBackup.place) {
-          S.place = JSON.parse(JSON.stringify(S.altMainBackup.place));
-        }
-        if (!keep) {
-          for (const v of Object.values(S.place || {})) v.lock = false;
-        }
-        pendingAltRun = { name: cleanName, keepLocks: keep };
-        S.ui.agtab = 'alt';
-        runSolve('full');
-      } break;
-      case 'altSaveCurrent': {
-        ensureMainAltBackup();
-        const nameInp = ($('#altNewName') || {}).value || '';
-        const cleanName = nameInp.replace(/\s+/g, ' ').trim() || `Alternatif #${(S.altPlans || []).length + 1}`;
+      case 'altAddTab': {
+        ensureAltTabsInitialized();
+        syncActiveAltTabFromState();
+        const num = S.altPlans.length + 1;
         const altId = 'alt_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
-        const st = snapScheduleMetrics(S.place);
-        S.altPlans.push({
+        const newTab = {
           id: altId,
-          name: cleanName,
+          name: `Alternatif #${num}`,
           createdAt: new Date().toISOString(),
           place: JSON.parse(JSON.stringify(S.place || {})),
           last: S.last ? JSON.parse(JSON.stringify(S.last)) : null,
-          stats: st,
-          qualityScore: S.last && S.last.qualityScore != null ? S.last.qualityScore : null,
-          prio: S.ui.prio || 'gaps',
-          note: 'Mevcut yerleşimden kopyalandı'
-        });
-        S.ui.altPreviewId = altId;
+          stats: snapScheduleMetrics(S.place),
+          qualityScore: S.last && S.last.qualityScore != null ? S.last.qualityScore : null
+        };
+        S.altPlans.push(newTab);
+        loadAltTabIntoState(altId);
         save(); render();
-        toast(`"${cleanName}" alternatif program listesine eklendi.`);
+        toast(`"${newTab.name}" sekmesi açıldı. Mevcut Ana Programı bozmadan burada Baştan dağıt, İyileştir veya elle düzenleme yapabilirsiniz.`);
       } break;
-      case 'altPreview': {
-        const p = (S.altPlans || []).find(x => x.id === id);
-        if (!p) break;
-        ensureMainAltBackup();
-        S.place = JSON.parse(JSON.stringify(p.place || {}));
-        S.last = p.last ? JSON.parse(JSON.stringify(p.last)) : S.last;
-        S.ui.altPreviewId = p.id;
+      case 'altSwitch': {
+        ensureAltTabsInitialized();
+        syncActiveAltTabFromState();
+        loadAltTabIntoState(id);
         save(); render();
-        toast(`"${p.name}" önizleniyor.`);
       } break;
       case 'altSetMain': {
-        const p = (S.altPlans || []).find(x => x.id === id);
+        ensureAltTabsInitialized();
+        syncActiveAltTabFromState();
+        const p = S.altPlans.find(x => x.id === id);
         if (!p) break;
         snap();
-        S.place = JSON.parse(JSON.stringify(p.place || {}));
-        S.last = p.last ? JSON.parse(JSON.stringify(p.last)) : S.last;
         S.activeAltId = p.id;
-        S.ui.altPreviewId = p.id;
-        delete S.altMainBackup;
+        loadAltTabIntoState(p.id);
         S.lastSolvedHash = typeof EP.scheduleInputHash === 'function' ? EP.scheduleInputHash(S) : '';
         S.pendingChangeMenus = [];
         save(); render();
         toast(`★ "${p.name}" artık okulun Ana Programı olarak belirlendi! Tüm tablolar, PDF ve çıktılar bu programı kullanacak.`);
       } break;
-      case 'altBackToMain': {
-        restoreMainFromPreview();
-        save(); render();
-        toast('Mevcut Ana Programa geri dönüldü.');
-      } break;
       case 'altDel': {
-        const p = (S.altPlans || []).find(x => x.id === id);
+        if (!Array.isArray(S.altPlans) || S.altPlans.length <= 1) break;
+        const p = S.altPlans.find(x => x.id === id);
         if (!p) break;
-        S.altPlans = (S.altPlans || []).filter(x => x.id !== id);
-        if (S.activeAltId === id) S.activeAltId = '';
-        if (S.ui.altPreviewId === id) restoreMainFromPreview();
+        if (p.id === S.activeAltId) {
+          toast('Ana Program sekmesi silinemez; önce başka bir sekmeyi Ana Program yapın.');
+          break;
+        }
+        S.altPlans = S.altPlans.filter(x => x.id !== id);
+        loadAltTabIntoState(S.activeAltId);
         save(); render();
-        toast(`"${p.name}" alternatif listesinden silindi.`);
+        toast(`"${p.name}" sekmesi silindi.`);
       } break;
       case 'fixRehMismatch': {
         const cl = S.classes.find(x => x.id === id);
@@ -4934,7 +4822,7 @@
     if (el.dataset.my) { snap(); const m = EP.myList(S).find(x => x.id === el.dataset.my); if (m) m[el.dataset.f] = el.value; commit(); return; }
     if (el.dataset.altname) {
       const p = (S.altPlans || []).find(x => x.id === el.dataset.altname);
-      if (p) { p.name = el.value.trim() || p.name; save(); }
+      if (p) { p.name = el.value.trim() || p.name; save(); render(); }
       return;
     }
     if (el.dataset.card && el.dataset.f === 'blk') {
