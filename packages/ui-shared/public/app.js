@@ -515,17 +515,90 @@
       + og('Diğer öğretmenler (TTKB dışı — yine de atanabilir)', c);
   }
 
+  function openCourseEligibleModal(cardId) {
+    const c = S.cards.find(x => x.id === cardId);
+    if (!c || typeof EP.ttkbTeachersForCourse !== 'function') return;
+    const nm = SN(c.subj), br = SB(c.subj);
+    const detail = EP.ttkbTeachersForCourse(S, nm, c.subj, br);
+    const L = EP.loads(S);
+    const rowHtml = (it, badge, sub) => {
+      const t = it.teacher, ld = L[t.id] || 0, op = EP.openOf(S, t).tot;
+      const cls = ld > op ? 'err' : ld === op && ld ? 'warn' : 'ok';
+      const isCur = c.teacherId === t.id;
+      return `<div class="row" style="justify-content:space-between;background:var(--paper);border:1px solid ${isCur ? 'var(--ok)' : 'var(--line)'};border-radius:10px;padding:8px 11px;gap:8px">
+        <div style="min-width:0">
+          <div class="row" style="gap:6px"><b>${esc(t.name)}</b> <span class="small muted">· ${esc(t.branch || 'Branş yok')}</span> ${badge}</div>
+          ${sub ? `<div class="small muted" style="margin-top:2px">${esc(sub)}</div>` : ''}
+        </div>
+        <div class="row" style="gap:6px;flex-wrap:nowrap">
+          <span class="pill ${cls}">${ld}/${op} sa</span>
+          ${isCur ? '<span class="pill ok">Atalı</span>' : `<button class="btn sm pri" data-m-assign="${t.id}">Bu derse ata</button>`}
+        </div>
+      </div>`;
+    };
+    const M = $('#modalRoot');
+    M.innerHTML = `<div class="modal"><div class="box" style="width:min(680px,100%)">
+      <h2>Bu Dersi Kimler Okutabilir? — ${esc(cName(c.classId))} ${esc(nm)}</h2>
+      <div class="ttkb-box" style="margin:6px 0">
+        <div class="row" style="justify-content:space-between;gap:8px">
+          <b class="small" style="color:var(--info)">Resmî TTKB 9 Sayılı Karar Alanları</b>
+          <span class="tag" style="background:var(--paper);color:var(--info)">${detail.areas.length} alan</span>
+        </div>
+        ${detail.areas.length
+          ? `<div class="ttkb-chips">${detail.areas.map(a => `<span class="ttkb-chip">Sıra ${a.no} · ${esc(a.area)}</span>`).join('')}</div>`
+          : '<p class="small muted" style="margin-top:4px">Çizelgede doğrudan alan eşleşmesi bulunmadı.</p>'}
+        ${detail.special ? `<p class="small" style="margin-top:6px;color:var(--info)"><b>Özel Kural:</b> ${esc(detail.special.note)}</p>` : ''}
+      </div>
+      <div style="max-height:320px;overflow:auto;display:flex;flex-direction:column;gap:7px">
+        ${(detail.primary.length || detail.ttkb.length || detail.extra.length || detail.cert.length) ? [
+          ...detail.primary.map(it => rowHtml(it, '<span class="tag" style="background:var(--okBg);color:var(--ok)">Ana Branş</span>', it.reason)),
+          ...detail.ttkb.map(it => rowHtml(it, '<span class="tag" style="background:var(--infoBg);color:var(--info)">TTKB Aylık Karşılığı ✓</span>', `TTKB Sıra ${it.areaNo} (${it.areaName}) — "${it.matchedCourse}"`)),
+          ...detail.extra.map(it => rowHtml(it, '<span class="tag" style="background:var(--warnBg);color:var(--warn)">Branş Dışı (Tanımlı)</span>', it.reason)),
+          ...detail.cert.map(it => rowHtml(it, '<span class="tag" style="background:var(--infoBg);color:var(--info)">TTKB Sertifikalı / Tüm Alan</span>', it.reason))
+        ].join('') : '<p class="small muted">Okulunuzda bu dersin ana branşına veya TTKB alanlarına uyan öğretmen bulunamadı. Yine de tablodaki listeden dilediğiniz öğretmeni seçerek atayabilirsiniz.</p>'}
+      </div>
+      <p class="small muted">Son karar sizdedir: listede olmayan bir öğretmeni de tablodaki açılır listeden serbestçe atayabilirsiniz.</p>
+      <div class="row" style="justify-content:flex-end"><button class="btn" id="mEligClose">Kapat</button></div>
+    </div></div>`;
+    $('#mEligClose').addEventListener('click', () => { M.innerHTML = ''; });
+    M.querySelectorAll('[data-m-assign]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const t = S.teachers.find(x => x.id === btn.dataset.mAssign);
+        if (!t) return;
+        snap();
+        c.teacherId = t.id;
+        if (SB(c.subj) === EP.REHB) { const cl = S.classes.find(x => x.id === c.classId); if (cl) cl.rehber = t.id; }
+        const { bad } = EP.placedCore(S);
+        bad.filter(b => b.split(':')[0] === c.id).forEach(b => delete S.place[b]);
+        const fb = ttkbFeedback(t, c);
+        M.innerHTML = '';
+        commit();
+        toast(`${cName(c.classId)} ${SN(c.subj)} → ${t.name} üzerine atandı.` + fb);
+      });
+    });
+  }
+
   function cardRow(c, showClass, showAdv) {
     const coOpts = `<option value="">— Yok (Tek öğretmen) —</option>` + S.teachers.filter(t => t.id !== c.teacherId).map(t => `<option value="${t.id}" ${c.coTeacherId === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
     const advCell = showAdv ? `<td>
         <select data-card="${c.id}" data-f="coTeacherId" style="width:100%;max-width:155px;margin-bottom:4px" title="Bölünmüş / Atölye dersi için 2. eş öğretmen" aria-label="2. Eş öğretmen">${coOpts}</select>
         <input data-card="${c.id}" data-f="syncGroup" value="${esc(c.syncGroup || '')}" placeholder="Ortak grup (ör. 11-Sec-A)" title="Aynı grup adını taşıyan farklı şubelerin seçmeli dersleri aynı saatte eş zamanlı yerleşir" style="width:100%;max-width:155px;min-height:30px;padding:3px 7px;font-size:12px">
       </td>` : '';
+    let eligLink = '';
+    if (typeof EP.ttkbTeachersForCourse === 'function') {
+      const res = EP.ttkbTeachersForCourse(S, SN(c.subj), c.subj, SB(c.subj));
+      const okTs = [...res.primary, ...res.ttkb, ...res.extra];
+      const namesTip = okTs.length
+        ? 'Okulunuzda okutabilecekler: ' + okTs.slice(0, 6).map(x => x.teacher.name).join(', ') + (okTs.length > 6 ? '…' : '')
+        : 'Okulunuzda TTKB/branş eşleşen öğretmen yok';
+      const areasTip = res.areas.length ? ' · Resmî alanlar: ' + res.areas.slice(0, 4).map(a => a.area).join(', ') : '';
+      eligLink = ` <button class="tlink small" style="font-weight:500;color:var(--info);margin-left:4px" data-act="ttkbCardModal" data-id="${c.id}" title="${esc(namesTip + areasTip)}">Kimler okutabilir? (${okTs.length})</button>`;
+    }
     return `<tr>${showClass ? `<td style="white-space:nowrap"><b>${esc(cName(c.classId))}</b></td>` : ''}
       <td style="min-width:130px"><span class="tag ${colorOf(c.subj)}">${esc(SS(c.subj))}</span> ${esc(SN(c.subj))}${showClass ? `<br><small class="muted">${c.kind === 'secmeli' ? 'Seçmeli' : c.kind === 'ek' ? 'Ek / branş dışı' : 'Zorunlu'}</small>` : ''}${c.syncGroup ? `<br><span class="tag" style="background:var(--okBg);color:var(--ok)">Ortak: ${esc(c.syncGroup)}</span>` : ''}</td>
       <td class="n" style="width:58px"><input type="number" min="1" max="12" data-card="${c.id}" data-f="hours" value="${c.hours}" style="width:52px;padding:0 6px" aria-label="Haftalık saat"></td>
       <td style="width:148px">${blkSelect(c)}</td>
-      <td style="min-width:180px"><select data-card="${c.id}" data-f="teacherId" style="width:100%;max-width:230px" aria-label="Öğretmen">${tOptions(c)}</select><div style="margin-top:3px">${modeTag(c)}</div></td>
+      <td style="min-width:180px"><select data-card="${c.id}" data-f="teacherId" style="width:100%;max-width:230px" aria-label="Öğretmen">${tOptions(c)}</select><div style="margin-top:3px">${modeTag(c)}${eligLink}</div></td>
       ${advCell}
       <td style="width:108px"><select data-card="${c.id}" data-f="roomId" style="width:100%;max-width:104px" aria-label="Derslik"><option value="">Varsayılan</option>${(S.rooms || []).map(r => `<option value="${r.id}" ${c.roomId === r.id ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></td>
       <td style="text-align:right;width:48px"><button class="btn sm danger-ghost" data-act="delCard" data-id="${c.id}">Sil</button></td></tr>`;
@@ -1142,7 +1215,7 @@
       }).join('')}</tbody></table></div>`;
   }
 
-  function ttkbCourseLookupTab() {
+  function ttkbCourseLookupTab(inAssignments) {
     if (typeof EP.ttkbTeachersForCourse !== 'function') {
       return '<div class="empty">TTKB 9 Sayılı Karar modülü yüklenemedi.</div>';
     }
@@ -1240,7 +1313,7 @@
               ${curCards.length ? ` · Okulda <b>${curCards.length} şubede</b> ders kartı var${freeCards.length ? ` (<span style="color:var(--err)">${freeCards.length} boşta</span>)` : ' (tümü atanmış)'}` : ' · Henüz sınıflara eklenmemiş'}
             </p>
           </div>
-          ${curCards.length ? `<button class="btn sm" data-act="goFix" data-go="assignments" data-id="">6. Görevlendirmeleri Aç →</button>` : ''}
+          ${!inAssignments && curCards.length ? `<button class="btn sm" data-act="goFix" data-go="assignments" data-id="">6. Görevlendirmeleri Aç →</button>` : ''}
         </div>
 
         <div class="ttkb-box">
@@ -1264,9 +1337,21 @@
                 ${detail.extra.map(it => renderTeacherRow(it, '<span class="tag" style="background:var(--warnBg);color:var(--warn)">Branş Dışı (Tanımlı)</span>', it.reason)).join('')}
                 ${detail.cert.map(it => renderTeacherRow(it, '<span class="tag" style="background:var(--infoBg);color:var(--info)">TTKB Sertifikalı / Tüm Alan</span>', it.reason)).join('')}
               </div>`
-            : `<div class="msg warn" style="margin-top:6px"><span class="ic">!</span><div><b>Okulunuzda bu dersin ana branşına veya TTKB 9 Sayılı Karar alanlarına uyan öğretmen bulunamadı.</b><br><span class="small">Yukarıdaki resmî alanlardan bir öğretmen ekleyebilir veya 6. Ders Görevlendirmeleri ekranından istediğiniz öğretmene serbestçe atama yapabilirsiniz (son karar sizdedir).</span></div><span></span></div>`}
+            : `<div class="msg warn" style="margin-top:6px"><span class="ic">!</span><div><b>Okulunuzda bu dersin ana branşına veya TTKB 9 Sayılı Karar alanlarına uyan öğretmen bulunamadı.</b><br><span class="small">Yukarıdaki resmî alanlardan bir öğretmen ekleyebilir veya istediğiniz öğretmene serbestçe atama yapabilirsiniz (son karar sizdedir).</span></div><span></span></div>`}
 
-        <p class="small muted" style="margin-top:12px">Not: Bu ekran <b>TTKB 9 Sayılı Karar</b> rehberliği sunar; isterseniz bu listede yer almayan bir öğretmeni de <b>6. Ders Görevlendirmeleri</b> ekranından dilediğiniz gibi atayabilirsiniz.</p>
+        ${inAssignments && curCards.length ? `<h3 style="margin:16px 0 8px">Bu Dersin Şubelerdeki Atamaları (${curCards.length} şube)</h3>
+          <div class="scroll" style="border:1px solid var(--line);border-radius:10px;padding:4px">
+            <table class="tbl tbl-compact"><thead><tr><th>Şube</th><th class="n">Saat</th><th>Atanan Öğretmen</th><th>Durum</th></tr></thead><tbody>
+              ${curCards.slice().sort((a, b) => cName(a.classId).localeCompare(cName(b.classId), 'tr')).map(cd => `<tr>
+                <td style="white-space:nowrap"><b>${esc(cName(cd.classId))}</b></td>
+                <td class="n">${cd.hours} sa</td>
+                <td><select data-card="${cd.id}" data-f="teacherId" style="width:100%;max-width:260px" aria-label="Öğretmen">${tOptions(cd)}</select></td>
+                <td>${modeTag(cd)}</td>
+              </tr>`).join('')}
+            </tbody></table>
+          </div>` : ''}
+
+        <p class="small muted" style="margin-top:12px">Not: Bu ekran <b>TTKB 9 Sayılı Karar</b> rehberliği sunar; isterseniz bu listede yer almayan bir öğretmeni de açılır listeden dilediğiniz gibi atayabilirsiniz.</p>
       </div>` : '<div class="empty">Görüntülenecek ders bulunamadı.</div>'}
     </div>`;
   }
@@ -1583,9 +1668,11 @@
     const tabs = `<div class="tabs" style="margin-bottom:14px;display:inline-flex">
       <button data-act="dtab" data-v="sinif" class="${tab === 'sinif' ? 'on' : ''}">Sınıf bazında</button>
       <button data-act="dtab" data-v="ogretmen" class="${tab === 'ogretmen' ? 'on' : ''}">Öğretmen bazında</button>
+      <button data-act="dtab" data-v="ders" class="${tab === 'ders' ? 'on' : ''}">Ders bazında (TTKB)</button>
       <button data-act="dtab" data-v="tum" class="${tab === 'tum' ? 'on' : ''}">Tüm ders kartları</button>
     </div>`;
 
+    if (tab === 'ders') return head + tabs + ttkbCourseLookupTab(true);
     if (tab === 'tum') return head + tabs + vKartBody();
 
     if (tab === 'ogretmen') {
@@ -3642,6 +3729,7 @@
       case 'dtab': S.ui.dtab = a.dataset.v; render(); break;
       case 'htab': S.ui.htab = a.dataset.v; render(); break;
       case 'ttkbPickCourse': S.ui.ttkbCourse = a.dataset.name || ''; save(); render(); break;
+      case 'ttkbCardModal': openCourseEligibleModal(id); break;
       case 'ttkbOpenCourse':
         S.ui.htab = 't';
         S.ui.ttkbCourse = a.dataset.name || '';
