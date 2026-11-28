@@ -677,13 +677,23 @@
     return { m, cG, tG, rG, un };
   }
 
-  /* ---------- Öğretmen Atama, Branş Dışı & Sınıf Başına Sınır ---------- */
-  const SCOPE = { dis: 'branş dışı', brans: 'branş', all: 'branş ve branş dışı (toplam)' };
-  const inScope = (scope, m) => (scope === 'all' ? true : scope === 'dis' ? (m === 'ek' || m === 'dis') : m === 'brans');
+  /* ---------- Öğretmen Atama, TTKB 9 Sayılı Karar, Branş Dışı & Sınıf Başına Sınır ---------- */
+  const SCOPE = { dis: 'branş dışı', brans: 'branş / TTKB aylık karşılığı', all: 'branş ve branş dışı (toplam)' };
+  const inScope = (scope, m) => (scope === 'all' ? true : scope === 'dis' ? (m === 'ek' || m === 'dis' || m === 'ttkb_cert') : (m === 'brans' || m === 'ttkb'));
+  function ttkbInfoFor(S, t, subjKey) {
+    if (!t || !subjKey || typeof EP.ttkbCheckCourse !== 'function') return { eligible: false, kind: 'outside', reason: '', suggestedAreas: [] };
+    return EP.ttkbCheckCourse(t.branch || '', SN(S, subjKey), SB(S, subjKey));
+  }
   function modeFor(S, t, card) {
     const br = SB(S, card.subj);
     if (br === EP.REHB) return 'rehber';
     if (t.branch === br) return 'brans';
+    const ti = ttkbInfoFor(S, t, card.subj);
+    if (ti.eligible) {
+      if (ti.kind === 'direct') return 'brans';
+      if (ti.kind === 'ttkb' || ti.kind === 'all_any') return 'ttkb';
+      if (ti.kind === 'all_cert') return 'ttkb_cert';
+    }
     return (t.extra || []).includes(card.subj) ? 'ek' : 'dis';
   }
   function tMode(S, card) { const t = S.teachers.find(x => x.id === card.teacherId); return t ? modeFor(S, t, card) : ''; }
@@ -749,22 +759,34 @@
     }
     pool = S.teachers.filter(t => t.branch === br && cap(t)).sort(order);
     if (pool[0]) return { t: pool[0], m: 'brans' };
+    if (mode === 'brans_ttkb' || mode === 'brans_ek') {
+      pool = S.teachers.filter(t => t.branch !== br && modeFor(S, t, card) === 'ttkb' && cap(t)).sort(order);
+      if (pool[0]) return { t: pool[0], m: 'ttkb' };
+    }
     if (mode === 'brans_ek') {
       pool = S.teachers.filter(t => t.branch !== br && (t.extra || []).includes(card.subj) && cap(t)).sort(order);
       if (pool[0]) return { t: pool[0], m: 'ek' };
+      pool = S.teachers.filter(t => t.branch !== br && modeFor(S, t, card) === 'ttkb_cert' && cap(t)).sort(order);
+      if (pool[0]) return { t: pool[0], m: 'ttkb_cert' };
     }
     return null;
   }
 
   function assignCards(S, cards, mode) {
-    const L = loads(S); let n = 0, ek = 0;
+    const L = loads(S); let n = 0, ttkb = 0, ek = 0;
     const rehber = cards.filter(c => SB(S, c.subj) === EP.REHB), rest = cards.filter(c => SB(S, c.subj) !== EP.REHB);
     for (const c of [...rest, ...rehber]) {
       if (c.teacherId) continue;
       const r = pickTeacher(S, c, L, mode);
-      if (r) { c.teacherId = r.t.id; L[r.t.id] = (L[r.t.id] || 0) + (+c.hours || 0); n++; if (r.m === 'ek') ek++; }
+      if (r) {
+        c.teacherId = r.t.id;
+        L[r.t.id] = (L[r.t.id] || 0) + (+c.hours || 0);
+        n++;
+        if (r.m === 'ttkb' || r.m === 'ttkb_cert') ttkb++;
+        else if (r.m === 'ek') ek++;
+      }
     }
-    return { n, ek, miss: cards.filter(c => !c.teacherId).length };
+    return { n, ttkb, ek, miss: cards.filter(c => !c.teacherId).length };
   }
 
   function setRehber(S, c, tid) {
@@ -1310,7 +1332,7 @@
     typeOf, gIdx, zFor, poolFor, secLimit, targetOf, findSubj, ensureSubj,
     SN, SS, SB, nameOf, blkKey, blkCfgN, blkCfg, effCfg, effPats, dropPlace, syncPattern, syncAll,
     autoTimes, times, cardMap, tName, tShort, cName, loads, openOf, classHours, classOpen,
-    buildModel, placedCore, occ, SCOPE, modeFor, tMode, tcRulesFor, tcHours, tcViolation, tcAll,
+    buildModel, placedCore, occ, SCOPE, ttkbInfoFor, modeFor, tMode, tcRulesFor, tcHours, tcViolation, tcAll,
     rehberOf, clsStat, pickTeacher, assignCards, setRehber, rehberAuto, findClassSubjCard, newCard, applyTemplate, closeExtra,
     lockedIds, lockedInClosed, lockImpact, impactFor, whyText, whyAt, precheck, quality, editInfoFor,
     parseBulkTeachers, parseBulkClasses

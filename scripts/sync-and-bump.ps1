@@ -68,6 +68,7 @@ if (-not $SkipCheck) {
     'apps\desktop-electron\src\sqlite-store.js',
     'apps\desktop-electron\src\preload.cjs',
     'packages\ui-shared\public\meb-data.js',
+    'packages\ui-shared\public\ttkb-okutma.js',
     'packages\ui-shared\public\solver-bridge.js',
     'packages\ui-shared\public\reports-doc.js',
     'packages\ui-shared\public\app.js'

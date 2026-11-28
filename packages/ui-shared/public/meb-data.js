@@ -1457,11 +1457,19 @@
   }
 
   const BASE_BRANS = [
-    'Türkçe', 'Matematik', 'Fen Bilimleri', 'Sosyal Bilgiler', 'İngilizce', 'Din Kültürü',
-    'Görsel Sanatlar', 'Müzik', 'Tiyatro', 'Beden Eğitimi', 'Bilişim', 'Teknoloji Tasarım',
-    'Türk Dili ve Edebiyatı', 'Tarih', 'Coğrafya', 'Fizik', 'Kimya', 'Biyoloji', 'Felsefe',
-    'Ekonomi / İşletme', 'Medya ve İletişim', 'Arapça', 'Meslek Dersleri (İHL)',
-    'Meslek / Alan Dersleri', 'İkinci Yabancı Dil', 'Rehberlik', 'Özel Eğitim', 'Sınıf Öğretmenliği', 'Diğer'
+    'Türkçe', 'Matematik', 'İlköğretim Matematik', 'Fen Bilimleri', 'Sosyal Bilgiler', 'İngilizce', 'Din Kültürü',
+    'Görsel Sanatlar', 'Müzik', 'Tiyatro', 'Beden Eğitimi', 'Bilişim', 'Bilgisayar ve Öğretim Teknolojileri', 'Teknoloji Tasarım',
+    'Türk Dili ve Edebiyatı', 'Tarih', 'Coğrafya', 'Fizik', 'Kimya', 'Biyoloji', 'Felsefe', 'Psikoloji', 'Sanat Tarihi', 'Bilim Tarihi',
+    'Almanca', 'Fransızca', 'Rusça', 'İspanyolca', 'İtalyanca', 'Arapça', 'İkinci Yabancı Dil', 'Yaşayan Diller ve Lehçeler',
+    'Meslek Dersleri (İHL)', 'Okul Öncesi', 'Sınıf Öğretmenliği', 'Rehberlik', 'Özel Eğitim',
+    'Sağlık Bilgisi', 'Sağlık Hizmetleri', 'Çocuk Gelişimi ve Eğitimi', 'Geleneksel Türk Sanatları',
+    'Ekonomi / İşletme', 'Muhasebe ve Finansman', 'Pazarlama ve Perakende', 'Büro Yönetimi', 'Adalet',
+    'Medya ve İletişim', 'Gazetecilik', 'Halkla İlişkiler', 'Radyo-Televizyon',
+    'Elektrik-Elektronik Teknolojisi', 'Endüstriyel Otomasyon Teknolojileri', 'Makine ve Tasarım Teknolojisi',
+    'İnşaat Teknolojisi', 'Metal Teknolojisi', 'Mobilya ve İç Mekân Tasarımı', 'Motorlu Araçlar Teknolojisi',
+    'Tesisat Teknolojisi ve İklimlendirme', 'Gıda Teknolojisi', 'Moda Tasarım Teknolojileri', 'Grafik ve Fotoğraf',
+    'El Sanatları Teknolojisi', 'Konaklama ve Seyahat Hizmetleri', 'Yiyecek İçecek Hizmetleri', 'Tarım Teknolojileri',
+    'Ulaştırma Hizmetleri', 'Meslek / Alan Dersleri', 'Diğer'
   ];
 
   const LEGACY = {

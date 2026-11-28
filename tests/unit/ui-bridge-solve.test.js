@@ -18,7 +18,7 @@ function loadUiNamespace() {
   ctx.globalThis = ctx;
   ctx.window = ctx;
   vm.createContext(ctx);
-  for (const file of ['meb-data.js', 'solver-bridge.js', 'reports-doc.js']) {
+  for (const file of ['meb-data.js', 'ttkb-okutma.js', 'solver-bridge.js', 'reports-doc.js']) {
     const src = fs.readFileSync(path.join(uiDir, file), 'utf8');
     vm.runInContext(src, ctx, { filename: file });
   }
@@ -171,7 +171,7 @@ test('MEB social clubs, admin duty exemption, simplified menus & zero GitHub lin
   assert.equal(st.cards.length, beforeCount);
   assert.ok(EP.findClassSubjCard(st, cls0.id, 'MAT'));
 
-  for (const f of ['index.html', 'styles.css', 'meb-data.js', 'solver-bridge.js', 'reports-doc.js', 'app.js']) {
+  for (const f of ['index.html', 'styles.css', 'meb-data.js', 'ttkb-okutma.js', 'solver-bridge.js', 'reports-doc.js', 'app.js']) {
     const content = fs.readFileSync(path.join(uiDir, f), 'utf8');
     assert.ok(!/github\.com/i.test(content), `Found forbidden github.com reference in ${f}`);
   }
@@ -524,4 +524,71 @@ test('Aşama 3: Ek Ders ön özeti, MEB resmî tatilleri, iki öğretmenli/ortak
   assert.ok(S.duty.closedDates.includes('2026-04-23'), '23 Nisan kapalı günlere eklenmeli');
   const nov = EP.applyMebHolidaysForMonth(S, '2026-11');
   assert.equal(nov.total, 5, '2026 Kasım 1. Dönem Ara Tatili 5 gün olmalı');
+});
+
+test('TTKB 9 Sayılı Karar monthly-salary course matching, smart auto-assign & non-blocking user override', () => {
+  const EP = loadUiNamespace();
+
+  // 1. Official TTKB dataset integrity
+  assert.ok(Array.isArray(EP.TTKB_AREAS) && EP.TTKB_AREAS.length >= 85, 'Expected full TTKB 9 Sayılı Karar areas');
+  assert.ok(Array.isArray(EP.TTKB_SPECIAL_COURSES) && EP.TTKB_SPECIAL_COURSES.length >= 15, 'Expected Page 44-45 special courses');
+
+  // 2. Key official monthly-salary equivalences from the 49-page MEB TTKB PDF
+  const bilMedya = EP.ttkbCheckCourse('Bilişim', 'Medya Okuryazarlığı');
+  assert.equal(bilMedya.eligible, true);
+  assert.equal(bilMedya.kind, 'ttkb');
+
+  const sosAhlak = EP.ttkbCheckCourse('Sosyal Bilgiler', 'Ahlak ve Vatandaşlık Eğitimi');
+  assert.equal(sosAhlak.eligible, true);
+  assert.equal(sosAhlak.kind, 'ttkb');
+
+  const trkMasal = EP.ttkbCheckCourse('Türkçe', 'Masal ve Destanlarımız');
+  assert.equal(trkMasal.eligible, true);
+  assert.equal(trkMasal.kind, 'ttkb');
+
+  const fizCevre = EP.ttkbCheckCourse('Fizik', 'Çevre Eğitimi ve İklim Değişikliği');
+  assert.equal(fizCevre.eligible, true);
+  assert.equal(fizCevre.kind, 'ttkb');
+
+  const matSatranc = EP.ttkbCheckCourse('Matematik', 'Satranç');
+  assert.equal(matSatranc.eligible, true);
+  assert.equal(matSatranc.kind, 'all_cert');
+
+  const matMuzik = EP.ttkbCheckCourse('Matematik', 'Müzik');
+  assert.equal(matMuzik.eligible, false);
+  assert.equal(matMuzik.kind, 'outside');
+  assert.ok(matMuzik.suggestedAreas.some(a => /Müzik/i.test(a)), 'Outside-TTKB check must suggest official Müzik area');
+
+  // Regression: "Türkçe" must NEVER falsely match "Osmanlı Türkçesi" (Din Kültürü)
+  const matTurkce = EP.ttkbCheckCourse('Matematik', 'Türkçe');
+  assert.equal(matTurkce.eligible, false);
+  assert.equal(matTurkce.suggestedAreas[0], 'Türkçe');
+  assert.ok(!matTurkce.suggestedAreas.some(a => /Din Kültürü/i.test(a)), 'Türkçe must not falsely match Din Kültürü via Osmanlı Türkçesi');
+
+  // 3. Auto-assign prefers Ana Branş -> TTKB 9 Sayılı Karar -> Elle Tanımlı Ek
+  const S = EP.blank();
+  S.school.type = 'ilk';
+  S.classes = [{ id: 'c1', name: '6/A', grade: 6, closed: [], rehber: '' }];
+  S.teachers = [
+    { id: 'tBil', name: 'Ali Bilişim', short: 'AB', branch: 'Bilişim', dmax: 7, cmax: 4, wmax: 30, av: {}, extra: [] },
+    { id: 'tMat', name: 'Veli Matematik', short: 'VM', branch: 'Matematik', dmax: 7, cmax: 4, wmax: 30, av: {}, extra: [] }
+  ];
+  const kMedya = EP.ensureSubj(S, 'Medya Okuryazarlığı', 6);
+  const kMuzik = EP.ensureSubj(S, 'Müzik', 6);
+  const cardMedya = EP.newCard(S, 'c1', kMedya, 2, 'secmeli');
+  const cardMuzik = EP.newCard(S, 'c1', kMuzik, 1, 'zorunlu');
+
+  const r = EP.assignCards(S, [cardMedya, cardMuzik], 'brans_ttkb');
+  assert.equal(r.n, 1, 'Only Medya Okuryazarlığı should auto-assign via TTKB');
+  assert.equal(r.ttkb, 1, 'Medya Okuryazarlığı should count as TTKB monthly-salary assignment');
+  assert.equal(r.miss, 1, 'Müzik has no primary or TTKB teacher in brans_ttkb mode');
+  assert.equal(cardMedya.teacherId, 'tBil', 'Bilişim teacher must be selected for Medya Okuryazarlığı via TTKB');
+  assert.equal(EP.tMode(S, cardMedya), 'ttkb');
+
+  // 4. User final decision override: outside-TTKB assignment is NEVER blocked and reports mode === 'dis'
+  cardMuzik.teacherId = 'tMat';
+  assert.equal(EP.tMode(S, cardMuzik), 'dis');
+  const info = EP.ttkbInfoFor(S, S.teachers[1], cardMuzik.subj);
+  assert.equal(info.eligible, false);
+  assert.ok(info.suggestedAreas.some(a => /Müzik/i.test(a)));
 });
