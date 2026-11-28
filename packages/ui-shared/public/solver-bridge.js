@@ -466,6 +466,9 @@
       count++;
     }
     S.place = nextPlace;
+    S.lastSolvedHash = scheduleInputHash(S);
+    S.lastSolvedAt = new Date().toISOString();
+    S.pendingChangeMenus = [];
     return count;
   }
 
@@ -998,6 +1001,107 @@
     return 'bu saat bu ders için kapalı';
   }
 
+  function isRehberCard(S, card) {
+    if (!card) return false;
+    if (SB(S, card.subj) === EP.REHB) return true;
+    const nm = String(SN(S, card.subj) || '').toLocaleLowerCase('tr');
+    return /rehberlik|kariyer planlama/.test(nm);
+  }
+
+  function scheduleInputHash(S) {
+    if (!S) return '';
+    const normObj = o => Object.keys(o || {}).sort().map(k => k + ':' + o[k]).join(',');
+    const parts = [
+      String((S.school && S.school.D) || 5),
+      String((S.school && S.school.P) || 7),
+      String((S.school && S.school.educationMode) || 'full_day'),
+      (S.classes || []).map(c => `${c.id}|${c.grade}|${c.shift || ''}|${c.homeRoomId || ''}|${(c.closed || []).slice().sort().join(',')}`).sort().join(';'),
+      (S.teachers || []).map(t => `${t.id}|${t.branch || ''}|${t.dmax || 0}|${t.cmax || 0}|${t.wmax || 0}|${normObj(t.av)}`).sort().join(';'),
+      (S.cards || []).map(c => `${c.id}|${c.classId}|${c.subj}|${c.hours}|${c.pattern || ''}|${c.teacherId || ''}|${c.coTeacherId || ''}|${c.syncGroup || ''}|${c.roomId || ''}`).sort().join(';'),
+      (S.rules || []).map(r => `${r.id}|${r.type}|${r.on ? 1 : 0}|${r.who || ''}|${(r.ids || []).slice().sort().join(',')}|${r.scope || ''}|${r.max || 0}`).sort().join(';'),
+      (S.rooms || []).map(r => `${r.id}|${r.buildingId || ''}|${(r.closed || []).slice().sort().join(',')}`).sort().join(';')
+    ].join('#');
+    let h = 2166136261;
+    for (let i = 0; i < parts.length; i++) {
+      h ^= parts.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36) + '-' + parts.length;
+  }
+
+  function assignmentAlerts(S) {
+    const out = [];
+    const L = loads(S);
+    const byReh = new Map();
+    const byRehCards = new Map();
+
+    for (const c of (S.cards || [])) {
+      if (isRehberCard(S, c) && c.teacherId) {
+        if (!byReh.has(c.teacherId)) byReh.set(c.teacherId, new Set());
+        byReh.get(c.teacherId).add(cName(S, c.classId));
+        if (!byRehCards.has(c.teacherId)) byRehCards.set(c.teacherId, []);
+        byRehCards.get(c.teacherId).push(c);
+      }
+    }
+    for (const cl of (S.classes || [])) {
+      if (cl.rehber) {
+        if (!byReh.has(cl.rehber)) byReh.set(cl.rehber, new Set());
+        byReh.get(cl.rehber).add(cl.name);
+      }
+      const rCard = (S.cards || []).find(cd => cd.classId === cl.id && isRehberCard(S, cd));
+      if (cl.rehber && rCard && rCard.teacherId && cl.rehber !== rCard.teacherId) {
+        const t1 = S.teachers.find(x => x.id === cl.rehber);
+        const t2 = S.teachers.find(x => x.id === rCard.teacherId);
+        out.push({
+          type: 'rehber_mismatch', lvl: 'warn', classId: cl.id, cardId: rCard.id,
+          msg: `${esc(cl.name)} şube rehberi (${esc(t1 ? t1.name : '?')}) ile Rehberlik ders kartındaki öğretmen (${esc(t2 ? t2.name : '?')}) farklı.`,
+          sug: 'Rehberlik kartı ile şube rehberini eşitleyin.',
+          go: 'assignments', id: cl.id
+        });
+      }
+    }
+
+    for (const [tid, clsSet] of byReh.entries()) {
+      const t = (S.teachers || []).find(x => x.id === tid);
+      const clsArr = [...clsSet];
+      if (clsArr.length > 1) {
+        out.push({
+          type: 'dup_rehber', lvl: 'warn', teacherId: tid, classes: clsArr, cards: byRehCards.get(tid) || [],
+          msg: `Çift sınıf rehberliği: ${esc(t ? t.name : '?')} öğretmeni ${clsArr.length} farklı şubede (${clsArr.map(esc).join(', ')}) Rehberlik alıyor.`,
+          sug: 'Her şubeye ayrı rehber öğretmen atayın veya Okul Ayarları → Sınıflar sekmesinde “Rehber öğretmenleri dağıt” düğmesini kullanın.',
+          go: 'teachers', id: tid
+        });
+      }
+      if (t && typeof EP.staffAdminKind === 'function') {
+        const ak = EP.staffAdminKind(S, t);
+        if (ak === 'mudur' || ak === 'mudur_yardimcisi' || ak === 'rehber') {
+          const roleLbl = ak === 'mudur' ? 'Okul Müdürü' : ak === 'mudur_yardimcisi' ? 'Müdür Yardımcısı' : 'PDR / Rehber Öğretmen';
+          out.push({
+            type: 'admin_rehber', lvl: 'info', teacherId: tid, classes: clsArr,
+            msg: `${esc(t.name)} (${roleLbl}) üzerine sınıf rehberliği atanmış (${clsArr.map(esc).join(', ')}).`,
+            sug: 'İsteğinizle atanmışsa sorun yok; yanlışlıkla atandıysa şube rehberini değiştirin.',
+            go: 'teachers', id: tid
+          });
+        }
+      }
+    }
+
+    for (const t of (S.teachers || [])) {
+      const l = L[t.id] || 0;
+      const wm = +t.wmax || 30;
+      if (l > wm) {
+        out.push({
+          type: 'wmax_over', lvl: 'warn', teacherId: t.id, load: l, wmax: wm,
+          msg: `${esc(t.name)} haftalık üst sınırını aşıyor (${l}/${wm} saat).`,
+          sug: 'Öğretmenin ders yükünü azaltın veya haftalık üst sınırını güncelleyin.',
+          go: 'teachers', id: t.id
+        });
+      }
+    }
+
+    return out;
+  }
+
   /* ---------- PASS 0 Ön Kontrol (Kapasite + Hall Gün Grubu + Kilit + Derslik) ---------- */
   function dayList(S, mask) {
     const r = [];
@@ -1105,12 +1209,10 @@
       for (const x of lockImpact(S, lk, le).slice(0, 6)) out.push({ lvl: 'err', msg: esc(x.msg), sug: 'Kilitli derslerden birini taşıyın, kilidini açın ya da kapalı saatleri gevşetin.', go: x.kind === 't' ? 'teachers' : 'classes', id: x.id });
     }
 
-    const byReh = {};
-    for (const c of S.cards) if (SB(S, c.subj) === EP.REHB && c.teacherId) (byReh[c.teacherId] = byReh[c.teacherId] || new Set()).add(cName(S, c.classId));
-    const dupReh = Object.entries(byReh).filter(([, v]) => v.size > 1);
-    if (dupReh.length) {
-      const [tid, cs] = dupReh[0], t = S.teachers.find(x => x.id === tid);
-      out.push({ lvl: 'warn', msg: `Rehberlik dersleri aynı öğretmende: ${esc(t ? t.name : '?')} (${[...cs].map(esc).join(', ')}). Ortak rehberlik saati için her şubede ayrı rehber öğretmen gerekir.`, sug: 'Sınıflar ekranında “Rehber öğretmenleri dağıt” düğmesini kullanın.', go: 'classes' });
+    for (const al of assignmentAlerts(S)) {
+      if (al.type === 'dup_rehber' || al.type === 'rehber_mismatch' || al.type === 'admin_rehber') {
+        out.push({ lvl: al.lvl, msg: al.msg, sug: al.sug, go: al.go, id: al.id });
+      }
     }
 
     const vtc = tcAll(S);
@@ -1335,6 +1437,7 @@
     buildModel, placedCore, occ, SCOPE, ttkbInfoFor, modeFor, tMode, tcRulesFor, tcHours, tcViolation, tcAll,
     rehberOf, clsStat, pickTeacher, assignCards, setRehber, rehberAuto, findClassSubjCard, newCard, applyTemplate, closeExtra,
     lockedIds, lockedInClosed, lockImpact, impactFor, whyText, whyAt, precheck, quality, editInfoFor,
+    isRehberCard, scheduleInputHash, assignmentAlerts,
     parseBulkTeachers, parseBulkClasses
   });
 })(typeof window !== 'undefined' ? window : globalThis);

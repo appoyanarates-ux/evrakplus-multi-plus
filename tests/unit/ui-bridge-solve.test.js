@@ -598,4 +598,18 @@ test('TTKB 9 Sayılı Karar monthly-salary course matching, smart auto-assign & 
   assert.ok(revMedya.areas.length >= 3, 'Medya Okuryazarlığı must list multiple official TTKB areas');
   assert.ok(revMedya.ttkb.some(x => x.teacher.id === 'tBil'), 'Reverse lookup must find Bilişim teacher for Medya Okuryazarlığı');
   assert.ok(revMedya.other.some(x => x.teacher.id === 'tMat'), 'Matematik teacher must appear in other (non-blocking)');
+
+  // 6. Duplicate Rehberlik detector & scheduleInputHash change detection
+  S.classes.push({ id: 'c2', name: '7/A', grade: 7, closed: [], rehber: '' });
+  const kReh = EP.ensureSubj(S, 'Rehberlik ve Yönlendirme', 6);
+  const r1 = EP.newCard(S, 'c1', kReh, 1, 'zorunlu');
+  const r2 = EP.newCard(S, 'c2', kReh, 1, 'zorunlu');
+  r1.teacherId = 'tMat';
+  r2.teacherId = 'tMat';
+  const alerts = EP.assignmentAlerts(S);
+  assert.ok(alerts.some(a => a.type === 'dup_rehber' && a.teacherId === 'tMat'), 'Duplicate Rehberlik across 2 classes must be detected');
+  const h1 = EP.scheduleInputHash(S);
+  r2.teacherId = 'tBil';
+  const h2 = EP.scheduleInputHash(S);
+  assert.notEqual(h1, h2, 'scheduleInputHash must change when card assignment changes');
 });

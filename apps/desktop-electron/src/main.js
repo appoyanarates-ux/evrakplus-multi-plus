@@ -59,7 +59,77 @@ export function compareSemver(a, b) {
   return 0;
 }
 
-/* ---------- Gerçek EvrakPlus Oturum Denetimi (WordPress Çerez + Dahili Pencere) ---------- */
+/* ---------- Gerçek EvrakPlus Oturum Denetimi (WordPress Çerez + Profil Adı + Dahili Pencere) ---------- */
+function authProfilePath() {
+  return path.join(app.getPath('userData'), 'auth-profile.json');
+}
+function readAuthProfiles() {
+  try {
+    const p = authProfilePath();
+    if (!fs.existsSync(p)) return {};
+    const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return (j && typeof j === 'object') ? j : {};
+  } catch {
+    return {};
+  }
+}
+function writeAuthProfiles(map) {
+  try {
+    fs.writeFileSync(authProfilePath(), JSON.stringify(map || {}, null, 2), 'utf8');
+  } catch {
+    // ignore
+  }
+}
+function isGeneratedMemberId(s) {
+  return /^uye_[a-f0-9]{6,}$/i.test(String(s || '').trim());
+}
+async function resolveEvrakPlusDisplayName(authSes, username) {
+  const profiles = readAuthProfiles();
+  const cached = profiles[username];
+  if (cached && cached.displayName && (cached.custom || !isGeneratedMemberId(cached.displayName))) {
+    return cached.displayName;
+  }
+  let foundName = '';
+  try {
+    if (typeof authSes.fetch === 'function') {
+      const r1 = await authSes.fetch('https://www.evrakplus.com/wp-json/wp/v2/users/me?context=view', {
+        headers: { 'Accept': 'application/json' }
+      });
+      if (r1 && r1.ok) {
+        const j = await r1.json().catch(() => null);
+        if (j) {
+          const full = [j.first_name, j.last_name].filter(Boolean).join(' ').trim();
+          const cand = String(j.name || full || '').trim();
+          if (cand && !isGeneratedMemberId(cand)) foundName = cand;
+        }
+      }
+      if (!foundName) {
+        for (const pageUrl of ['https://www.evrakplus.com/hesabim/', 'https://www.evrakplus.com/']) {
+          const r2 = await authSes.fetch(pageUrl, { headers: { 'Accept': 'text/html' } }).catch(() => null);
+          if (!r2 || !r2.ok) continue;
+          const html = await r2.text().catch(() => '');
+          const m =
+            html.match(/class=["'][^"']*display-name[^"']*["'][^>]*>([^<]{2,60})</i) ||
+            html.match(/Merhaba\s*,?\s*<strong[^>]*>([^<]{2,60})<\/strong>/i) ||
+            html.match(/Hoş\s*geldin(?:iz)?\s*,?\s*<strong[^>]*>([^<]{2,60})<\/strong>/i);
+          if (m && m[1]) {
+            const cand = m[1].replace(/\s+/g, ' ').trim();
+            if (cand && !isGeneratedMemberId(cand)) { foundName = cand; break; }
+          }
+        }
+      }
+    }
+  } catch {
+    // sessizce username'e geri dön
+  }
+  if (foundName) {
+    profiles[username] = { displayName: foundName, custom: false, updatedAt: new Date().toISOString() };
+    writeAuthProfiles(profiles);
+    return foundName;
+  }
+  return username;
+}
+
 async function inspectEvrakPlusSession() {
   try {
     const authSes = session.fromPartition(AUTH_PARTITION);
@@ -74,10 +144,11 @@ async function inspectEvrakPlusSession() {
     }
     const decoded = decodeURIComponent(wpCookie.value);
     const username = decoded.split('|')[0] || 'EvrakPlus Üyesi';
+    const displayName = await resolveEvrakPlusDisplayName(authSes, username);
     return {
       loggedIn: true,
       username,
-      displayName: username,
+      displayName: displayName || username,
       entitlementValid: true,
       verifiedAt: new Date().toISOString(),
       source: 'evrakplus-session'
@@ -276,7 +347,10 @@ async function downloadAndVerifyAsset({ url, destPath, assetName, sha256Url, tot
       if (now - lastReport > 180) {
         lastReport = now;
         const percent = totalBytes > 0 ? Math.min(99, Math.round((downloaded / totalBytes) * 100)) : 50;
-        notifyUpdater({ type: 'progress', percent, downloaded, totalBytes, message: `${label}… %${percent}` });
+        const dlMb = (downloaded / (1024 * 1024)).toFixed(2);
+        const totMb = totalBytes > 0 ? (totalBytes / (1024 * 1024)).toFixed(2) : '';
+        const szTxt = totMb ? `${dlMb} / ${totMb} MB` : `${dlMb} MB`;
+        notifyUpdater({ type: 'progress', percent, downloaded, totalBytes, message: `${label}… ${szTxt} (%${percent})` });
       }
     }
     await new Promise((resolve, reject) => {
@@ -312,7 +386,7 @@ async function tryHotPatchInstall(info) {
   const workDir = path.join(os.tmpdir(), `dersmatrix-patch-${info.latestVersion}-${Date.now()}`);
   const zipPath = path.join(workDir, 'patch.zip');
   const unpackedDir = path.join(workDir, 'unpacked');
-  const sizeMb = info.patchSize ? ` (${(info.patchSize / (1024 * 1024)).toFixed(1)} MB)` : '';
+  const sizeMb = info.patchSize ? ` (${(info.patchSize / (1024 * 1024)).toFixed(2)} MB · ${Math.round(info.patchSize / 1024).toLocaleString('tr-TR')} KB)` : '';
 
   const { actualSha } = await downloadAndVerifyAsset({
     url: info.patchUrl,
@@ -784,6 +858,21 @@ function registerIpcHandlers() {
 
   ipcMain.handle('auth:openLogin', () => openEvrakPlusLoginWindow());
   ipcMain.handle('auth:status', () => inspectEvrakPlusSession());
+  ipcMain.handle('auth:setDisplayName', async (_event, rawName) => {
+    const clean = String(rawName || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    const st = await inspectEvrakPlusSession();
+    if (!st.loggedIn || !st.username) return st;
+    const profiles = readAuthProfiles();
+    if (clean) {
+      profiles[st.username] = { displayName: clean, custom: true, updatedAt: new Date().toISOString() };
+    } else {
+      delete profiles[st.username];
+    }
+    writeAuthProfiles(profiles);
+    const next = await inspectEvrakPlusSession();
+    notifyAuthChanged(next);
+    return next;
+  });
   ipcMain.handle('auth:logout', () => logoutEvrakPlusSession());
 
   ipcMain.handle('system:info', () => {

@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('evrakplusBridge', Object.freeze({
   listSolutions: projectId => ipcRenderer.invoke('solver:listSolutions', projectId),
   startAuth: () => ipcRenderer.invoke('auth:openLogin'),
   getAuthStatus: () => ipcRenderer.invoke('auth:status'),
+  setAuthDisplayName: name => ipcRenderer.invoke('auth:setDisplayName', name),
   logoutAuth: () => ipcRenderer.invoke('auth:logout'),
   onAuthChanged: handler => {
     const listener = (_event, payload) => handler(payload);

@@ -160,7 +160,31 @@
     if (undo.length > 40) undo.shift();
     redo = [];
   }
-  function commit() { save(); render(); }
+  const TRACKED_EDIT_MENUS = {
+    teachers: '3. Öğretmenler',
+    subjects: '4. Dersler ve Bloklar',
+    assignments: '5. Ders Görevlendirmeleri',
+    constraints: '6. Kural ve Kısıt Yönetimi'
+  };
+  function hasPendingScheduleChanges() {
+    if (!S || !S.place || !Object.keys(S.place).length) return false;
+    if (typeof EP.scheduleInputHash !== 'function') return false;
+    if (!S.lastSolvedHash) return Boolean(S.pendingChangeMenus && S.pendingChangeMenus.length);
+    return EP.scheduleInputHash(S) !== S.lastSolvedHash;
+  }
+  function commit() {
+    if (S && S.place && Object.keys(S.place).length && TRACKED_EDIT_MENUS[step]) {
+      if (!S.lastSolvedHash && typeof EP.scheduleInputHash === 'function') {
+        // İlk kez düzenleme yapılıyorsa mevcut hash'i işaretleyip değişiklik uyarısını etkinleştir
+        S.lastSolvedHash = 'pre-edit';
+      }
+      S.pendingChangeMenus = Array.isArray(S.pendingChangeMenus) ? S.pendingChangeMenus : [];
+      const lbl = TRACKED_EDIT_MENUS[step];
+      if (!S.pendingChangeMenus.includes(lbl)) S.pendingChangeMenus.push(lbl);
+    }
+    save();
+    render();
+  }
 
   /* ---------- Bildirim, Modal & EvrakPlus Üyelik Kapısı ---------- */
   function toast(t, ms) {
@@ -283,9 +307,15 @@
 
   function fmtUpdateSize(upd) {
     if (!upd) return '';
-    const bytes = upd.supportsPatch && upd.patchSize ? upd.patchSize : upd.assetSize;
+    const isPatch = Boolean(upd.supportsPatch && upd.patchSize);
+    const bytes = isPatch ? upd.patchSize : upd.assetSize;
     if (!bytes) return '';
-    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    const mb = (bytes / (1024 * 1024)).toFixed(2);
+    if (isPatch) {
+      const kb = Math.round(bytes / 1024).toLocaleString('tr-TR');
+      return `${mb} MB (${kb} KB)`;
+    }
+    return `${mb} MB`;
   }
 
   function renderUpdateBanner() {
@@ -436,22 +466,32 @@
 
   function ttkbFeedback(t, card) {
     if (!t || !card) return '';
+    let extraWarn = '';
+    if (typeof EP.isRehberCard === 'function' && EP.isRehberCard(S, card)) {
+      const others = S.cards
+        .filter(x => x.id !== card.id && x.classId !== card.classId && x.teacherId === t.id && EP.isRehberCard(S, x))
+        .map(x => cName(x.classId));
+      const uniq = [...new Set(others)];
+      if (uniq.length) {
+        extraWarn = ` · DİKKAT (Çift Rehberlik!): ${t.name} zaten ${uniq.join(', ')} şubesinin rehber öğretmeni!`;
+      }
+    }
     const m = EP.tMode(S, card);
     const info = typeof EP.ttkbInfoFor === 'function' ? EP.ttkbInfoFor(S, t, card.subj) : null;
     if (m === 'ttkb') {
       const aNo = info && info.areaNo ? ` (Sıra ${info.areaNo})` : '';
-      return ` · TTKB 9 Sayılı Karar${aNo}: Aylık karşılığı okutabilir ✓`;
+      return extraWarn + ` · TTKB 9 Sayılı Karar${aNo}: Aylık karşılığı okutabilir ✓`;
     }
     if (m === 'ttkb_cert') {
-      return ' · TTKB Özel Kural: Hizmet içi eğitim / sertifika ile okutabilir.';
+      return extraWarn + ' · TTKB Özel Kural: Hizmet içi eğitim / sertifika ile okutabilir.';
     }
     if (m === 'dis') {
       const sug = info && info.suggestedAreas && info.suggestedAreas.length
         ? ` Resmî listede bu ders ${info.suggestedAreas.slice(0, 3).join(', ')} alan(lar)ına bağlıdır.`
         : '';
-      return ` · Bilgi (TTKB dışı — tercihinizle atandı): Öğretmenin ana branşı/TTKB listesinde yok.${sug}`;
+      return extraWarn + ` · Bilgi (TTKB dışı — tercihinizle atandı): Öğretmenin ana branşı/TTKB listesinde yok.${sug}`;
     }
-    return '';
+    return extraWarn;
   }
 
   function assignMsg(r) {
@@ -1769,7 +1809,28 @@
           </tr>`).join('')}
         </tbody></table></div>` : '<div class="msg ok"><span class="ic">✓</span><div>Tüm şubelerin seçmeli ders saatleri tamamlanmış.</div><span></span></div>'}
       </div>
-    </div>`;
+    </div>
+
+    ${(() => {
+      const alerts = typeof EP.assignmentAlerts === 'function' ? EP.assignmentAlerts(S) : [];
+      return `<div class="card" style="margin-top:14px">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px">
+          <div>
+            <h2>4. Mükerrer / Hatalı Atama Uyarıları (${alerts.length})</h2>
+            <p class="small muted" style="margin-top:2px">Çift sınıf rehberliği, şube rehberi ↔ ders kartı uyuşmazlığı, idareci/PDR sınıf rehberliği ve haftalık üst sınır aşımı kontrolleri.</p>
+          </div>
+          ${alerts.some(a => a.type === 'dup_rehber') ? '<button class="btn sm" data-act="rehAuto">Rehber Öğretmenleri Yeniden Dağıt</button>' : ''}
+        </div>
+        ${alerts.length ? `<div class="diag" style="gap:8px">${alerts.map(a => `<div class="msg ${a.lvl}">
+          <span class="ic">${a.lvl === 'warn' ? '!' : 'i'}</span>
+          <div><b>${a.msg}</b><div class="sug">${esc(a.sug || '')}</div></div>
+          <div class="row" style="gap:6px;flex-wrap:nowrap">
+            ${a.type === 'rehber_mismatch' ? `<button class="btn sm pri" data-act="fixRehMismatch" data-id="${a.classId}">Eşitle</button>` : ''}
+            ${a.go ? `<button class="btn sm" data-act="goFix" data-go="${a.go}" data-id="${a.id || ''}">Düzelt →</button>` : ''}
+          </div>
+        </div>`).join('')}</div>` : '<div class="msg ok"><span class="ic">✓</span><div><b>Temiz!</b> Çift sınıf rehberliği, rehber uyuşmazlığı veya haftalık üst sınır aşımı tespit edilmedi.</div><span></span></div>'}
+      </div>`;
+    })()}`;
   }
 
   function vDersler() {
@@ -1784,7 +1845,8 @@
         if (!((k && EP.findClassSubjCard(S, c.id, k)) || haveNames.has(z.name.toLocaleLowerCase('tr')))) missZorCnt++;
       }
     }
-    const eksikTot = unCnt + missZorCnt;
+    const alertCnt = typeof EP.assignmentAlerts === 'function' ? EP.assignmentAlerts(S).filter(a => a.lvl === 'warn').length : 0;
+    const eksikTot = unCnt + missZorCnt + alertCnt;
     const head = H('Ders Görevlendirmeleri', 'Sınıf bazında, öğretmen bazında, ders bazında (TTKB) veya eksik/boşta dersler olarak tüm görevlendirmeleri yönetin. TTKB 9 Sayılı Karar aylık karşılığı dersler otomatik önerilir; son karar her zaman sizdedir.',
       `<label class="f">Otomatik öğretmen atama<select data-ui="amode"><option value="brans_ek" ${S.ui.amode === 'brans_ek' ? 'selected' : ''}>Ana branş → TTKB → Branş dışı</option><option value="brans_ttkb" ${S.ui.amode === 'brans_ttkb' ? 'selected' : ''}>Ana branş + TTKB aylık karşılığı</option><option value="brans" ${S.ui.amode === 'brans' ? 'selected' : ''}>Yalnızca ana branş</option><option value="off" ${S.ui.amode === 'off' ? 'selected' : ''}>Kapalı (elle seçerim)</option></select></label><button class="btn pri" data-act="autoAssign">Boştaki derslere ata</button>`);
     const tabs = `<div class="tabs" style="margin-bottom:14px;display:inline-flex">
@@ -2193,6 +2255,88 @@
       <p class="small muted" style="margin-top:4px">Farklı dağıtım senaryolarını adlandırıp kaydedin; istediğiniz zaman programa geri yükleyin veya ayrı JSON dosyası olarak paylaşın.</p>${inner}</div>`;
   }
 
+  function snapScheduleMetrics(placeObj) {
+    const prev = S.place;
+    try {
+      if (placeObj) S.place = placeObj;
+      const o = EP.occ(S), tot = o.m.blocks.length, pl = tot - o.un.length;
+      const q = EP.quality(S);
+      const gaps = q.reduce((a, x) => a + (x.gaps || 0), 0);
+      return { tot, pl, un: o.un.length, gaps };
+    } finally {
+      S.place = prev;
+    }
+  }
+
+  function vAltDagitimBody(o, tot, pl) {
+    const dirty = hasPendingScheduleChanges();
+    const menus = (S.pendingChangeMenus && S.pendingChangeMenus.length) ? S.pendingChangeMenus : ['3–6. menüler'];
+    const cmp = S.altCompare || null;
+    let cmpCard = '';
+    if (cmp && !running) {
+      const baseM = cmp.baseStats || { tot, pl: 0, un: tot, gaps: 0 };
+      const curM = snapScheduleMetrics(S.place);
+      const baseKeys = new Set(Object.keys(cmp.basePlace || {}));
+      let moved = 0;
+      for (const [k, v] of Object.entries(S.place || {})) {
+        const b = (cmp.basePlace || {})[k];
+        if (!b || b.d !== v.d || b.p !== v.p) moved++;
+      }
+      for (const k of baseKeys) if (!(S.place || {})[k]) moved++;
+      cmpCard = `<div class="card" style="margin-bottom:14px;border:1.5px solid var(--info)">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px">
+          <div>
+            <h2 style="color:var(--info)">Alternatif Dağıtım Hazır — Önceki Programla Karşılaştırma</h2>
+            <p class="small muted" style="margin-top:2px">Yeni alternatif program şu an aşağıda önizleniyor. Beğenirseniz onaylayın, beğenmezseniz tek tıkla önceki programa geri dönün.</p>
+          </div>
+          <div class="row" style="gap:8px">
+            <button class="btn pri" data-act="altAccept">✓ Yeni Alternatif Programı Onayla</button>
+            <button class="btn danger-ghost" data-act="altRevert">↩ Önceki Programa Geri Dön</button>
+          </div>
+        </div>
+        <div class="grid2">
+          <div class="card" style="background:var(--soft);border:0;padding:12px 14px">
+            <h3>Önceki Program (Yedeklenen)</h3>
+            <div class="stats" style="margin-top:8px">
+              <div><small>Yerleşen</small><b>${baseM.pl} / ${baseM.tot}</b></div>
+              <div><small>Yerleşmeyen</small><b>${baseM.un}</b></div>
+              <div><small>Toplam boş pencere</small><b>${baseM.gaps}</b></div>
+            </div>
+          </div>
+          <div class="card" style="background:var(--infoBg);border:0;padding:12px 14px">
+            <h3 style="color:var(--info)">Yeni Alternatif Program (Değişikliklerle)</h3>
+            <div class="stats" style="margin-top:8px">
+              <div><small>Yerleşen</small><b style="color:${curM.un === 0 ? 'var(--ok)' : 'var(--err)'}">${curM.pl} / ${curM.tot}</b></div>
+              <div><small>Yerleşmeyen</small><b>${curM.un}</b></div>
+              <div><small>Toplam boş pencere</small><b>${curM.gaps}</b></div>
+              <div><small>Yeri değişen blok</small><b>${moved}</b></div>
+            </div>
+          </div>
+        </div>
+      </div>`;
+    }
+
+    return `<div class="card" style="margin-bottom:14px">
+      <h2>Değişiklikler İçin Güvenli Alternatif Dağıtım</h2>
+      <p class="small muted" style="margin-top:4px">
+        ${dirty
+          ? `Son dağıtımdan sonra <b>${esc(menus.join(', '))}</b> bölümünde değişiklik yapıldı. Mevcut programınızı bozmadan yeni değişikliklerle alternatif bir dağıtım üretebilir ve karşılaştırabilirsiniz.`
+          : 'Mevcut programınızı yedekleyerek kilitleri koruyan veya sıfırdan yeni bir alternatif dağıtım deneyebilirsiniz. Beğenmezseniz tek tıkla önceki programa dönersiniz.'}
+      </p>
+      <div class="row" style="margin-top:12px;gap:8px">
+        <button class="btn pri" data-act="altSolve" data-keep="1" ${running || !tot ? 'disabled' : ''}>Alternatif Dağıtım Üret (Kilitleri Koru)</button>
+        <button class="btn" data-act="altSolve" data-keep="0" ${running || !tot ? 'disabled' : ''}>Sıfırdan Alternatif Dağıtım Üret</button>
+        ${running ? `<button class="btn danger-ghost" data-act="stop">Durdur</button>` : ''}
+        <select data-ui="prio" style="min-height:36px;font-size:13px;margin-left:auto" aria-label="Öncelik"><option value="gaps" ${S.ui.prio === 'gaps' ? 'selected' : ''}>Boşlukları azalt</option><option value="bal" ${S.ui.prio === 'bal' ? 'selected' : ''}>Dengeli dağıt</option></select>
+        <select data-ui="time" style="min-height:36px;font-size:13px" aria-label="Süre sınırı">${EP.TIME_PRESETS.map(([v, l]) => `<option value="${v}" ${+S.ui.time === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      </div>
+      ${running ? `<div class="stats" style="margin-top:10px;padding-top:8px">
+        <div><small>Yerleşen blok</small><b id="kPl">${live.placed || 0} / ${tot}</b><div class="bar"><i id="kBar" style="width:${tot ? Math.round(100 * (live.placed || 0) / tot) : 0}%"></i></div></div>
+        <div><small>Süre</small><b id="kMs">${fmtMs(live.ms)}</b> <span id="kSt" class="small muted">Alternatif program aranıyor…</span></div>
+      </div>` : ''}
+    </div>` + cmpCard + board(o, true) + reasonsHtml(o);
+  }
+
   function vDagitim() {
     const o = EP.occ(S), tot = o.m.blocks.length, pl = tot - o.un.length, L = S.last;
     const errs = pc.filter(x => x.lvl === 'err').length;
@@ -2200,6 +2344,31 @@
     const lkCnt = EP.lockedIds(S).length;
     const plansCnt = Array.isArray(S.savedPlans) ? S.savedPlans.length : 0;
     const dtool = S.ui.dtool || (errs ? 'diag' : '');
+    const dirty = hasPendingScheduleChanges();
+    const agtab = S.ui.agtab || 'main';
+    const dirtyMenus = (S.pendingChangeMenus && S.pendingChangeMenus.length) ? S.pendingChangeMenus.join(', ') : '3, 4, 5 veya 6. menüler';
+
+    const changeBanner = dirty ? `<div class="msg warn" style="margin-bottom:12px">
+      <span class="ic">!</span>
+      <div>
+        <b>Değişiklik Algılandı (${esc(dirtyMenus)}) — Yeniden Dağıtım Önerilir</b>
+        <div class="sug">Mevcut programınız son değişikliklerden önce dağıtılmıştı. Değişikliklerin programa sağlıklı yansıması için yeniden dağıtım yapabilir veya mevcut programınızı bozmadan <b>Alternatif Dağıtım</b> sekmesinde karşılaştırmalı deneyebilirsiniz.</div>
+      </div>
+      <div class="row" style="gap:6px;flex-wrap:nowrap">
+        <button class="btn sm pri" data-act="agtab" data-v="alt">Alternatif Dağıtım →</button>
+        <button class="btn sm" data-act="solve" ${running || !tot ? 'disabled' : ''}>Yeniden Dağıt</button>
+      </div>
+    </div>` : '';
+
+    const agTabs = `<div class="tabs" style="margin-bottom:12px;display:inline-flex">
+      <button data-act="agtab" data-v="main" class="${agtab === 'main' ? 'on' : ''}">Mevcut Dağıtım &amp; Pano</button>
+      <button data-act="agtab" data-v="alt" class="${agtab === 'alt' ? 'on' : ''}">Alternatif Dağıtım${dirty ? ' · Değişiklik var!' : (S.altCompare ? ' · Karşılaştır' : '')}</button>
+    </div>`;
+
+    if (agtab === 'alt') {
+      return H('Dağıtım ve Program', '3, 4, 5 ve 6. menülerdeki değişiklikleri mevcut programınızı bozmadan Alternatif Dağıtım sekmesinde test edip karşılaştırabilirsiniz.') +
+        agTabs + vAltDagitimBody(o, tot, pl);
+    }
 
     const eng = `<div class="card" style="margin-bottom:10px;padding:12px 16px">
       <div class="row" style="justify-content:space-between">
@@ -2247,7 +2416,7 @@
     }
 
     return H('Dağıtım ve Program', 'Dolu derse çift tıklayarak kilitleyin/açın; gün başlığına çift tıklayarak o günü kapatın/açın; boş hücreye çift tıklayarak o saati kapatın/açın.') +
-      eng + toolBar + activePanel + board(o, true) + reasonsHtml(o);
+      agTabs + changeBanner + eng + toolBar + activePanel + board(o, true) + reasonsHtml(o);
   }
 
   /* 9. Haftalık Ders Programları */
@@ -2499,8 +2668,12 @@
       `<div class="grid2">
         <div class="card"><h2>Oturum Durumu</h2>
           <p class="small muted" style="margin:8px 0 14px">${logged
-            ? `<span class="pill ok">Üye Girişi Aktif</span> &nbsp;<b>${esc(authUser.displayName || authUser.username || 'EvrakPlus Üyesi')}</b> — Tüm çıktılarınız filigransız ve temizdir.`
+            ? `<span class="pill ok">Üye Girişi Aktif</span> &nbsp;<b>${esc(authUser.displayName || authUser.username || 'EvrakPlus Üyesi')}</b>${authUser.username && authUser.displayName && authUser.displayName !== authUser.username ? ` <span class="muted">(${esc(authUser.username)})</span>` : ''} — Tüm çıktılarınız filigransız ve temizdir.`
             : 'Şu an giriş yapılmadı. Üyesiz çıktılarda EVRAK PLUS filigranı görünür. Uygulama içinden giriş yaptığınızda oturumunuz otomatik kaydedilir.'}</p>
+          ${logged ? `<div class="row" style="margin-bottom:12px;gap:8px;align-items:flex-end">
+            <label class="f" style="flex:1;max-width:290px">Üst çubukta görünecek adınız<input id="authDispName" value="${esc(authUser.displayName || '')}" placeholder="ör. Abdullah Yanarateş"></label>
+            <button class="btn sm pri" data-act="saveDisplayName">Adı Kaydet</button>
+          </div>` : ''}
           <div class="row">
             ${logged
               ? `<button class="btn" data-act="refreshAuth">Oturumu Doğrula</button><button class="btn ghost" data-act="logoutAuth">Çıkış Yap</button>`
@@ -3495,6 +3668,68 @@
       case 'saveJson': downloadBlob(fileName('json'), projJson(), 'application/json'); break;
       case 'copyJson': showText('Proje JSON', projJson()); break;
       case 'solve': runSolve('full'); break;
+      case 'agtab': S.ui.agtab = a.dataset.v || 'main'; render(); break;
+      case 'altSolve': {
+        const keep = a.dataset.keep !== '0';
+        if (!S.altCompare) {
+          S.altCompare = {
+            basePlace: JSON.parse(JSON.stringify(S.place || {})),
+            baseLast: S.last ? JSON.parse(JSON.stringify(S.last)) : null,
+            baseHash: S.lastSolvedHash || '',
+            baseMenus: (S.pendingChangeMenus || []).slice(),
+            baseStats: snapScheduleMetrics(S.place)
+          };
+        }
+        if (!keep) {
+          for (const v of Object.values(S.place || {})) v.lock = false;
+        }
+        S.ui.agtab = 'alt';
+        runSolve('full');
+      } break;
+      case 'altAccept': {
+        delete S.altCompare;
+        S.lastSolvedHash = typeof EP.scheduleInputHash === 'function' ? EP.scheduleInputHash(S) : '';
+        S.pendingChangeMenus = [];
+        S.ui.agtab = 'main';
+        save(); render();
+        toast('Yeni alternatif program onaylandı ve aktif program olarak kaydedildi.');
+      } break;
+      case 'altRevert': {
+        if (S.altCompare) {
+          S.place = S.altCompare.basePlace || {};
+          S.last = S.altCompare.baseLast || null;
+          S.lastSolvedHash = S.altCompare.baseHash || '';
+          S.pendingChangeMenus = S.altCompare.baseMenus || [];
+          delete S.altCompare;
+          save(); render();
+          toast('Önceki programa geri dönüldü; mevcut yerleşiminiz korundu.');
+        }
+      } break;
+      case 'fixRehMismatch': {
+        const cl = S.classes.find(x => x.id === id);
+        if (!cl || !cl.rehber) break;
+        const rCard = S.cards.find(cd => cd.classId === cl.id && typeof EP.isRehberCard === 'function' && EP.isRehberCard(S, cd));
+        if (rCard) {
+          snap();
+          rCard.teacherId = cl.rehber;
+          commit();
+          toast(`${cl.name} Rehberlik dersi şube rehberiyle (${tName(S.teachers.find(x => x.id === cl.rehber))}) eşitlendi.`);
+        }
+      } break;
+      case 'saveDisplayName': {
+        const val = ($('#authDispName') || {}).value || '';
+        const clean = val.replace(/\s+/g, ' ').trim();
+        if (bridge && typeof bridge.setAuthDisplayName === 'function') {
+          const st = await bridge.setAuthDisplayName(clean);
+          if (st) authUser = st;
+          render();
+          toast(clean ? `Görünen ad güncellendi: ${clean}` : 'Görünen ad varsayılana döndürüldü.');
+        } else if (authUser) {
+          authUser.displayName = clean || authUser.username;
+          render();
+          toast('Görünen ad güncellendi.');
+        }
+      } break;
       case 'fill': runSolve('fill'); break;
       case 'improve': runImprove(); break;
       case 'relax': runRelax(); break;
