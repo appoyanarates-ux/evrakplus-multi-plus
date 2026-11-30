@@ -1049,7 +1049,14 @@ body{margin:0;background:#fff}.doc{width:auto!important;min-height:0!important;p
     }
 
     const prev = docsFor(S, tab, sel, { watermark: !isMember });
-    return head + tabs + sets + waCard + `<div class="row" style="margin-bottom:12px">${ctl}</div>` + extraCard + `<div class="paperwrap">${prev}</div>`;
+    const zVal = S.ui.repZoom || '100';
+    const zoomBtns = [['fit', 'Sığdır'], ['65', '%65'], ['75', '%75'], ['90', '%90'], ['100', '%100'], ['115', '%115']];
+    const zBar = `<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px">
+      <span class="small muted">Önizleme Yakınlaştırma <span class="rep-zoom-lbl">(${zVal === 'fit' ? 'Sığdır' : '%' + zVal})</span></span>
+      <div class="tabs" style="padding:3px">${zoomBtns.map(([v, l]) => `<button type="button" data-act="repZoom" data-v="${v}" class="${zVal === v ? 'on' : ''}" style="min-height:30px;padding:0 10px;font-size:12px">${l}</button>`).join('')}</div>
+    </div>`;
+    const zStyle = zVal === 'fit' ? '' : ` style="zoom:${(+zVal || 100) / 100}"`;
+    return head + tabs + sets + waCard + `<div class="row" style="margin-bottom:12px">${ctl}</div>` + extraCard + zBar + `<div class="paperwrap" data-rep-zoom="${EP.esc(zVal)}"><div class="paperzoom"${zStyle}>${prev}</div></div>`;
   }
 
   /* Sıfır bağımlılıklı PKZIP (store / UTF-8) arşiv üretici — Web toplu WhatsApp PNG ZIP indirme */

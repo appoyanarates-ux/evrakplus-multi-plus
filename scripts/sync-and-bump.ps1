@@ -71,6 +71,7 @@ if (-not $SkipCheck) {
     'packages\ui-shared\public\ttkb-okutma.js',
     'packages\ui-shared\public\solver-bridge.js',
     'packages\ui-shared\public\reports-doc.js',
+    'packages\ui-shared\public\ui-ops.js',
     'packages\ui-shared\public\app.js'
   )
   foreach ($cf in $checkFiles) {

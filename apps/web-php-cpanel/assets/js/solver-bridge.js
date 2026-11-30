@@ -1428,6 +1428,102 @@
     return rows;
   }
 
+  /**
+   * Çoklu öğretmen yük dengeleme önerisi:
+   * Açık saatini / haftalık üst sınırını aşan veya aynı branş/TTKB havuzunda
+   * belirgin biçimde fazla yüklü öğretmenlerden, aynı dersi Ana Branş veya TTKB
+   * kapsamında okutabilecek yükü hafif öğretmenlere kart aktarım önerisi üretir.
+   */
+  function balanceLoadSuggestions(S) {
+    if (!S || !Array.isArray(S.teachers) || !Array.isArray(S.cards)) return [];
+    const simL = loads(S);
+    const capMap = {};
+    for (const t of S.teachers) {
+      capMap[t.id] = Math.min(+t.wmax || 30, openOf(S, t).tot || 30);
+    }
+    const suggestions = [];
+    const usedCards = new Set();
+
+    // 1. Önce kapasite/üst sınır aşan öğretmenler, ardından yüksek yüklüler
+    const donors = S.teachers.slice().sort((a, b) => {
+      const aOver = (simL[a.id] || 0) - capMap[a.id];
+      const bOver = (simL[b.id] || 0) - capMap[b.id];
+      return bOver - aOver || (simL[b.id] || 0) - (simL[a.id] || 0);
+    });
+
+    for (const fromT of donors) {
+      const fromCards = S.cards
+        .filter(c => c.teacherId === fromT.id && !usedCards.has(c.id) && !isRehberCard(S, c))
+        .sort((a, b) => (+a.hours || 0) - (+b.hours || 0));
+
+      for (const card of fromCards) {
+        const h = +card.hours || 0;
+        if (!h) continue;
+        const fromCur = simL[fromT.id] || 0;
+        const fromOver = fromCur > capMap[fromT.id];
+
+        let bestRec = null;
+        let bestScore = -1e9;
+        let bestKind = '';
+
+        for (const toT of S.teachers) {
+          if (toT.id === fromT.id) continue;
+          const m = modeFor(S, toT, card);
+          if (m !== 'brans' && m !== 'ttkb') continue;
+          const toCur = simL[toT.id] || 0;
+          if (toCur + h > capMap[toT.id]) continue;
+          if (tcViolation(S, toT, card)) continue;
+
+          // Yük dengesini iyileştiriyor mu?
+          const diffBefore = fromCur - toCur;
+          const diffAfter = Math.abs((fromCur - h) - (toCur + h));
+          if (!fromOver && (diffBefore < 5 || diffAfter >= diffBefore)) continue;
+          if (fromOver && toCur + h > fromCur) continue;
+
+          const score = (fromOver ? 1000 : 0) + (m === 'brans' ? 120 : 40) + (diffBefore - diffAfter) * 10 - toCur;
+          if (score > bestScore) {
+            bestScore = score;
+            bestRec = toT;
+            bestKind = m;
+          }
+        }
+
+        if (bestRec) {
+          const fromBefore = simL[fromT.id] || 0;
+          const toBefore = simL[bestRec.id] || 0;
+          simL[fromT.id] = fromBefore - h;
+          simL[bestRec.id] = toBefore + h;
+          usedCards.add(card.id);
+          suggestions.push({
+            cardId: card.id,
+            classId: card.classId,
+            className: cName(S, card.classId),
+            subj: card.subj,
+            subjName: SN(S, card.subj),
+            hours: h,
+            fromId: fromT.id,
+            fromName: fromT.name,
+            fromLoad: fromBefore,
+            fromAfter: simL[fromT.id],
+            fromCap: capMap[fromT.id],
+            toId: bestRec.id,
+            toName: bestRec.name,
+            toLoad: toBefore,
+            toAfter: simL[bestRec.id],
+            toCap: capMap[bestRec.id],
+            matchKind: bestKind,
+            reason: fromOver
+              ? `${fromT.name} kapasite sınırını aşıyordu (${fromBefore}/${capMap[fromT.id]} sa)`
+              : `Yük farkı dengelenir (${fromBefore} sa ↔ ${toBefore} sa)`
+          });
+          // Her öğretmen için tek seferde makul sayıda öneri yeterlidir
+          if (simL[fromT.id] <= capMap[fromT.id] && !fromOver) break;
+        }
+      }
+    }
+    return suggestions;
+  }
+
   Object.assign(EP, {
     esc, uid, hrsList, patSum, patFor, parsePat, patOk, autoDefault, partitions, minPats, ensure2,
     blank, demo, v3ToState, migrateState, stateToV3Project, applyV3SolutionToState, sanitizeExportProject,
@@ -1437,7 +1533,7 @@
     buildModel, placedCore, occ, SCOPE, ttkbInfoFor, modeFor, tMode, tcRulesFor, tcHours, tcViolation, tcAll,
     rehberOf, clsStat, pickTeacher, assignCards, setRehber, rehberAuto, findClassSubjCard, newCard, applyTemplate, closeExtra,
     lockedIds, lockedInClosed, lockImpact, impactFor, whyText, whyAt, precheck, quality, editInfoFor,
-    isRehberCard, scheduleInputHash, assignmentAlerts,
+    isRehberCard, scheduleInputHash, assignmentAlerts, balanceLoadSuggestions,
     parseBulkTeachers, parseBulkClasses
   });
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -18,7 +18,7 @@ function loadUiNamespace() {
   ctx.globalThis = ctx;
   ctx.window = ctx;
   vm.createContext(ctx);
-  for (const file of ['meb-data.js', 'ttkb-okutma.js', 'solver-bridge.js', 'reports-doc.js']) {
+  for (const file of ['meb-data.js', 'ttkb-okutma.js', 'solver-bridge.js', 'reports-doc.js', 'ui-ops.js']) {
     const src = fs.readFileSync(path.join(uiDir, file), 'utf8');
     vm.runInContext(src, ctx, { filename: file });
   }
@@ -171,7 +171,7 @@ test('MEB social clubs, admin duty exemption, simplified menus & zero GitHub lin
   assert.equal(st.cards.length, beforeCount);
   assert.ok(EP.findClassSubjCard(st, cls0.id, 'MAT'));
 
-  for (const f of ['index.html', 'styles.css', 'meb-data.js', 'ttkb-okutma.js', 'solver-bridge.js', 'reports-doc.js', 'app.js']) {
+  for (const f of ['index.html', 'styles.css', 'meb-data.js', 'ttkb-okutma.js', 'solver-bridge.js', 'reports-doc.js', 'ui-ops.js', 'app.js']) {
     const content = fs.readFileSync(path.join(uiDir, f), 'utf8');
     assert.ok(!/github\.com/i.test(content), `Found forbidden github.com reference in ${f}`);
   }
@@ -612,4 +612,54 @@ test('TTKB 9 Sayılı Karar monthly-salary course matching, smart auto-assign & 
   r2.teacherId = 'tBil';
   const h2 = EP.scheduleInputHash(S);
   assert.notEqual(h1, h2, 'scheduleInputHash must change when card assignment changes');
+});
+
+test('roadmap: balanceLoadSuggestions detects overload, respects wmax & tcViolation, and ui-ops exports', () => {
+  const EP = loadUiNamespace();
+  assert.equal(typeof EP.createUiOps, 'function', 'ui-ops.js must export EP.createUiOps');
+
+  const S = EP.blank();
+  S.school.type = 'ilk';
+  S.school.D = 5;
+  S.school.P = 7;
+  S.classes = [
+    { id: 'c1', name: '5/A', grade: 5, closed: [], rehber: '' },
+    { id: 'c2', name: '5/B', grade: 5, closed: [], rehber: '' },
+    { id: 'c3', name: '6/A', grade: 6, closed: [], rehber: '' },
+    { id: 'c4', name: '7/A', grade: 7, closed: [], rehber: '' },
+    { id: 'c5', name: '8/A', grade: 8, closed: [], rehber: '' }
+  ];
+  S.teachers = [
+    { id: 't1', name: 'Ali Yılmaz', branch: 'Matematik', dmax: 7, cmax: 4, wmax: 20, av: {}, extra: [] },
+    { id: 't2', name: 'Ayşe Kaya', branch: 'Matematik', dmax: 7, cmax: 4, wmax: 24, av: {}, extra: [] },
+    { id: 't3', name: 'Mehmet Öz', branch: 'Matematik', dmax: 7, cmax: 4, wmax: 8, av: {}, extra: [] }, // düşük wmax
+    { id: 'tReh', name: 'Rehberlik Uzmanı', branch: 'Rehberlik', dmax: 7, cmax: 4, wmax: 30, av: {}, extra: [] }
+  ];
+  const kMat = EP.ensureSubj(S, 'Matematik', 5);
+  const kReh = EP.ensureSubj(S, 'Rehberlik ve Yönlendirme', 5);
+
+  // t1 has 5*5 = 25h > wmax(20), t2 has 5h, t3 has 5h with wmax=8 (cannot fit +5h), plus t1 has Rehberlik
+  const cards = [];
+  for (const c of S.classes) {
+    const cd = EP.newCard(S, c.id, kMat, 5, 'zorunlu');
+    cd.teacherId = 't1';
+    cards.push(cd);
+  }
+  const cdExtra = EP.newCard(S, 'c1', EP.ensureSubj(S, 'Matematik Uygulamaları', 5), 5, 'secmeli');
+  cdExtra.teacherId = 't2';
+  const cdT3 = EP.newCard(S, 'c2', EP.ensureSubj(S, 'Matematik Uygulamaları', 6), 5, 'secmeli');
+  cdT3.teacherId = 't3';
+  const cdReh = EP.newCard(S, 'c1', kReh, 1, 'zorunlu');
+  cdReh.teacherId = 't1';
+
+  // Cap t2 per-class hours at 6 so c1 (5 + 5 = 10 > 6) triggers tcViolation, while c2..c5 (0 + 5 <= 6) remain eligible
+  S.rules = [{ id: 'tc_t2', type: 'tclass', on: true, who: 'ids', ids: ['t2'], scope: 'all', max: 6 }];
+
+  const bals = EP.balanceLoadSuggestions(S);
+  assert.ok(bals.length >= 1, 'Overloaded teacher t1 must generate load-balancing suggestion');
+  assert.ok(bals.every(b => b.fromId === 't1' && b.toId === 't2'), 'Must suggest transfer from t1 to t2 (t3 lacks wmax)');
+  assert.ok(bals.every(b => b.subj !== kReh), 'Rehberlik cards must never be transferred');
+  assert.ok(bals.every(b => b.classId !== 'c1'), 'tcViolation on c1 (5+5 > max 6) must prevent transferring c1 card to t2');
+  assert.equal(bals[0].matchKind, 'brans');
+  assert.ok(bals[0].fromAfter < bals[0].fromLoad && bals[0].toAfter > bals[0].toLoad);
 });
