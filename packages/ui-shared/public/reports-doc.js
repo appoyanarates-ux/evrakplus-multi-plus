@@ -1249,11 +1249,214 @@ body{margin:0;background:#fff}.doc{width:auto!important;min-height:0!important;p
     return { a, b, winner };
   }
 
+  function cloneStateWithPlan(S, plan) {
+    const cards = (plan && plan.cardPatterns)
+      ? (S.cards || []).map(c => (plan.cardPatterns[c.id] ? { ...c, pattern: plan.cardPatterns[c.id] } : c))
+      : (S.cards || []);
+    return { ...S, cards, place: (plan && plan.place) || {} };
+  }
+
+  function teacherWindowStats(S, occObj) {
+    const D = +S.school.D || 5, P = +S.school.P || 7;
+    const out = {};
+    for (const t of S.teachers || []) {
+      const G = occObj.tG[t.id] || {};
+      let gaps = 0, freeDays = 0, totalHours = 0;
+      for (let d = 0; d < D; d++) {
+        let first = -1, last = -1, cnt = 0;
+        for (let p = 0; p < P; p++) {
+          if (G[d + '-' + p]) {
+            if (first < 0) first = p;
+            last = p;
+            cnt++;
+          }
+        }
+        totalHours += cnt;
+        if (cnt > 0) gaps += (last - first + 1 - cnt);
+        else freeDays++;
+      }
+      out[t.id] = { gaps, freeDays, totalHours };
+    }
+    return out;
+  }
+
+  function slotSpanText(pl, len) {
+    if (!pl) return 'Yerleşmemiş';
+    const g = (EP.GUN && EP.GUN[pl.d]) || ('Gün ' + (pl.d + 1));
+    return len > 1 ? `${g} ${pl.p + 1}–${pl.p + len}. ders` : `${g} ${pl.p + 1}. ders`;
+  }
+
+  function sameCellContent(aCell, bCell) {
+    if (!aCell && !bCell) return true;
+    if (!aCell || !bCell) return false;
+    return aCell.card.subj === bCell.card.subj
+      && (aCell.card.teacherId || '') === (bCell.card.teacherId || '')
+      && (aCell.card.coTeacherId || '') === (bCell.card.coTeacherId || '')
+      && aCell.card.classId === bCell.card.classId
+      && aCell.len === bCell.len
+      && aCell.k === bCell.k;
+  }
+
+  function diffSchedules(S, planA, planB) {
+    const cmp = compareSavedPlans(S, planA, planB);
+    const sA = cloneStateWithPlan(S, planA);
+    const sB = cloneStateWithPlan(S, planB);
+    const occA = EP.occ(sA);
+    const occB = EP.occ(sB);
+    const D = +S.school.D || 5, P = +S.school.P || 7;
+    const cm = EP.cardMap(S);
+    const lenMapA = Object.fromEntries(occA.m.bid.map((bid, idx) => [bid, occA.m.blocks[idx].len]));
+    const lenMapB = Object.fromEntries(occB.m.bid.map((bid, idx) => [bid, occB.m.blocks[idx].len]));
+    const allBids = [...new Set([...occA.m.bid, ...occB.m.bid])];
+
+    const blockMoves = [];
+    for (const bid of allBids) {
+      const cd = cm.get(bid.split(':')[0]);
+      if (!cd) continue;
+      const plA = (sA.place || {})[bid] || null;
+      const plB = (sB.place || {})[bid] || null;
+      const lenA = lenMapA[bid] || (+cd.hours || 1);
+      const lenB = lenMapB[bid] || lenA;
+      if (!plA && !plB) continue;
+      if (plA && plB && plA.d === plB.d && plA.p === plB.p && lenA === lenB) continue;
+
+      const t = (S.teachers || []).find(x => x.id === cd.teacherId);
+      const clsName = EP.cName(S, cd.classId);
+      const tNameStr = t ? t.name : 'Öğretmen atanmamış';
+      const subjName = EP.SN(S, cd.subj);
+      const subjShort = EP.SS(S, cd.subj);
+      const len = lenB || lenA;
+      const fromText = slotSpanText(plA, lenA);
+      const toText = slotSpanText(plB, lenB);
+      const status = !plA ? 'added' : !plB ? 'removed' : 'moved';
+      const statusText = status === 'added' ? 'Programa eklendi' : status === 'removed' ? 'Programdan çıktı' : 'Saati/Günü değişti';
+
+      blockMoves.push({
+        bid,
+        classId: cd.classId,
+        className: clsName,
+        teacherId: cd.teacherId || '',
+        teacherName: tNameStr,
+        subj: cd.subj,
+        subjName,
+        subjShort,
+        len,
+        status,
+        statusText,
+        from: plA ? { d: plA.d, p: plA.p, lock: Boolean(plA.lock) } : null,
+        to: plB ? { d: plB.d, p: plB.p, lock: Boolean(plB.lock) } : null,
+        fromText,
+        toText,
+        summaryLine: `${clsName} · ${subjName} (${len} sa · ${tNameStr}): ${fromText} → ${toText}`
+      });
+    }
+
+    const classDiffs = {};
+    const changedClasses = [];
+    for (const c of S.classes || []) {
+      const gA = occA.cG[c.id] || {};
+      const gB = occB.cG[c.id] || {};
+      const diffKeys = [];
+      let aFilled = 0, bFilled = 0;
+      for (let d = 0; d < D; d++) {
+        for (let p = 0; p < P; p++) {
+          const key = d + '-' + p;
+          if (gA[key]) aFilled++;
+          if (gB[key]) bFilled++;
+          if (!sameCellContent(gA[key], gB[key])) diffKeys.push(key);
+        }
+      }
+      const moves = blockMoves.filter(m => m.classId === c.id);
+      const rec = {
+        id: c.id,
+        name: c.name,
+        changedSlots: diffKeys.length,
+        diffKeys,
+        moves,
+        aFilled,
+        bFilled
+      };
+      classDiffs[c.id] = rec;
+      if (diffKeys.length || moves.length) changedClasses.push(rec);
+    }
+
+    const tStatsA = teacherWindowStats(S, occA);
+    const tStatsB = teacherWindowStats(S, occB);
+    const teacherDiffs = {};
+    const changedTeachers = [];
+    for (const t of S.teachers || []) {
+      const gA = occA.tG[t.id] || {};
+      const gB = occB.tG[t.id] || {};
+      const diffKeys = [];
+      for (let d = 0; d < D; d++) {
+        for (let p = 0; p < P; p++) {
+          const key = d + '-' + p;
+          if (!sameCellContent(gA[key], gB[key])) diffKeys.push(key);
+        }
+      }
+      const moves = blockMoves.filter(m => m.teacherId === t.id);
+      const sa = tStatsA[t.id] || { gaps: 0, freeDays: 0, totalHours: 0 };
+      const sb = tStatsB[t.id] || { gaps: 0, freeDays: 0, totalHours: 0 };
+      const rec = {
+        id: t.id,
+        name: t.name,
+        branch: t.branch || '',
+        changedSlots: diffKeys.length,
+        diffKeys,
+        moves,
+        aGaps: sa.gaps,
+        bGaps: sb.gaps,
+        gapDelta: sb.gaps - sa.gaps,
+        aFree: sa.freeDays,
+        bFree: sb.freeDays,
+        freeDelta: sb.freeDays - sa.freeDays,
+        totalHours: Math.max(sa.totalHours, sb.totalHours)
+      };
+      teacherDiffs[t.id] = rec;
+      if (diffKeys.length || moves.length || rec.gapDelta !== 0) changedTeachers.push(rec);
+    }
+
+    const lines = [
+      `KARŞILAŞTIRMA RAPORU: ${cmp.a.name}  ↔  ${cmp.b.name}`,
+      `Yerleşen Blok: ${cmp.a.placed}/${cmp.a.total} → ${cmp.b.placed}/${cmp.b.total} | Öğretmen Pencere (Boşluk): ${cmp.a.teacherGaps} → ${cmp.b.teacherGaps} saat | Kalite: ${cmp.a.score}/100 → ${cmp.b.score}/100`,
+      `Toplam ${blockMoves.length} blok yer değiştirdi/güncellendi (${changedClasses.length} sınıf, ${changedTeachers.length} öğretmen etkilendi).`,
+      ''
+    ];
+    if (changedClasses.length) {
+      lines.push('--- SINIF BAZINDA DEĞİŞİKLİKLER ---');
+      for (const c of changedClasses) {
+        lines.push(`[${c.name}] (${c.moves.length} blok / ${c.changedSlots} ders saati farkı)`);
+        for (const m of c.moves) lines.push(`  • ${m.subjName} (${m.len} sa · ${m.teacherName}): ${m.fromText} → ${m.toText}`);
+      }
+      lines.push('');
+    }
+    if (changedTeachers.length) {
+      lines.push('--- ÖĞRETMEN BAZINDA DEĞİŞİKLİKLER ---');
+      for (const t of changedTeachers) {
+        const gTxt = t.gapDelta < 0 ? `pencere ${t.aGaps}→${t.bGaps} iyileşti` : t.gapDelta > 0 ? `pencere ${t.aGaps}→${t.bGaps}` : `pencere ${t.bGaps}`;
+        lines.push(`[${t.name}] (${t.moves.length} blok · ${gTxt})`);
+        for (const m of t.moves) lines.push(`  • ${m.className} ${m.subjName} (${m.len} sa): ${m.fromText} → ${m.toText}`);
+      }
+    }
+
+    return {
+      cmp,
+      occA,
+      occB,
+      blockMoves,
+      classDiffs,
+      teacherDiffs,
+      changedClasses,
+      changedTeachers,
+      textReport: lines.join('\n')
+    };
+  }
+
   Object.assign(EP, {
     DOC_CSS, RTABS, DUTY_STRATEGIES, AY_AD, rep, donemText, myList, dutyOf, dutyPlaces,
     staffAdminKind, isDutyExempt, dutyExemptReason, clubOptions, clubAuto,
     teacherDailyLoads, defaultYearMonth, dutyClosedSet, toggleDutyClosedDate, clearMonthClosedDates, mebHolidaysForMonth, applyMebHolidaysForMonth, checkMonthlyWeekDup, buildMonthlyDuty, docMonthlyDuty,
     computeEkDers, docEkDers, docClass, docTeacher, docSheet, docDuty, dutyAuto, docsFor, docFile,
-    csvExport, excelExport, wordExport, pngCanvas, buildZipBytes, evaluateSavedPlan, compareSavedPlans, vQuality, vRapor
+    csvExport, excelExport, wordExport, pngCanvas, buildZipBytes, evaluateSavedPlan, compareSavedPlans, diffSchedules, vQuality, vRapor
   });
 })(typeof window !== 'undefined' ? window : globalThis);

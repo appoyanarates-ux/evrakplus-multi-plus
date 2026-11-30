@@ -663,3 +663,59 @@ test('roadmap: balanceLoadSuggestions detects overload, respects wmax & tcViolat
   assert.equal(bals[0].matchKind, 'brans');
   assert.ok(bals[0].fromAfter < bals[0].fromLoad && bals[0].toAfter > bals[0].toLoad);
 });
+
+test('roadmap: EP.diffSchedules detects moved/added blocks, classDiffs, teacherDiffs and textReport', () => {
+  const EP = loadUiNamespace();
+  const S = EP.blank();
+  S.school.D = 5;
+  S.school.P = 6;
+  S.classes = [
+    { id: 'c1', name: '5/A', grade: 5, closed: [] },
+    { id: 'c2', name: '5/B', grade: 5, closed: [] }
+  ];
+  S.teachers = [
+    { id: 't1', name: 'Ali Matematik', branch: 'Matematik', av: {} },
+    { id: 't2', name: 'Ayşe Türkçe', branch: 'Türkçe', av: {} }
+  ];
+  const kMat = EP.ensureSubj(S, 'Matematik', 5);
+  const kTrk = EP.ensureSubj(S, 'Türkçe', 5);
+  const m1 = EP.newCard(S, 'c1', kMat, 2, 'zorunlu'); m1.teacherId = 't1'; m1.pattern = '2'; m1.bmode = 'fixed'; m1.bpats = ['2'];
+  const t1 = EP.newCard(S, 'c1', kTrk, 1, 'zorunlu'); t1.teacherId = 't2'; t1.pattern = '1';
+  const m2 = EP.newCard(S, 'c2', kMat, 1, 'zorunlu'); m2.teacherId = 't1'; m2.pattern = '1';
+
+  // Plan A: m1 at Pzt 1-2 (t1 has gap: Pzt 1-2 and Pzt 4 = 1 gap on c2@Pzt4)
+  const planA = {
+    id: 'alt_main',
+    name: '★ Ana Program',
+    place: {
+      [`${m1.id}:0`]: { d: 0, p: 0, lock: false },
+      [`${m2.id}:0`]: { d: 0, p: 3, lock: false },
+      [`${t1.id}:0`]: { d: 1, p: 0, lock: false }
+    }
+  };
+  // Plan B: move m1 to Pzt 2-3 (eliminates t1 gap -> 0) and keep m2 & t1 identical
+  const planB = {
+    id: 'alt_2',
+    name: 'Alternatif #2',
+    place: {
+      [`${m1.id}:0`]: { d: 0, p: 1, lock: false },
+      [`${m2.id}:0`]: { d: 0, p: 3, lock: false },
+      [`${t1.id}:0`]: { d: 1, p: 0, lock: false }
+    }
+  };
+
+  const diff = EP.diffSchedules(S, planA, planB);
+  assert.equal(diff.blockMoves.length, 1, 'Only m1 moved between Plan A and Plan B');
+  assert.equal(diff.blockMoves[0].status, 'moved');
+  assert.equal(diff.blockMoves[0].classId, 'c1');
+  assert.equal(diff.blockMoves[0].teacherId, 't1');
+  assert.equal(diff.changedClasses.length, 1, 'Only 5/A changed');
+  assert.equal(diff.changedClasses[0].id, 'c1');
+  assert.equal(diff.classDiffs.c1.changedSlots, 3, 'Moving 2h block from p=0..1 to p=1..2 changes 3 slot positions (k=0/k=1)');
+  assert.equal(diff.classDiffs.c2.changedSlots, 0, '5/B did not change');
+  assert.equal(diff.changedTeachers.length, 1, 'Only t1 changed');
+  assert.equal(diff.teacherDiffs.t1.aGaps, 1);
+  assert.equal(diff.teacherDiffs.t1.bGaps, 0);
+  assert.equal(diff.teacherDiffs.t1.gapDelta, -1);
+  assert.ok(diff.textReport.includes('5/A') && diff.textReport.includes('Ali Matematik') && diff.textReport.includes('→'));
+});

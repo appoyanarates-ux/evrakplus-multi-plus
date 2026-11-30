@@ -684,7 +684,20 @@
     H, colorOf, SN, SS, SB,
     fmtUpdateSize: u => fmtUpdateSize(u),
     getHist, snap, commit, save, toast, ask, go, render,
-    downloadBlob, fileName, projJson, showText, requireCloudMembership
+    downloadBlob, fileName, projJson, showText, requireCloudMembership,
+    setAltAsMain: pid => {
+      ensureAltTabsInitialized();
+      syncActiveAltTabFromState();
+      const p = S.altPlans.find(x => x.id === pid);
+      if (!p) return;
+      snap();
+      S.activeAltId = p.id;
+      loadAltTabIntoState(p.id);
+      S.lastSolvedHash = typeof EP.scheduleInputHash === 'function' ? EP.scheduleInputHash(S) : '';
+      S.pendingChangeMenus = [];
+      save(); render();
+      toast(`★ "${p.name}" artık okulun Ana Programı olarak belirlendi! Tüm tablolar, PDF ve çıktılar bu programı kullanacak.`);
+    }
   });
   const {
     loadBalanceCardHtml, savedPlansCard,
@@ -2381,11 +2394,13 @@
         return `<div class="row" style="gap:6px;flex-wrap:wrap">
           <input data-altname="${curPlan.id}" value="${esc(curPlan.name)}" title="Sekme adını düzenle" style="min-height:34px;max-width:170px;font-size:13px;font-weight:600">
           <span class="pill" style="background:var(--infoBg);color:var(--info)" title="Boş pencere ve Ana Programla blok farkı">${curM.gaps} boş · ${diff} blok fark</span>
+          <button class="btn sm" data-act="comparePlans" data-a="${esc(mainPlan.id)}" data-b="${esc(curPlan.id)}" ${running ? 'disabled' : ''} title="Ana Program ile bu alternatifi sınıf, öğretmen ve çarşaf bazında görsel/yazılı karşılaştır">⇄ Ana Programla Karşılaştır</button>
           <button class="btn sm pri" data-act="altSetMain" data-id="${curPlan.id}" ${running ? 'disabled' : ''}>★ Ana Program Yap</button>
           <button class="btn sm danger-ghost" data-act="altDel" data-id="${curPlan.id}" ${running ? 'disabled' : ''}>Sekmeyi Sil</button>
         </div>`;
-      })() : (plans && curPlan ? `<div class="row" style="gap:6px">
+      })() : (plans && curPlan ? `<div class="row" style="gap:6px;flex-wrap:wrap">
         <span class="pill ok">★ Aktif Ana Program</span>
+        ${(plans.length >= 2 || plansCnt > 0) ? `<button class="btn sm" data-act="comparePlans" data-a="${esc(mainPlan.id)}" data-b="${esc((plans.find(p => p.id !== mainPlan.id) || {}).id || '')}" ${running ? 'disabled' : ''} title="Ana Program ile alternatif veya kayıtlı dağıtımları sınıf, öğretmen ve çarşaf bazında karşılaştır">⇄ Karşılaştır (Görsel &amp; Yazı)</button>` : ''}
       </div>` : '')}
     </div>`;
 
@@ -2436,7 +2451,7 @@
       <button class="btn sm ${dtool === 'reh' ? 'on' : ''}" data-act="dtool" data-v="reh">Ortak Rehberlik Saati</button>
       <button class="btn sm ${dtool === 'lock' ? 'on' : ''}" data-act="dtool" data-v="lock">Toplu Kilitleme (${lkCnt})</button>
       <button class="btn sm ${dtool === 'saved' ? 'on' : ''}" data-act="dtool" data-v="saved">Kayıtlı Dağıtımlar (${plansCnt})</button>
-      ${plansCnt ? `<button class="btn sm ghost" data-act="comparePlans">Karşılaştır</button>` : ''}
+      ${((plans && plans.length >= 2) || plansCnt) ? `<button class="btn sm ghost" data-act="comparePlans">⇄ Karşılaştır</button>` : ''}
     </div>`;
 
     let activePanel = '';
@@ -4025,7 +4040,10 @@
       } break;
       case 'importTeachers': openBulkImportModal('teachers'); break;
       case 'importClasses': openBulkImportModal('classes'); break;
-      case 'comparePlans': openComparePlansModal(); break;
+      case 'comparePlans': {
+        syncActiveAltTabFromState();
+        openComparePlansModal(a.dataset.a || '', a.dataset.b || '');
+      } break;
       case 'delSavedPlan': {
         const sp = (S.savedPlans || []).find(x => x.id === id);
         if (!sp) break;

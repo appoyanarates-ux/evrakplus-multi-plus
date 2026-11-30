@@ -418,34 +418,183 @@
         </div>`;
     }
 
-    function openComparePlansModal() {
+    function openComparePlansModal(prefA, prefB) {
       const S = C.S;
-      const plans = Array.isArray(S.savedPlans) ? S.savedPlans : [];
-      if (!plans.length) { C.toast('Karşılaştırmak için önce en az 1 dağıtım kaydedin.'); return; }
-      const curPlan = {
-        id: '__current__',
-        name: 'Mevcut Aktif Program',
-        savedAt: S.updatedAt || new Date().toISOString(),
-        place: S.place || {},
-        cardPatterns: Object.fromEntries((S.cards || []).map(c => [c.id, c.pattern]))
-      };
-      const allOpts = [curPlan, ...plans];
-      let selA = plans.length >= 2 ? plans[0].id : '__current__';
-      let selB = plans.length >= 2 ? plans[1].id : plans[0].id;
+      const savedList = Array.isArray(S.savedPlans) ? S.savedPlans : [];
+      const altList = Array.isArray(S.altPlans) ? S.altPlans : [];
+      const curTabId = (S.ui && S.ui.altTabId) || S.activeAltId || '';
+      const allOpts = [];
+
+      if (altList.length) {
+        for (const ap of altList) {
+          const isMain = ap.id === S.activeAltId;
+          const isLive = ap.id === curTabId;
+          allOpts.push({
+            id: 'alt:' + ap.id,
+            rawId: ap.id,
+            source: 'alt',
+            name: (isMain ? '★ ' : '') + ap.name,
+            label: (isMain ? '★ ' + ap.name + ' (Ana Program)' : ap.name + ' (Alternatif)'),
+            savedAt: ap.createdAt || '',
+            place: isLive ? (S.place || {}) : (ap.place || {}),
+            cardPatterns: Object.fromEntries((S.cards || []).map(c => [c.id, c.pattern]))
+          });
+        }
+      } else {
+        allOpts.push({
+          id: '__current__',
+          rawId: '__current__',
+          source: 'cur',
+          name: 'Mevcut Aktif Program',
+          label: 'Mevcut Aktif Program',
+          savedAt: S.updatedAt || new Date().toISOString(),
+          place: S.place || {},
+          cardPatterns: Object.fromEntries((S.cards || []).map(c => [c.id, c.pattern]))
+        });
+      }
+
+      for (const sp of savedList) {
+        allOpts.push({
+          id: 'sav:' + sp.id,
+          rawId: sp.id,
+          source: 'saved',
+          name: sp.name,
+          label: 'Kayıtlı: ' + sp.name,
+          savedAt: sp.savedAt || '',
+          place: sp.place || {},
+          cardPatterns: sp.cardPatterns || null
+        });
+      }
+
+      if (allOpts.length < 2) {
+        C.toast('Karşılaştırmak için en az 2 sekme (ör. "+ Yeni Alternatif" açın) veya 1 kayıtlı dağıtım gereklidir.');
+        return;
+      }
+
+      const findOpt = key => allOpts.find(x => x.id === key || x.rawId === key);
+      let selA = (findOpt(prefA) || findOpt(S.activeAltId) || allOpts[0]).id;
+      let selB = (findOpt(prefB) || allOpts.find(x => x.id !== selA && x.rawId === curTabId) || allOpts.find(x => x.id !== selA) || allOpts[1]).id;
+      let vtab = 'summary'; // 'summary' | 'class' | 'teacher' | 'csh' | 'tsh'
+      let selCls = (S.classes[0] && S.classes[0].id) || '';
+      let selTch = (S.teachers[0] && S.teachers[0].id) || '';
+      let shMode = 'merged'; // 'merged' | 'split'
+      let onlyChanged = false;
+      let listQ = '';
 
       const M = $('#modalRoot');
+      const D = +S.school.D || 5, P = +S.school.P || 7;
+      const tShortStr = t => t ? (EP.tShort ? EP.tShort(t) : (t.short || (t.name || '').split(/\s+/).map(w => w[0]).join('').slice(0, 3))) : '—';
+      const cNameStr = cid => EP.cName ? EP.cName(S, cid) : (((S.classes || []).find(c => c.id === cid) || {}).name || '');
+
+      const cellSig = cell => {
+        if (!cell) return '';
+        return `${cell.card.subj}|${cell.card.teacherId || ''}|${cell.card.coTeacherId || ''}|${cell.card.classId}|${cell.len}|${cell.k}`;
+      };
+
+      const renderMiniGrid = (side, ent, kind, occSelf, occOther, planLabel) => {
+        const tm = EP.times ? EP.times(S, kind === 'c' ? ent.shift : undefined) : [];
+        const gSelf = (kind === 'c' ? occSelf.cG : occSelf.tG)[ent.id] || {};
+        const gOther = (kind === 'c' ? occOther.cG : occOther.tG)[ent.id] || {};
+        let chgCnt = 0;
+        const rowsHtml = Array.from({ length: P }, (_, p) => `<tr><th class="pl"><b>${p + 1}. ders</b><small>${esc(tm[p] || '')}</small></th>${GUN.slice(0, D).map((g, d) => {
+          const key = d + '-' + p;
+          const cell = gSelf[key], oth = gOther[key];
+          const same = cellSig(cell) === cellSig(oth);
+          if (!same) chgCnt++;
+          const closed = kind === 'c' ? (ent.closed || []).includes(key) : (ent.av || {})[key] === 1;
+          let cls = 'cell', inner = '';
+          if (cell) {
+            const cd = cell.card, t = (S.teachers || []).find(z => z.id === cd.teacherId);
+            const t2 = cd.coTeacherId && cd.coTeacherId !== cd.teacherId ? (S.teachers || []).find(z => z.id === cd.coTeacherId) : null;
+            cls += ' ' + C.colorOf(cd.subj) + (cell.k ? ' cont' : '') + (same ? ' diff-same' : (side === 'A' ? ' diff-a' : ' diff-b'));
+            const badge = (!same && !cell.k) ? `<span class="diff-badge ${side === 'A' ? 'a' : 'b'}">${side === 'A' ? 'Eski' : 'Yeni'}</span>` : '';
+            inner = `${badge}<span class="s">${esc(C.SS(cd.subj))}${cell.k ? '' : cell.len > 1 ? ' <small>×' + cell.len + '</small>' : ''}</span>${cell.k ? '' : `<span class="x">${kind === 'c' ? esc(tShortStr(t)) + (t2 ? '+' + esc(tShortStr(t2)) : '') : esc(cNameStr(cd.classId))}</span>`}`;
+          } else {
+            if (closed) cls += ' closed';
+            cls += same ? ' diff-same' : ' diff-empty-chg';
+            if (!same) inner = `<span class="diff-badge ${side === 'A' ? 'a' : 'b'}">${side === 'A' ? 'Boştu' : 'Boşaldı'}</span>`;
+          }
+          return `<td class="${cls}">${inner}</td>`;
+        }).join('')}</tr>`).join('');
+        return `<div class="cmp-panel">
+          <div class="cmp-hd">
+            <div class="row" style="gap:6px"><span class="cmp-tag ${side === 'A' ? 'a' : 'b'}">${side}</span><b>${esc(planLabel)}</b></div>
+            <span class="small muted">${chgCnt ? `${chgCnt} hücre farklı` : 'Fark yok'}</span>
+          </div>
+          <div class="scroll"><table class="tt"><thead><tr><th class="pl"></th>${GUN.slice(0, D).map(g => `<th>${g}</th>`).join('')}</tr></thead><tbody>${rowsHtml}</tbody></table></div>
+        </div>`;
+      };
+
+      const renderMergedSheet = (kind, diff, pA, pB, filterChanged) => {
+        const entsAll = kind === 'c' ? (S.classes || []) : (S.teachers || []);
+        const diffMap = kind === 'c' ? diff.classDiffs : diff.teacherDiffs;
+        const ents = filterChanged ? entsAll.filter(e => (diffMap[e.id] && diffMap[e.id].changedSlots > 0)) : entsAll;
+        if (!ents.length) return '<div class="msg ok"><span class="ic">✓</span><div><b>Fark yok!</b> İki program arasında bu görünümde hiçbir hücre değişikliği bulunamadı.</div><span></span></div>';
+        const lblOf = cell => cell ? (kind === 'c' ? C.SS(cell.card.subj) : cNameStr(cell.card.classId)) : 'BOŞ';
+        return `<div class="scroll"><table class="sh sh-diff"><thead><tr><th></th>${GUN.slice(0, D).map(g => `<th class="dh" colspan="${P}">${g}</th>`).join('')}</tr><tr><th></th>${GUN.slice(0, D).map(() => Array.from({ length: P }, (_, p) => `<th${p === 0 ? ' class="dh"' : ''}>${p + 1}</th>`).join('')).join('')}</tr></thead><tbody>
+          ${ents.map(e => {
+            const gA = (kind === 'c' ? diff.occA.cG : diff.occA.tG)[e.id] || {};
+            const gB = (kind === 'c' ? diff.occB.cG : diff.occB.tG)[e.id] || {};
+            const rec = diffMap[e.id] || { changedSlots: 0 };
+            return `<tr><td class="nm">${esc(e.name)}<small>${rec.changedSlots ? `<b style="color:var(--warn)">${rec.changedSlots} fark</b>` : 'Değişmedi'}${kind === 't' && rec.gapDelta ? ` · pencere ${rec.aGaps}→${rec.bGaps}` : ''}</small></td>${Array.from({ length: D * P }, (_, s) => {
+              const d = (s / P) | 0, p = s % P, key = d + '-' + p;
+              const cA = gA[key], cB = gB[key], same = cellSig(cA) === cellSig(cB);
+              const closed = kind === 'c' ? (e.closed || []).includes(key) : (e.av || {})[key] === 1;
+              let cls = p === 0 ? 'd0' : '', inner = '', tip = '';
+              if (same) {
+                if (cA) { cls += ' ' + C.colorOf(cA.card.subj) + ' diff-same'; inner = esc(lblOf(cA)); }
+                else { if (closed) cls += ' closed'; cls += ' diff-same'; }
+              } else {
+                cls += ' diff-comb';
+                const aTxt = lblOf(cA), bTxt = lblOf(cB);
+                inner = `<span class="sh-comb-a">${esc(aTxt)}</span><span class="sh-comb-b">→ ${esc(bTxt)}</span>`;
+                tip = `${GUN[d]} ${p + 1}. ders · ${pA.name}: ${cA ? C.SN(cA.card.subj) : 'Boş'} → ${pB.name}: ${cB ? C.SN(cB.card.subj) : 'Boş'}`;
+              }
+              return `<td class="${cls}"${tip ? ` title="${esc(tip)}"` : ''}>${inner}</td>`;
+            }).join('')}</tr>`;
+          }).join('')}</tbody></table></div>`;
+      };
+
+      const renderSideSheet = (side, kind, occSelf, occOther, planLabel, diffMap, filterChanged) => {
+        const entsAll = kind === 'c' ? (S.classes || []) : (S.teachers || []);
+        const ents = filterChanged ? entsAll.filter(e => (diffMap[e.id] && diffMap[e.id].changedSlots > 0)) : entsAll;
+        if (!ents.length) return '';
+        const lblOf = cell => cell ? (kind === 'c' ? C.SS(cell.card.subj) : cNameStr(cell.card.classId)) : '';
+        return `<div class="cmp-panel" style="margin-bottom:12px">
+          <div class="cmp-hd"><div class="row" style="gap:6px"><span class="cmp-tag ${side === 'A' ? 'a' : 'b'}">${side}</span><b>${esc(planLabel)}</b></div><span class="small muted">${kind === 'c' ? 'Sınıf Çarşafı' : 'Öğretmen Çarşafı'}</span></div>
+          <div class="scroll"><table class="sh"><thead><tr><th></th>${GUN.slice(0, D).map(g => `<th class="dh" colspan="${P}">${g}</th>`).join('')}</tr><tr><th></th>${GUN.slice(0, D).map(() => Array.from({ length: P }, (_, p) => `<th${p === 0 ? ' class="dh"' : ''}>${p + 1}</th>`).join('')).join('')}</tr></thead><tbody>
+            ${ents.map(e => {
+              const gS = (kind === 'c' ? occSelf.cG : occSelf.tG)[e.id] || {};
+              const gO = (kind === 'c' ? occOther.cG : occOther.tG)[e.id] || {};
+              return `<tr><td class="nm">${esc(e.name)}<small>${(diffMap[e.id] || {}).changedSlots || 0} saat fark</small></td>${Array.from({ length: D * P }, (_, s) => {
+                const d = (s / P) | 0, p = s % P, key = d + '-' + p, cS = gS[key], cO = gO[key];
+                const same = cellSig(cS) === cellSig(cO);
+                const closed = kind === 'c' ? (e.closed || []).includes(key) : (e.av || {})[key] === 1;
+                let cls = p === 0 ? 'd0' : '', inner = '';
+                if (cS) {
+                  cls += ' ' + C.colorOf(cS.card.subj) + (same ? ' diff-same' : (side === 'A' ? ' diff-a' : ' diff-b'));
+                  inner = esc(lblOf(cS));
+                } else {
+                  if (closed) cls += ' closed';
+                  cls += same ? ' diff-same' : ' diff-empty-chg';
+                }
+                return `<td class="${cls}">${inner}</td>`;
+              }).join('')}</tr>`;
+            }).join('')}</tbody></table></div>
+        </div>`;
+      };
+
       const draw = () => {
         const pA = allOpts.find(x => x.id === selA) || allOpts[0];
         const pB = allOpts.find(x => x.id === selB) || allOpts[allOpts.length - 1];
-        const cmp = EP.compareSavedPlans(S, pA, pB);
+        const diff = EP.diffSchedules(S, pA, pB);
+        const cmp = diff.cmp;
         const A = cmp.a, B = cmp.b;
+
         const winCell = (av, bv, higherBetter) => {
           if (av === bv) return ['', ''];
           const aWin = higherBetter ? av > bv : av < bv;
-          return [
-            aWin ? ' style="color:var(--ok);font-weight:700"' : '',
-            !aWin ? ' style="color:var(--ok);font-weight:700"' : ''
-          ];
+          return [aWin ? ' style="color:var(--ok);font-weight:700"' : '', !aWin ? ' style="color:var(--ok);font-weight:700"' : ''];
         };
         const [cP1, cP2] = winCell(A.placed, B.placed, true);
         const [cG1, cG2] = winCell(A.teacherGaps, B.teacherGaps, false);
@@ -453,36 +602,204 @@
         const [cS1, cS2] = winCell(A.classSpread, B.classSpread, false);
         const [cQ1, cQ2] = winCell(A.score, B.score, true);
 
-        M.innerHTML = `<div class="modal"><div class="box" style="width:min(720px,100%)">
-          <h2>Kayıtlı Dağıtımları Karşılaştır</h2>
-          <p class="small muted">İki ders dağıtımını yerleşim oranı, öğretmen ara boşlukları (pencere), boş gün sayısı ve kalite puanı açısından yan yana inceleyin.</p>
-          <div class="grid2" style="gap:10px;margin:10px 0">
-            <label class="f">1. Dağıtım (A)<select id="cmpSelA">${allOpts.map(x => `<option value="${esc(x.id)}" ${x.id === pA.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
-            <label class="f">2. Dağıtım (B)<select id="cmpSelB">${allOpts.map(x => `<option value="${esc(x.id)}" ${x.id === pB.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
+        const navTabs = `<div class="tabs" style="flex-wrap:wrap;margin:2px 0">
+          <button data-cmptab="summary" class="${vtab === 'summary' ? 'on' : ''}">Özet &amp; Değişen Bloklar (${diff.blockMoves.length})</button>
+          <button data-cmptab="class" class="${vtab === 'class' ? 'on' : ''}">Sınıf Bazında (${diff.changedClasses.length}/${(S.classes || []).length})</button>
+          <button data-cmptab="teacher" class="${vtab === 'teacher' ? 'on' : ''}">Öğretmen Bazında (${diff.changedTeachers.length}/${(S.teachers || []).length})</button>
+          <button data-cmptab="csh" class="${vtab === 'csh' ? 'on' : ''}">Sınıf Çarşafı (${diff.changedClasses.length} fark)</button>
+          <button data-cmptab="tsh" class="${vtab === 'tsh' ? 'on' : ''}">Öğretmen Çarşafı (${diff.changedTeachers.length} fark)</button>
+        </div>`;
+
+        let bodyHtml = '';
+        if (vtab === 'summary') {
+          const ql = listQ.toLocaleLowerCase('tr').trim();
+          const filteredMoves = ql
+            ? diff.blockMoves.filter(m => (m.summaryLine + ' ' + m.statusText).toLocaleLowerCase('tr').includes(ql))
+            : diff.blockMoves;
+          const gapD = B.teacherGaps - A.teacherGaps;
+          bodyHtml = `<div class="kpis" style="margin:4px 0 8px">
+              <div class="kpi"><small>Yeri Değişen / Farklı Blok</small><b>${diff.blockMoves.length}</b><span>toplam ${A.total} blok içinde</span></div>
+              <div class="kpi"><small>Etkilenen Sınıf</small><b>${diff.changedClasses.length} / ${(S.classes || []).length}</b><span>programı değişen şube</span></div>
+              <div class="kpi"><small>Etkilenen Öğretmen</small><b>${diff.changedTeachers.length} / ${(S.teachers || []).length}</b><span>ders saati yeri değişen</span></div>
+              <div class="kpi"><small>Pencere (Boşluk) Farkı</small><b style="color:${gapD < 0 ? 'var(--ok)' : gapD > 0 ? 'var(--warn)' : 'inherit'}">${gapD > 0 ? '+' + gapD : gapD} saat</b><span>${A.teacherGaps} → ${B.teacherGaps} saat</span></div>
+            </div>
+            <div class="scroll"><table class="tbl">
+              <thead><tr><th>Ölçüt</th><th class="n"><span class="cmp-tag a">A</span> ${esc(A.name)}</th><th class="n"><span class="cmp-tag b">B</span> ${esc(B.name)}</th></tr></thead>
+              <tbody>
+                <tr><td><b>Yerleşen / Toplam Blok</b></td><td class="n"${cP1}>${A.placed} / ${A.total}</td><td class="n"${cP2}>${B.placed} / ${B.total}</td></tr>
+                <tr><td><b>Dağıtılamayan Blok</b></td><td class="n">${A.unplaced}</td><td class="n">${B.unplaced}</td></tr>
+                <tr><td><b>Kilitli Blok</b></td><td class="n">${A.locked}</td><td class="n">${B.locked}</td></tr>
+                <tr><td><b>Öğretmen Ara Boşluğu (Pencere · az = iyi)</b></td><td class="n"${cG1}>${A.teacherGaps} saat</td><td class="n"${cG2}>${B.teacherGaps} saat</td></tr>
+                <tr><td><b>Öğretmen Toplam Boş Günü (çok = iyi)</b></td><td class="n"${cF1}>${A.teacherFreeDays} gün</td><td class="n"${cF2}>${B.teacherFreeDays} gün</td></tr>
+                <tr><td><b>Sınıf Gün Dağılım Farkı (az = dengeli)</b></td><td class="n"${cS1}>${A.classSpread}</td><td class="n"${cS2}>${B.classSpread}</td></tr>
+                <tr><td><b>Genel Kalite Puanı</b></td><td class="n"${cQ1}><b>${A.score} / 100</b>${cmp.winner === 'A' ? ' <span class="pill ok">Önde</span>' : ''}</td><td class="n"${cQ2}><b>${B.score} / 100</b>${cmp.winner === 'B' ? ' <span class="pill ok">Önde</span>' : ''}</td></tr>
+              </tbody>
+            </table></div>
+            <div class="card" style="margin-top:10px;padding:12px 14px">
+              <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px">
+                <div><b>Yazılı Değişiklik Dökümü (${filteredMoves.length})</b> <span class="small muted">· hangi dersin hangi gün/saate taşındığını satır satır görün</span></div>
+                <input id="cmpListQ" value="${esc(listQ)}" placeholder="Ara: sınıf, öğretmen, ders…" style="min-height:32px;max-width:240px;font-size:12.5px">
+              </div>
+              ${filteredMoves.length ? `<div class="scroll" style="max-height:240px"><table class="tbl tbl-compact"><thead><tr><th>Şube</th><th>Ders</th><th>Öğretmen</th><th><span class="cmp-tag a">A</span> Önceki Yer</th><th><span class="cmp-tag b">B</span> Yeni Yer</th><th>Durum</th></tr></thead><tbody>
+                ${filteredMoves.map(m => `<tr>
+                  <td><b>${esc(m.className)}</b></td>
+                  <td><span class="tag ${C.colorOf(m.subj)}">${esc(m.subjShort)}</span> ${esc(m.subjName)} <span class="small muted">(${m.len}s)</span></td>
+                  <td class="small">${esc(m.teacherName)}</td>
+                  <td class="small" style="color:light-dark(#9a3412,#fdba74)">${esc(m.fromText)}</td>
+                  <td class="small" style="color:light-dark(#065f46,#6ee7b7);font-weight:700">${esc(m.toText)}</td>
+                  <td><span class="tag" style="background:${m.status === 'added' ? 'var(--okBg)' : m.status === 'removed' ? 'var(--errBg)' : 'var(--warnBg)'};color:${m.status === 'added' ? 'var(--ok)' : m.status === 'removed' ? 'var(--err)' : 'var(--warn)'}">${m.statusText}</span></td>
+                </tr>`).join('')}
+              </tbody></table></div>` : `<div class="msg ok"><span class="ic">✓</span><div><b>Fark yok!</b> ${listQ ? 'Aramayla eşleşen değişiklik bulunamadı.' : 'İki dağıtım blok yerleşimi açısından birebir aynı.'}</div><span></span></div>`}
+            </div>`;
+        } else if (vtab === 'class') {
+          const allCls = S.classes || [];
+          const clsList = onlyChanged && diff.changedClasses.length ? allCls.filter(c => (diff.classDiffs[c.id] || {}).changedSlots > 0) : allCls;
+          const curC = clsList.find(c => c.id === selCls) || clsList[0] || allCls[0];
+          if (curC) selCls = curC.id;
+          const cInfo = curC ? diff.classDiffs[curC.id] : null;
+          bodyHtml = curC ? `<div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <div class="ent-nav">
+                <button class="btn sm ghost" id="cmpEntPrev" ${clsList.length <= 1 ? 'disabled' : ''}>◀</button>
+                <select id="cmpEntSel">${clsList.map(c => { const r = diff.classDiffs[c.id]; return `<option value="${esc(c.id)}" ${c.id === curC.id ? 'selected' : ''}>${esc(c.name)}${r && r.changedSlots ? ` (● ${r.changedSlots} saat fark)` : ' (Aynı)'}</option>`; }).join('')}</select>
+                <button class="btn sm ghost" id="cmpEntNext" ${clsList.length <= 1 ? 'disabled' : ''}>▶</button>
+              </div>
+              <label class="row small" style="gap:6px"><input type="checkbox" id="cmpOnlyChg" ${onlyChanged ? 'checked' : ''}> Sadece değişikliğe uğrayan sınıfları göster (${diff.changedClasses.length})</label>
+            </div>
+            <div class="cmp-split">
+              ${renderMiniGrid('A', curC, 'c', diff.occA, diff.occB, pA.name)}
+              ${renderMiniGrid('B', curC, 'c', diff.occB, diff.occA, pB.name)}
+            </div>
+            <div class="card" style="padding:12px 14px">
+              <b>${esc(curC.name)} — Yazılı Değişiklik Özeti (${cInfo ? cInfo.moves.length : 0} blok · ${cInfo ? cInfo.changedSlots : 0} ders saati farkı)</b>
+              ${cInfo && cInfo.moves.length ? `<ul style="margin:8px 0 0 18px;line-height:1.6;font-size:13px">${cInfo.moves.map(m => `<li><b>${esc(m.subjName)}</b> (${m.len} sa · ${esc(m.teacherName)}): <span style="color:light-dark(#9a3412,#fdba74)">${esc(m.fromText)}</span> → <b style="color:light-dark(#065f46,#6ee7b7)">${esc(m.toText)}</b></li>`).join('')}</ul>` : '<p class="small muted" style="margin-top:6px">Bu sınıfın haftalık ders programında iki dağıtım arasında hiçbir fark yok.</p>'}
+            </div>` : '<div class="empty">Sınıf bulunamadı.</div>';
+        } else if (vtab === 'teacher') {
+          const allTch = S.teachers || [];
+          const tchList = onlyChanged && diff.changedTeachers.length ? allTch.filter(t => (diff.teacherDiffs[t.id] || {}).changedSlots > 0) : allTch;
+          const curT = tchList.find(t => t.id === selTch) || tchList[0] || allTch[0];
+          if (curT) selTch = curT.id;
+          const tInfo = curT ? diff.teacherDiffs[curT.id] : null;
+          bodyHtml = curT ? `<div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <div class="ent-nav">
+                <button class="btn sm ghost" id="cmpEntPrev" ${tchList.length <= 1 ? 'disabled' : ''}>◀</button>
+                <select id="cmpEntSel">${tchList.map(t => { const r = diff.teacherDiffs[t.id]; return `<option value="${esc(t.id)}" ${t.id === curT.id ? 'selected' : ''}>${esc(t.name)}${r && r.changedSlots ? ` (● ${r.changedSlots} saat · pencere ${r.aGaps}→${r.bGaps})` : ' (Aynı)'}</option>`; }).join('')}</select>
+                <button class="btn sm ghost" id="cmpEntNext" ${tchList.length <= 1 ? 'disabled' : ''}>▶</button>
+              </div>
+              <div class="row" style="gap:10px">
+                ${tInfo ? `<span class="pill ${tInfo.gapDelta < 0 ? 'ok' : tInfo.gapDelta > 0 ? 'warn' : ''}">Pencere (Boşluk): ${tInfo.aGaps} → ${tInfo.bGaps} saat</span><span class="pill">Boş gün: ${tInfo.aFree} → ${tInfo.bFree}</span>` : ''}
+                <label class="row small" style="gap:6px"><input type="checkbox" id="cmpOnlyChg" ${onlyChanged ? 'checked' : ''}> Sadece değişen öğretmenler (${diff.changedTeachers.length})</label>
+              </div>
+            </div>
+            <div class="cmp-split">
+              ${renderMiniGrid('A', curT, 't', diff.occA, diff.occB, pA.name)}
+              ${renderMiniGrid('B', curT, 't', diff.occB, diff.occA, pB.name)}
+            </div>
+            <div class="card" style="padding:12px 14px">
+              <b>${esc(curT.name)} — Yazılı Değişiklik Özeti (${tInfo ? tInfo.moves.length : 0} blok · ${tInfo ? tInfo.changedSlots : 0} ders saati farkı)</b>
+              ${tInfo && tInfo.moves.length ? `<ul style="margin:8px 0 0 18px;line-height:1.6;font-size:13px">${tInfo.moves.map(m => `<li><b>${esc(m.className)} · ${esc(m.subjName)}</b> (${m.len} sa): <span style="color:light-dark(#9a3412,#fdba74)">${esc(m.fromText)}</span> → <b style="color:light-dark(#065f46,#6ee7b7)">${esc(m.toText)}</b></li>`).join('')}</ul>` : '<p class="small muted" style="margin-top:6px">Bu öğretmenin haftalık ders programında iki dağıtım arasında hiçbir fark yok.</p>'}
+            </div>` : '<div class="empty">Öğretmen bulunamadı.</div>';
+        } else {
+          const isClsSheet = vtab === 'csh';
+          const kind = isClsSheet ? 'c' : 't';
+          const chgRows = isClsSheet ? diff.changedClasses : diff.changedTeachers;
+          const diffMap = isClsSheet ? diff.classDiffs : diff.teacherDiffs;
+          bodyHtml = `<div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <div class="tabs" style="padding:3px">
+                <button data-cmpshm="merged" class="${shMode === 'merged' ? 'on' : ''}" style="min-height:30px;padding:0 10px;font-size:12px">Birleşik Fark Çarşafı (A → B)</button>
+                <button data-cmpshm="split" class="${shMode === 'split' ? 'on' : ''}" style="min-height:30px;padding:0 10px;font-size:12px">Alt-Üst İki Tam Çarşaf (A ve B)</button>
+              </div>
+              <label class="row small" style="gap:6px"><input type="checkbox" id="cmpOnlyChg" ${onlyChanged ? 'checked' : ''}> Yalnızca değişen ${isClsSheet ? 'sınıfları' : 'öğretmenleri'} göster (${chgRows.length})</label>
+            </div>
+            ${shMode === 'merged'
+              ? renderMergedSheet(kind, diff, pA, pB, onlyChanged)
+              : (renderSideSheet('A', kind, diff.occA, diff.occB, pA.name, diffMap, onlyChanged) + renderSideSheet('B', kind, diff.occB, diff.occA, pB.name, diffMap, onlyChanged) || '<div class="msg ok"><span class="ic">✓</span><div><b>Fark yok!</b></div><span></span></div>')}
+            <div class="card" style="padding:12px 14px">
+              <b>${isClsSheet ? 'Sınıf Çarşafı' : 'Öğretmen Çarşafı'} — Yazılı Fark Özeti (${chgRows.length} ${isClsSheet ? 'sınıf' : 'öğretmen'})</b>
+              ${chgRows.length ? `<div class="scroll" style="max-height:220px;margin-top:8px"><table class="tbl tbl-compact"><thead><tr><th>${isClsSheet ? 'Şube' : 'Öğretmen'}</th><th class="n">Farklı Saat</th><th>Değişen Dersler (A → B)</th></tr></thead><tbody>
+                ${chgRows.map(r => `<tr><td><b>${esc(r.name)}</b>${!isClsSheet && r.gapDelta ? `<br><small class="muted">Pencere: ${r.aGaps}→${r.bGaps}</small>` : ''}</td><td class="n">${r.changedSlots}</td><td class="small">${r.moves.map(m => `${isClsSheet ? esc(m.subjName) : esc(m.className + ' ' + m.subjShort)}: ${esc(m.fromText)} → <b>${esc(m.toText)}</b>`).join(' · ')}</td></tr>`).join('')}
+              </tbody></table></div>` : '<p class="small muted" style="margin-top:6px">İki program bu çarşaf görünümünde tamamen aynıdır.</p>'}
+            </div>`;
+        }
+
+        const applyLabelA = pA.source === 'alt' ? `★ A'yı (${pA.name}) Ana Program Yap` : `A'yı (${pA.name}) Uygula`;
+        const applyLabelB = pB.source === 'alt' ? `★ B'yi (${pB.name}) Ana Program Yap` : `B'yi (${pB.name}) Uygula`;
+
+        M.innerHTML = `<div class="modal"><div class="box cmp-box">
+          <div class="row" style="justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap">
+            <div>
+              <h2>Ana Program &amp; Alternatif Dağıtım Karşılaştırma</h2>
+              <p class="small muted">Sınıf, öğretmen, sınıf çarşafı ve öğretmen çarşafı bazında hem görsel hem yazılı farkları inceleyin.</p>
+            </div>
+            <div class="legend">
+              <span><i style="background:light-dark(#fffbeb,#451a03);box-shadow:inset 0 0 0 2px #d97706"></i>A (Önceki/Ana) fark</span>
+              <span><i style="background:light-dark(#ecfdf5,#052e16);box-shadow:inset 0 0 0 2px #059669"></i>B (Alternatif/Yeni) fark</span>
+            </div>
           </div>
-          <div class="scroll"><table class="tbl">
-            <thead><tr><th>Ölçüt</th><th class="n">${esc(A.name)}</th><th class="n">${esc(B.name)}</th></tr></thead>
-            <tbody>
-              <tr><td><b>Yerleşen / Toplam Blok</b></td><td class="n"${cP1}>${A.placed} / ${A.total}</td><td class="n"${cP2}>${B.placed} / ${B.total}</td></tr>
-              <tr><td><b>Dağıtılamayan Blok</b></td><td class="n">${A.unplaced}</td><td class="n">${B.unplaced}</td></tr>
-              <tr><td><b>Kilitli Blok</b></td><td class="n">${A.locked}</td><td class="n">${B.locked}</td></tr>
-              <tr><td><b>Öğretmen Ara Boşluğu (Pencere · az = iyi)</b></td><td class="n"${cG1}>${A.teacherGaps} saat</td><td class="n"${cG2}>${B.teacherGaps} saat</td></tr>
-              <tr><td><b>Öğretmen Toplam Boş Günü (çok = iyi)</b></td><td class="n"${cF1}>${A.teacherFreeDays} gün</td><td class="n"${cF2}>${B.teacherFreeDays} gün</td></tr>
-              <tr><td><b>Sınıf Gün Dağılım Farkı (az = dengeli)</b></td><td class="n"${cS1}>${A.classSpread}</td><td class="n"${cS2}>${B.classSpread}</td></tr>
-              <tr><td><b>Genel Kalite Puanı</b></td><td class="n"${cQ1}><b>${A.score} / 100</b>${cmp.winner === 'A' ? ' <span class="pill ok">Önde</span>' : ''}</td><td class="n"${cQ2}><b>${B.score} / 100</b>${cmp.winner === 'B' ? ' <span class="pill ok">Önde</span>' : ''}</td></tr>
-            </tbody>
-          </table></div>
-          <div class="row" style="justify-content:flex-end;margin-top:12px">
-            ${pA.id !== '__current__' ? `<button class="btn" id="cmpApplyA">A'yı Uygula</button>` : ''}
-            ${pB.id !== '__current__' ? `<button class="btn pri" id="cmpApplyB">B'yi Uygula</button>` : ''}
-            <button class="btn ghost" id="cmpClose">Kapat</button>
+          <div class="row" style="gap:8px;align-items:flex-end;flex-wrap:wrap">
+            <label class="f" style="flex:1;min-width:220px"><span class="cmp-tag a">A</span> Karşılaştırılan 1. Program<select id="cmpSelA">${allOpts.map(x => `<option value="${esc(x.id)}" ${x.id === pA.id ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}</select></label>
+            <button class="btn sm ghost" id="cmpSwap" title="A ve B programlarını yer değiştir" style="margin-bottom:2px">⇄ Yer Değiştir</button>
+            <label class="f" style="flex:1;min-width:220px"><span class="cmp-tag b">B</span> Karşılaştırılan 2. Program<select id="cmpSelB">${allOpts.map(x => `<option value="${esc(x.id)}" ${x.id === pB.id ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}</select></label>
+          </div>
+          ${navTabs}
+          ${bodyHtml}
+          <div class="row" style="justify-content:space-between;margin-top:6px;gap:8px;flex-wrap:wrap">
+            <button class="btn sm" id="cmpCopyTxt">Yazılı Fark Raporunu Kopyala</button>
+            <div class="row" style="gap:8px;flex-wrap:wrap">
+              ${pA.rawId !== '__current__' && !(pA.source === 'alt' && pA.rawId === S.activeAltId) ? `<button class="btn" id="cmpApplyA">${esc(applyLabelA)}</button>` : ''}
+              ${pB.rawId !== '__current__' && !(pB.source === 'alt' && pB.rawId === S.activeAltId) ? `<button class="btn pri" id="cmpApplyB">${esc(applyLabelB)}</button>` : ''}
+              <button class="btn ghost" id="cmpClose">Kapat</button>
+            </div>
           </div>
         </div></div>`;
+
         $('#cmpSelA').addEventListener('change', e => { selA = e.target.value; draw(); });
         $('#cmpSelB').addEventListener('change', e => { selB = e.target.value; draw(); });
+        $('#cmpSwap').addEventListener('click', () => { const tmp = selA; selA = selB; selB = tmp; draw(); });
         $('#cmpClose').addEventListener('click', () => { M.innerHTML = ''; });
-        const applyById = pid => {
-          const sp = plans.find(x => x.id === pid);
+        M.querySelectorAll('[data-cmptab]').forEach(b => b.addEventListener('click', () => { vtab = b.dataset.cmptab; draw(); }));
+        M.querySelectorAll('[data-cmpshm]').forEach(b => b.addEventListener('click', () => { shMode = b.dataset.cmpshm; draw(); }));
+        $('#cmpOnlyChg')?.addEventListener('change', e => { onlyChanged = e.target.checked; draw(); });
+        $('#cmpListQ')?.addEventListener('input', e => {
+          listQ = e.target.value;
+          const pos = e.target.selectionStart;
+          draw();
+          const ni = $('#cmpListQ');
+          if (ni) { ni.focus(); try { ni.setSelectionRange(pos, pos); } catch (_) {} }
+        });
+        $('#cmpEntSel')?.addEventListener('change', e => {
+          if (vtab === 'class') selCls = e.target.value;
+          else if (vtab === 'teacher') selTch = e.target.value;
+          draw();
+        });
+        $('#cmpEntPrev')?.addEventListener('click', () => {
+          const selEl = $('#cmpEntSel');
+          if (selEl && selEl.options.length > 1) {
+            const ni = (selEl.selectedIndex - 1 + selEl.options.length) % selEl.options.length;
+            if (vtab === 'class') selCls = selEl.options[ni].value; else selTch = selEl.options[ni].value;
+            draw();
+          }
+        });
+        $('#cmpEntNext')?.addEventListener('click', () => {
+          const selEl = $('#cmpEntSel');
+          if (selEl && selEl.options.length > 1) {
+            const ni = (selEl.selectedIndex + 1) % selEl.options.length;
+            if (vtab === 'class') selCls = selEl.options[ni].value; else selTch = selEl.options[ni].value;
+            draw();
+          }
+        });
+        $('#cmpCopyTxt').addEventListener('click', async () => {
+          try { await navigator.clipboard.writeText(diff.textReport); C.toast('Yazılı karşılaştırma raporu panoya kopyalandı.'); }
+          catch (_) { C.showText('Yazılı Karşılaştırma Raporu', diff.textReport); }
+        });
+
+        const applyChoice = opt => {
+          if (!opt) return;
+          if (opt.source === 'alt' && typeof C.setAltAsMain === 'function') {
+            M.innerHTML = '';
+            C.setAltAsMain(opt.rawId);
+            return;
+          }
+          const sp = savedList.find(x => x.id === opt.rawId);
           if (!sp) return;
           C.snap();
           if (sp.cardPatterns) for (const c of S.cards || []) if (sp.cardPatterns[c.id]) c.pattern = sp.cardPatterns[c.id];
@@ -494,8 +811,8 @@
           C.commit();
           C.toast(`"${sp.name}" programa uygulandı.`);
         };
-        $('#cmpApplyA')?.addEventListener('click', () => applyById(pA.id));
-        $('#cmpApplyB')?.addEventListener('click', () => applyById(pB.id));
+        $('#cmpApplyA')?.addEventListener('click', () => applyChoice(pA));
+        $('#cmpApplyB')?.addEventListener('click', () => applyChoice(pB));
       };
       draw();
     }
