@@ -4,10 +4,11 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Menu, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, screen, session, shell } from 'electron';
 import { SqliteProjectStore } from './sqlite-store.js';
 import { resolveEmbeddedPaths } from './engine-paths.js';
 import { extractZipSafe } from './updater.js';
+import { computeAdaptiveWindowBounds } from './window-bounds.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const APP_VERSION = '2.9.0';
@@ -187,9 +188,10 @@ async function openEvrakPlusLoginWindow() {
     };
 
     const authSes = session.fromPartition(AUTH_PARTITION);
+    const waAuth = screen ? screen.getPrimaryDisplay().workAreaSize : { width: 1366, height: 768 };
     authWindow = new BrowserWindow({
-      width: 560,
-      height: 740,
+      width: Math.min(560, Math.max(380, waAuth.width - 40)),
+      height: Math.min(740, Math.max(460, waAuth.height - 40)),
       parent: mainWindow || undefined,
       modal: false,
       autoHideMenuBar: true,
@@ -757,17 +759,57 @@ function resolveAppIcon() {
 }
 
 /* ---------- Pencere ve IPC ---------- */
+function windowStatePath() {
+  try { return path.join(app.getPath('userData'), 'window-state.json'); } catch { return ''; }
+}
+
+function loadSavedWindowState() {
+  try {
+    const p = windowStatePath();
+    if (!p || !fs.existsSync(p)) return null;
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function saveWindowState(win, normalBounds) {
+  try {
+    const p = windowStatePath();
+    if (!p || !win || win.isDestroyed()) return;
+    const isMax = win.isMaximized();
+    const b = (!isMax ? win.getBounds() : normalBounds) || win.getBounds();
+    fs.writeFileSync(p, JSON.stringify({
+      width: b.width,
+      height: b.height,
+      x: b.x,
+      y: b.y,
+      maximized: isMax,
+      zoomLevel: win.webContents ? win.webContents.getZoomLevel() : 0
+    }), 'utf8');
+  } catch {
+    // ignore
+  }
+}
+
 function createWindow() {
   const uiIndex = app.isPackaged
     ? path.join(process.resourcesPath, 'ui-shared', 'public', 'index.html')
     : path.resolve(__dirname, '..', '..', '..', 'packages', 'ui-shared', 'public', 'index.html');
   const iconPath = resolveAppIcon();
 
-  mainWindow = new BrowserWindow({
-    width: 1380,
-    height: 880,
-    minWidth: 960,
-    minHeight: 640,
+  const savedWin = loadSavedWindowState();
+  const refPoint = (savedWin && Number.isFinite(savedWin.x) && Number.isFinite(savedWin.y))
+    ? { x: savedWin.x + 40, y: savedWin.y + 40 }
+    : screen.getCursorScreenPoint();
+  const targetDisplay = screen.getDisplayNearestPoint(refPoint) || screen.getPrimaryDisplay();
+  const bounds = computeAdaptiveWindowBounds(targetDisplay.workArea, savedWin);
+
+  const winOpts = {
+    width: bounds.width,
+    height: bounds.height,
+    minWidth: bounds.minWidth,
+    minHeight: bounds.minHeight,
     autoHideMenuBar: true,
     icon: iconPath,
     title: `${APP_NAME} · v${APP_VERSION}`,
@@ -778,8 +820,55 @@ function createWindow() {
       sandbox: SECURITY_CONFIG.sandbox,
       webSecurity: SECURITY_CONFIG.webSecurity
     }
-  });
+  };
+  if (Number.isFinite(bounds.x) && Number.isFinite(bounds.y)) {
+    winOpts.x = bounds.x;
+    winOpts.y = bounds.y;
+  }
+
+  mainWindow = new BrowserWindow(winOpts);
   mainWindow.removeMenu();
+  if (bounds.maximized) mainWindow.maximize();
+
+  let normalBounds = mainWindow.getBounds();
+  let saveTimer = null;
+  const scheduleSave = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!mainWindow.isMaximized() && !mainWindow.isMinimized()) normalBounds = mainWindow.getBounds();
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => saveWindowState(mainWindow, normalBounds), 250);
+  };
+  mainWindow.on('resize', scheduleSave);
+  mainWindow.on('move', scheduleSave);
+  mainWindow.on('maximize', scheduleSave);
+  mainWindow.on('unmaximize', scheduleSave);
+  mainWindow.on('close', () => {
+    clearTimeout(saveTimer);
+    saveWindowState(mainWindow, normalBounds);
+  });
+
+  // Ekran yakınlaştırma kısayolları: Ctrl + / Ctrl - / Ctrl 0
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (!input || input.type !== 'keyDown' || !(input.control || input.meta) || input.alt) return;
+    if (input.key === '=' || input.key === '+') {
+      event.preventDefault();
+      const next = Math.min(2.5, (mainWindow.webContents.getZoomLevel() || 0) + 0.5);
+      mainWindow.webContents.setZoomLevel(next);
+      scheduleSave();
+    } else if (input.key === '-' || input.key === '_') {
+      event.preventDefault();
+      const next = Math.max(-2.5, (mainWindow.webContents.getZoomLevel() || 0) - 0.5);
+      mainWindow.webContents.setZoomLevel(next);
+      scheduleSave();
+    } else if (input.key === '0') {
+      event.preventDefault();
+      mainWindow.webContents.setZoomLevel(0);
+      scheduleSave();
+    }
+  });
+  if (savedWin && Number.isFinite(savedWin.zoomLevel)) {
+    mainWindow.webContents.setZoomLevel(Math.max(-2.5, Math.min(2.5, savedWin.zoomLevel)));
+  }
 
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     callback({

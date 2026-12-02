@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createBlankProject } from '../../packages/core-schema/src/index.js';
 import { SqliteProjectStore } from '../../apps/desktop-electron/src/sqlite-store.js';
 import { resolveEmbeddedPaths } from '../../apps/desktop-electron/src/engine-paths.js';
+import { computeAdaptiveWindowBounds } from '../../apps/desktop-electron/src/window-bounds.js';
 
 test('SqliteProjectStore: yerel SQLite CRUD, çözüm geçmişi ve KVKK token temizliği', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evrakplus-sqlite-'));
@@ -130,4 +131,35 @@ test('Electron gömülü motor yolları ve electron-builder ASAR-dışı güvenl
   assert.ok(mainSrc.includes('Stop-Process -Force'), 'Mini yama uygulayıcı kilitli alt süreçleri temizlemeli');
   assert.ok(mainSrc.includes('win.webContents.print(') && mainSrc.includes('pageSize: paperSize'));
   assert.ok(mainSrc.includes('Menu.setApplicationMenu(null)') && mainSrc.includes('mainWindow.removeMenu()'));
+});
+
+test('computeAdaptiveWindowBounds: tüm ekran boyutlarına, DPI ölçeklemesine ve çoklu monitöre uyarlanır', () => {
+  // 1. Küçük dizüstü / yüksek DPI (1280x680 çalışma alanı): ekran dışına taşmaz ve tam ekran başlatır
+  const small = computeAdaptiveWindowBounds({ x: 0, y: 0, width: 1280, height: 680 });
+  assert.ok(small.width <= 1280 && small.height <= 680, 'Küçük ekranda çalışma alanını aşmamalı');
+  assert.equal(small.minWidth, 680);
+  assert.equal(small.maximized, true, '1366x768 ve altı çalışma alanlarında tam ekran açılmalı');
+
+  // 2. 1366x768 dizüstü (görev çubuğu düşülmüş ~1366x728): tam sığmalı + maximized=true
+  const laptop = computeAdaptiveWindowBounds({ x: 0, y: 0, width: 1366, height: 728 });
+  assert.ok(laptop.width <= 1366 && laptop.height <= 728);
+  assert.equal(laptop.maximized, true);
+
+  // 3. 1920x1080 Full HD masaüstü: tam ekrana zorlamaz, dengeli pencere verir
+  const fhd = computeAdaptiveWindowBounds({ x: 0, y: 0, width: 1920, height: 1040 });
+  assert.equal(fhd.width, 1540);
+  assert.equal(fhd.height, 957);
+  assert.equal(fhd.maximized, false);
+
+  // 4. Devreden çıkarılmış ikinci monitör koordinatları güvenli alana toparlanmalı
+  const recovered = computeAdaptiveWindowBounds({ x: 0, y: 0, width: 1440, height: 860 }, {
+    width: 1900,
+    height: 1100,
+    x: 3200,
+    y: 200,
+    maximized: false
+  });
+  assert.ok(recovered.width <= 1440 && recovered.height <= 860, 'Eski büyük kayıt yeni ekrana sığdırılmalı');
+  assert.equal(recovered.x, undefined, 'Görünmez monitör koordinatı sıfırlanmalı');
+  assert.equal(recovered.maximized, false);
 });

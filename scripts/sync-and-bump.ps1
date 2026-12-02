@@ -65,6 +65,7 @@ if ($stray) {
 if (-not $SkipCheck) {
   $checkFiles = @(
     'apps\desktop-electron\src\main.js',
+    'apps\desktop-electron\src\window-bounds.js',
     'apps\desktop-electron\src\sqlite-store.js',
     'apps\desktop-electron\src\preload.cjs',
     'packages\ui-shared\public\meb-data.js',

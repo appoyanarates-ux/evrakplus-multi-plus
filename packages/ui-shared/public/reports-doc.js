@@ -1049,7 +1049,7 @@ body{margin:0;background:#fff}.doc{width:auto!important;min-height:0!important;p
     }
 
     const prev = docsFor(S, tab, sel, { watermark: !isMember });
-    const zVal = S.ui.repZoom || '100';
+    const zVal = S.ui.repZoom || 'fit';
     const zoomBtns = [['fit', 'Sığdır'], ['65', '%65'], ['75', '%75'], ['90', '%90'], ['100', '%100'], ['115', '%115']];
     const zBar = `<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px">
       <span class="small muted">Önizleme Yakınlaştırma <span class="rep-zoom-lbl">(${zVal === 'fit' ? 'Sığdır' : '%' + zVal})</span></span>

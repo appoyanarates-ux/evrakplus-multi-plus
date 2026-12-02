@@ -105,12 +105,12 @@
     const pw = document.querySelector('#view .paperwrap');
     const pz = pw && pw.querySelector('.paperzoom');
     if (!pw || !pz) return;
-    const zVal = (S && S.ui && S.ui.repZoom) || '100';
+    const zVal = (S && S.ui && S.ui.repZoom) || 'fit';
     if (zVal === 'fit') {
       const docEl = pz.querySelector('.doc');
       const docW = docEl ? docEl.offsetWidth || (docEl.classList.contains('landscape') ? 1123 : 794) : 794;
-      const avail = Math.max(320, pw.clientWidth - 36);
-      const scale = Math.min(1.1, Math.max(0.45, Math.floor((avail / docW) * 100) / 100));
+      const avail = Math.max(300, pw.clientWidth - 36);
+      const scale = Math.min(1, Math.max(0.42, Math.floor((avail / docW) * 100) / 100));
       pz.style.zoom = String(scale);
     } else {
       pz.style.zoom = String((+zVal || 100) / 100);
@@ -1143,7 +1143,7 @@
     const closedCnt = t ? Object.values(t.av || {}).filter(v => v === 1).length : 0;
     return H('Öğretmenler ve müsaitlik', 'Branşı, unvan/nöbet muafiyetini, sosyal kulübü, müsaitlik matrisini ve öğretmene atanan dersleri (ekleme, düzenleme, aktarma, takas) buradan yönetin.',
       `<button class="btn pri" data-act="addT">Öğretmen ekle</button><button class="btn" data-act="importTeachers">Excel / e-Okul'dan Aktar</button><button class="btn" data-act="bulkT">Branşa göre eksikleri ekle</button>`) +
-      (S.teachers.length ? `<div class="board" style="grid-template-columns:280px minmax(0,1fr)">
+      (S.teachers.length ? `<div class="board board-split md">
         <div>
           <input id="tSearchQ" value="${esc(S.ui.tSearchQ || '')}" placeholder="Öğretmen veya branş ara (${S.teachers.length})…" style="width:100%;min-height:36px;margin-bottom:8px;font-size:13.5px">
           <div class="tlist">${list}</div>
@@ -1403,7 +1403,7 @@
       </div>`;
     }).join('');
 
-    return `<div class="board" style="grid-template-columns:300px minmax(0,1fr)">
+    return `<div class="board board-split md">
       <div>
         <input id="ttkbCourseQ" value="${esc(S.ui.ttkbCourseQ || '')}" placeholder="Ders veya alan ara (${courses.length})…" style="width:100%;min-height:36px;margin-bottom:8px;font-size:13.5px">
         <label class="row small" style="gap:6px;margin-bottom:8px;cursor:pointer"><input type="checkbox" data-ui="ttkbAllCourses" ${showAllTtkb ? 'checked' : ''}> Tüm TTKB 9 Sayılı Karar derslerini dahil et</label>
@@ -1935,7 +1935,7 @@
       const totSlotsT = (+S.school.D || 5) * (+S.school.P || 7);
       const closedT = Object.values(t.av || {}).filter(v => v === 1).length;
       const prefT = Object.values(t.av || {}).filter(v => v === 2).length;
-      return head + tabs + `<div class="board" style="grid-template-columns:300px minmax(0,1fr)">
+      return head + tabs + `<div class="board board-split md">
         <div>
           <input id="tAssignQ" value="${esc(S.ui.tAssignQ || '')}" placeholder="Öğretmen veya branş ara…" style="width:100%;margin-bottom:8px">
           <div class="tlist">${tList}</div>
@@ -1961,7 +1961,7 @@
       const st = EP.clsStat(S, x), ok = (!st.tg || st.tot === st.tg) && (!st.lim || st.s === st.lim) && !st.noT;
       return `<div class="tl ${x.id === c.id ? 'on' : ''}" data-act="csel" data-id="${x.id}"><div><b>${esc(x.name)}</b><small>${st.tot}${st.tg ? '/' + st.tg : ''} saat${st.lim ? ` · seçmeli ${st.s}/${st.lim}` : ''}${st.noT ? ` · ${st.noT} öğretmensiz` : ''}</small></div><span class="pill ${ok ? 'ok' : 'warn'}">${ok ? 'Tamam' : 'Eksik'}</span></div>`;
     }).join('');
-    return head + tabs + `<div class="board" style="grid-template-columns:192px minmax(0,1fr)"><div class="tlist">${list}</div><div class="diag" style="gap:14px">${classPanel(c, T)}</div></div>`;
+    return head + tabs + `<div class="board board-split sm"><div class="tlist">${list}</div><div class="diag" style="gap:14px">${classPanel(c, T)}</div></div>`;
   }
 
   /* 6. Kural ve Kısıt Yönetimi */
@@ -3202,7 +3202,7 @@
       case 'toggleSide':
         S.ui.sideCollapsed = !S.ui.sideCollapsed;
         save();
-        applySideCollapsed();
+        applySideCollapsed(); applyReportZoom();
         break;
       case 'toggleTheme': {
         const cur = S.ui.theme || 'auto';
