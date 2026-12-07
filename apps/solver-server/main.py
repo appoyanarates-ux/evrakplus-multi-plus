@@ -47,7 +47,11 @@ def verify_token(authorization: Optional[str] = Header(default=None)):
 
 
 def resolve_engine_commands() -> Dict[str, Dict[str, Any]]:
-    py_bin = sys.executable
+    py_candidates = [
+        PROJECT_ROOT / "resources" / "runtime" / "python" / "python.exe",
+        PROJECT_ROOT / "resources" / "runtime" / "python" / "bin" / "python3",
+    ]
+    py_bin = next((str(p) for p in py_candidates if p.exists()), sys.executable)
     java_candidates = [
         PROJECT_ROOT / "resources" / "runtime" / "java" / "bin" / "java.exe",
         PROJECT_ROOT / "resources" / "runtime" / "java" / "bin" / "java",
@@ -152,8 +156,19 @@ def _run_job_sync(job_id: str, engine_id: str, solver_input: Dict[str, Any], tim
                 msg = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if msg.get("type") == "INTERMEDIATE_SOLUTION":
+            if msg.get("type") == "PROGRESS_PLACEMENT":
                 job["progress"] = {
+                    **job.get("progress", {}),
+                    "assignedBlocks": msg.get("assignedBlocks", 0),
+                    "totalBlocks": msg.get("totalBlocks", 0),
+                    "elapsedMs": msg.get("elapsedMs", 0),
+                    "phase": msg.get("phase", ""),
+                    "message": msg.get("message", ""),
+                }
+            elif msg.get("type") == "INTERMEDIATE_SOLUTION":
+                job["progress"] = {
+                    **job.get("progress", {}),
+                    "assignedBlocks": len(msg.get("placements") or {}) or job.get("progress", {}).get("assignedBlocks", 0),
                     "solutionsFound": msg.get("solutionsFound", 0),
                     "elapsedMs": msg.get("elapsedMs", 0),
                     "objectiveValue": msg.get("objectiveValue"),
@@ -207,7 +222,7 @@ def get_engines(_auth=Depends(verify_token)):
         healthy = False
         if s["available"]:
             try:
-                r = subprocess.run(s["version_cmd"], capture_output=True, text=True, timeout=8)
+                r = subprocess.run(s["version_cmd"], capture_output=True, text=True, timeout=20)
                 if r.returncode == 0:
                     healthy = True
                     lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]

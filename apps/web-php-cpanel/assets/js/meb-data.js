@@ -120,10 +120,26 @@
       }
       function penT(t) {
         if (t < 0) return 0;
-        let g = 0, pf = 0; const base = t * N, av = teachers[t].av;
-        for (let d = 0; d < D; d++) g += gaps(tOcc, base, d);
+        let g = 0, pf = 0, wd = 0, wh = 0, lonely = 0, maxD = 0, minD = 99;
+        const base = t * N, av = teachers[t].av;
+        for (let d = 0; d < D; d++) {
+          g += gaps(tOcc, base, d);
+          const dh = tDay[t * D + d];
+          if (dh > 0) {
+            wd++;
+            wh += dh;
+            if (dh === 1) lonely++;
+            if (dh > maxD) maxD = dh;
+            if (dh < minD) minD = dh;
+          }
+        }
         for (let s = 0; s < N; s++) if (av[s] === 2 && tOcc[base + s] !== -1) pf++;
-        return g * W.tg + pf * 10;
+        const wf = teachers[t].wantFreeDays || 0;
+        const exDays = wf > 0 ? Math.max(0, wd - Math.max(1, D - wf)) : 0;
+        const maxFreePen = W.autoFree ? wd * 18 : (wh > 0 && wh <= (D - 1) * 5 ? wd * 4 : 0);
+        const balPen = (W.bal > 0 && wd > 1) ? (maxD - minD) * W.bal : 0;
+        const lonelyPen = wh >= 6 ? lonely * 3 : 0;
+        return g * W.tg + pf * 10 + exDays * 40 + maxFreePen + balPen + lonelyPen;
       }
       function penC(c) { let g = 0; for (let d = 0; d < D; d++) g += gaps(cOcc, c * N, d); return g * 4; }
       function total() { let x = 0; for (let t = 0; t < nT; t++) x += penT(t); for (let c = 0; c < nC; c++) x += penC(c); return x; }
@@ -137,7 +153,15 @@
           if (tDay[b.t * D + d] > 0) {
             const adj = (p > 0 && tOcc[tb + s - 1] !== -1) || (p + b.len < P && tOcc[tb + s + b.len] !== -1);
             x += adj ? -W.tg : W.tg * 0.6;
-          } else x += W.bal;
+          } else {
+            x += W.bal + (W.autoFree ? 10 : 0);
+            const wf = teachers[b.t].wantFreeDays || 0;
+            if (wf > 0) {
+              let wd = 0;
+              for (let dd = 0; dd < D; dd++) if (tDay[b.t * D + dd] > 0) wd++;
+              if (wd >= Math.max(1, D - wf)) x += 18;
+            }
+          }
         }
         const cb = b.c * N;
         if (!(p === 0 || p + b.len === P || (p > 0 && cOcc[cb + s - 1] !== -1) || (p + b.len < P && cOcc[cb + s + b.len] !== -1))) x += 1;
@@ -153,7 +177,7 @@
           lastB = now;
           onBest(Array.from(arr), n);
         };
-        W = { tg: o.prio === 'gaps' ? 3 : 1, bal: o.prio === 'gaps' ? 2 : 0, noise: 2 };
+        W = { tg: o.prio === 'gaps_max' ? 14 : o.prio === 'gaps' ? 5 : 1, bal: o.prio === 'bal' ? 3 : o.prio === 'gaps' ? 2 : 0, noise: 2, autoFree: Boolean(o && o.autoFreeDays) };
         const t0 = Date.now(), lim = o.time || 20000, phaseEnd = t0 + Math.max(800, Math.min(4000, lim * 0.35));
         let nodes = 0, bt = 0, budget = 300, restarts = 0, stop = false, lastP = 0, dropped = 0;
         const isFixed = new Uint8Array(B);
@@ -191,7 +215,8 @@
           return true;
         }
         for (let c = 0; c < nC; c++) if (fullC[c] && !covOk(c)) fullC[c] = 0;
-        let best = -1, bestPos = null;
+        let best = -1, bestPos = null, lastProgBest = -1;
+        const progStep = Math.max(1, (B / 22) | 0);
         const cntS = new Int32Array(N);
         function slotPick() {
           let bC = -1, bS = -1, bN = 1e9;
@@ -217,9 +242,18 @@
           if ((++nodes & 255) === 0) {
             const now = Date.now();
             if (now > phaseEnd) { stop = true; return false; }
-            if (prog && now - lastP > 150) { lastP = now; prog({ placed: Math.max(best, placedN), total: B, nodes, restarts, ms: now - t0 }); }
+            if (prog && now - lastP > 120) { lastP = now; prog({ placed: Math.max(best, placedN), total: B, nodes, restarts, ms: now - t0 }); }
           }
-          if (placedN > best) { best = placedN; bestPos = Int32Array.from(pos); sendBest(bestPos, best); }
+          if (placedN > best) {
+            best = placedN;
+            bestPos = Int32Array.from(pos);
+            sendBest(bestPos, best);
+            if (prog && (best === 0 || best === B || best - lastProgBest >= progStep)) {
+              lastProgBest = best;
+              lastP = Date.now();
+              prog({ placed: best, total: B, nodes, restarts, ms: lastP - t0 });
+            }
+          }
           let bi = -1, bc = 1e9;
           for (let i = 0; i < B; i++) {
             if (pos[i] !== -1 || skip[i]) continue;
@@ -323,33 +357,118 @@
       }
 
       function improve(o, start, prog) {
-        W = { tg: o.prio === 'gaps' ? 3 : 1, bal: 0, noise: 0 };
+        W = {
+          tg: o.prio === 'gaps_max' ? 18 : o.prio === 'gaps' ? 8 : 3,
+          bal: o.prio === 'bal' ? 6 : 2,
+          noise: 0,
+          autoFree: Boolean(o && o.autoFreeDays)
+        };
         for (let i = 0; i < B; i++) if (start[i] >= 0 && valid(i, start[i])) place(i, start[i]);
         const fixed = new Uint8Array(B); for (const k in (o.fixed || {})) fixed[+k] = 1;
         const sib = blocks.map((b, i) => {
           const r = []; for (let j = 0; j < B; j++) if (j !== i && blocks[j].c === b.c && blocks[j].len === b.len && !fixed[j]) r.push(j); return r;
         });
+        const tSib = blocks.map((b, i) => {
+          const r = []; if (b.t < 0) return r;
+          for (let j = 0; j < B; j++) if (j !== i && blocks[j].t === b.t && blocks[j].c !== b.c && blocks[j].len === b.len && !fixed[j]) r.push(j);
+          return r;
+        });
         const mov = []; for (let i = 0; i < B; i++) if (pos[i] >= 0 && !fixed[i]) mov.push(i);
-        const t0 = Date.now(), lim = o.time || 6000, first = total(); let it = 0, lastP = 0;
-        while (mov.length && Date.now() - t0 < lim) {
-          it++; const i = mov[(Math.random() * mov.length) | 0], b = blocks[i];
-          if (Math.random() < 0.4) {
-            const old = pos[i]; unplace(i); let bs = old, bv = Infinity; const cs = cands[i];
-            for (let k = 0; k < cs.length; k++) { const s = cs[k]; if (!valid(i, s)) continue; place(i, s); const v = penT(b.t) + penC(b.c) + Math.random() * 0.01; unplace(i); if (v < bv) { bv = v; bs = s; } }
+        const t0 = Date.now(), lim = o.time || 10000, first = total();
+        let bestPen = first, curPen = first;
+        const bestPos = Int32Array.from(pos);
+        let it = 0, lastP = 0, lastImpIt = 0;
+
+        const restoreBest = () => {
+          for (let k = 0; k < B; k++) if (pos[k] >= 0) unplace(k);
+          for (let k = 0; k < B; k++) if (bestPos[k] >= 0) place(k, bestPos[k]);
+          curPen = total();
+        };
+
+        while (mov.length && Date.now() - t0 < lim && bestPen > 0) {
+          it++;
+          const elapsed = Date.now() - t0;
+          const frac = Math.min(1, elapsed / lim);
+          const temp = 3.2 * Math.pow(1 - frac, 1.8);
+          const i = mov[(Math.random() * mov.length) | 0], b = blocks[i];
+          const rnd = Math.random();
+
+          if (rnd < 0.36) {
+            const old = pos[i]; if (old < 0) continue;
+            const pb = (b.t >= 0 ? penT(b.t) : 0) + penC(b.c);
+            unplace(i);
+            let bs = old, bv = pb;
+            const cs = cands[i];
+            for (let k = 0; k < cs.length; k++) {
+              const s = cs[k]; if (s === old || !valid(i, s)) continue;
+              place(i, s);
+              const v = (b.t >= 0 ? penT(b.t) : 0) + penC(b.c);
+              unplace(i);
+              const dPen = v - bv;
+              if (dPen < 0 || (dPen === 0 && Math.random() < 0.25)) { bv = v; bs = s; }
+            }
             place(i, bs);
-          } else {
+            if (bs !== old) curPen += (bv - pb);
+          } else if (rnd < 0.82 || !tSib[i].length) {
             const sl = sib[i]; if (!sl.length) continue;
             const j = sl[(Math.random() * sl.length) | 0]; if (pos[j] < 0 || pos[i] < 0) continue;
             const bj = blocks[j], si = pos[i], sj = pos[j];
-            const pb = penT(b.t) + (bj.t !== b.t ? penT(bj.t) : 0) + penC(b.c);
+            if (si === sj) continue;
+            const pb = (b.t >= 0 ? penT(b.t) : 0) + (bj.t >= 0 && bj.t !== b.t ? penT(bj.t) : 0) + penC(b.c);
             unplace(i); unplace(j); let ok = false;
             if (valid(i, sj)) { place(i, sj); if (valid(j, si)) { place(j, si); ok = true; } else unplace(i); }
-            if (ok) { const pa = penT(b.t) + (bj.t !== b.t ? penT(bj.t) : 0) + penC(b.c); if (pa <= pb) continue; unplace(i); unplace(j); }
-            place(i, si); place(j, sj);
+            if (ok) {
+              const pa = (b.t >= 0 ? penT(b.t) : 0) + (bj.t >= 0 && bj.t !== b.t ? penT(bj.t) : 0) + penC(b.c);
+              const diff = pa - pb;
+              if (diff <= 0 || (temp > 0.06 && Math.random() < Math.exp(-diff / temp))) {
+                curPen += diff;
+              } else {
+                unplace(i); unplace(j); place(i, si); place(j, sj);
+              }
+            } else {
+              place(i, si); place(j, sj);
+            }
+          } else {
+            const tl = tSib[i];
+            const j = tl[(Math.random() * tl.length) | 0]; if (pos[j] < 0 || pos[i] < 0) continue;
+            const bj = blocks[j], si = pos[i], sj = pos[j];
+            if (si === sj) continue;
+            const pb = penT(b.t) + penC(b.c) + penC(bj.c);
+            unplace(i); unplace(j); let ok = false;
+            if (valid(i, sj)) { place(i, sj); if (valid(j, si)) { place(j, si); ok = true; } else unplace(i); }
+            if (ok) {
+              const pa = penT(b.t) + penC(b.c) + penC(bj.c);
+              const diff = pa - pb;
+              if (diff <= 0 || (temp > 0.06 && Math.random() < Math.exp(-diff / temp))) {
+                curPen += diff;
+              } else {
+                unplace(i); unplace(j); place(i, si); place(j, sj);
+              }
+            } else {
+              place(i, si); place(j, sj);
+            }
           }
-          if (prog && (it & 127) === 0) { const now = Date.now(); if (now - lastP > 200) { lastP = now; prog({ pen: total(), first, it, ms: now - t0 }); } }
+
+          if (curPen < bestPen) {
+            const exact = total();
+            curPen = exact;
+            if (exact < bestPen) {
+              bestPen = exact;
+              bestPos.set(pos);
+              lastImpIt = it;
+            }
+          } else if (it - lastImpIt > 2500 && curPen > bestPen + 24) {
+            restoreBest();
+            lastImpIt = it;
+          }
+
+          if (prog && (it & 127) === 0) {
+            const now = Date.now();
+            if (now - lastP > 180) { lastP = now; prog({ pen: bestPen, first, it, ms: now - t0 }); }
+          }
         }
-        return { pos: Array.from(pos), pen: total(), first, it, ms: Date.now() - t0 };
+        restoreBest();
+        return { pos: Array.from(bestPos), pen: bestPen, first, it, ms: Date.now() - t0 };
       }
 
       return { valid, why, place, unplace, pos, cands, solve, improve, total, penT, penC };
@@ -384,7 +503,7 @@
         var ex = expand(m, choice), mm = Object.assign({}, m, ex), fixed = {}, hint = {};
         ex.bid.forEach(function (id, i) { if (fixedId[id] != null) fixed[i] = fixedId[id]; else if (hintId[id] != null) hint[i] = hintId[id]; });
         var rem = lim - (Date.now() - t0), anyAlt = m.cards.some(function (c, ci) { return !frozen[c.id] && choice[ci] < c.pats.length - 1; }), ch = choice.slice();
-        var r = make(mm).solve({ prio: o.prio, time: Math.max(500, anyAlt ? Math.max(1500, rem * 0.45) : rem), fixed: fixed, hint: hint }, prog, onBest ? function (pos, n) { onBest(pos, n, ex.bid, ch); } : null);
+        var r = make(mm).solve({ prio: o.prio, autoFreeDays: o.autoFreeDays, time: Math.max(500, anyAlt ? Math.max(1500, rem * 0.45) : rem), fixed: fixed, hint: hint }, prog, onBest ? function (pos, n) { onBest(pos, n, ex.bid, ch); } : null);
         r.bid = ex.bid; r.choice = ch; r.rounds = round;
         if (r.status === 'ok') return r;
         if (!last || (r.total - r.best) < (last.total - last.best)) last = r;
@@ -576,6 +695,7 @@
   ];
 
   const TIME_PRESETS = [
+    [-1, 'Otomatik (tamamlanınca bitir)'],
     [10, '10 saniye (hızlı)'],
     [30, '30 saniye'],
     [120, '2 dakika'],

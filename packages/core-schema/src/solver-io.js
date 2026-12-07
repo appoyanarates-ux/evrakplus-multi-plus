@@ -55,11 +55,35 @@ export function buildSolverInput(project, options = {}) {
   const lunchAfter = Number(project.school.bellSchedule?.full?.lunchAfterPeriod || 0);
   const blocks = expandAssignments(project);
 
-  const activeTeachers = (project.teachers || []).filter(t => !t.deletedAt);
+    const activeTeachers = (project.teachers || []).filter(t => !t.deletedAt);
   const activeClasses = (project.classes || []).filter(c => !c.deletedAt);
   const activeRooms = (project.rooms || []).filter(r => !r.deletedAt);
   const activeBuildings = (project.buildings || []).filter(b => !b.deletedAt);
   const activeConstraints = (project.constraints || []).filter(c => !c.deletedAt && c.enabled);
+
+  const lockedAssignmentIds = new Set(blocks.filter(b => b.locked).map(b => b.assignmentId));
+  const patternCandidates = [];
+  for (const a of project.assignments || []) {
+    if (a.deletedAt || lockedAssignmentIds.has(a.id)) continue;
+    if (Array.isArray(a.candidatePatterns) && a.candidatePatterns.length > 1) {
+      const subj = (project.subjects || {})[a.subjectKey] || {};
+      patternCandidates.push({
+        assignmentId: a.id,
+        classId: a.classId,
+        studentGroupId: a.studentGroupId || null,
+        parallelGroupId: a.parallelGroupId || null,
+        subjectKey: a.subjectKey,
+        teacherId: a.teacherId || null,
+        coTeacherIds: Array.isArray(a.coTeacherIds) ? a.coTeacherIds : [],
+        hours: Number(a.hours || 1),
+        roomId: a.roomId || null,
+        requiredRoomType: a.requiredRoomType || subj.requiredRoomType || null,
+        allowMultipleSameDay: Boolean(a.allowMultipleSameDay),
+        forbidAcrossLunch: subj.forbidAcrossLunch !== false,
+        candidatePatterns: a.candidatePatterns.map(String)
+      });
+    }
+  }
 
   return {
     protocolVersion: '1.0.0',
@@ -100,6 +124,9 @@ export function buildSolverInput(project, options = {}) {
       maxWeeklyBuildingChanges: t.maxWeeklyBuildingChanges ?? null,
       preferredDays: t.preferredDays || [],
       avoidDays: t.avoidDays || [],
+      dutyDay: (t.dutyDay != null && t.dutyDay !== '' && Number.isInteger(Number(t.dutyDay)) && Number(t.dutyDay) >= 0) ? Number(t.dutyDay) : null,
+      wantFreeDays: Math.max(0, Math.min(D - 1, Number(t.wantFreeDays || 0))),
+      compactDays: Boolean(t.compactDays),
       closedSlots: Object.entries(t.av || {}).filter(([, v]) => v === 1).map(([k]) => k),
       preferredFreeSlots: Object.entries(t.av || {}).filter(([, v]) => v === 2).map(([k]) => k)
     })),
@@ -117,6 +144,7 @@ export function buildSolverInput(project, options = {}) {
       closedSlots: c.closed || []
     })),
     blocks,
+    patternCandidates,
     constraints: activeConstraints.map(c => ({
       id: c.id,
       type: c.type,
@@ -129,8 +157,66 @@ export function buildSolverInput(project, options = {}) {
       numWorkers: Number(options.numWorkers || 0), // 0 = auto CPU cores
       seed: Number(options.seed ?? 42),
       useHints: options.useHints !== false,
-      objectivePriority: options.objectivePriority || project.ui?.prio || 'gaps',
-      passLevel: Number(options.passLevel ?? 1)
+      objectivePriority: options.objectivePriority || project.ui?.prio || 'gaps_max',
+      passLevel: Number(options.passLevel ?? 1),
+      autoFreeDayForOpenTeachers: Boolean(options.autoFreeDayForOpenTeachers || project.ui?.autoFreeDays),
+      findPartialOnInfeasible: Boolean(options.findPartialOnInfeasible),
+      stopWhenComplete: Boolean(options.stopWhenComplete),
+      autoStopGraceSeconds: Number(options.autoStopGraceSeconds ?? 1.2),
+      improveMode: Boolean(options.improveMode),
+      autoImproveStop: Boolean(options.autoImproveStop),
+      streamPlacementProgress: options.streamPlacementProgress !== false
     }
   };
+}
+
+/**
+ * Motor alternatif blok örüntüsü (candidatePatterns) seçtiğinde SolverInput.blocks listesini
+ * seçilen örüntülere göre günceller; böylece bağımsız doğrulayıcı tam blok kümesini denetler.
+ */
+export function applyChosenPatternsToInput(solverInput, chosenPatterns) {
+  if (!solverInput || !chosenPatterns || typeof chosenPatterns !== 'object') return solverInput;
+  const entries = Object.entries(chosenPatterns);
+  if (!entries.length) return solverInput;
+  const P = Number(solverInput.school?.periodsPerDay || 7);
+  const candMap = new Map((solverInput.patternCandidates || []).map(pc => [pc.assignmentId, pc]));
+  const changedIds = new Set(entries.map(([aid]) => aid));
+  const nextBlocks = [];
+  const emitted = new Set();
+
+  for (const b of solverInput.blocks || []) {
+    if (!changedIds.has(b.assignmentId)) {
+      nextBlocks.push(b);
+      continue;
+    }
+    if (emitted.has(b.assignmentId)) continue;
+    emitted.add(b.assignmentId);
+    const chosenStr = chosenPatterns[b.assignmentId];
+    const meta = candMap.get(b.assignmentId) || b;
+    const totalH = Number(meta.hours || 0) || solverInput.blocks.filter(x => x.assignmentId === b.assignmentId).reduce((s, x) => s + x.length, 0);
+    const parts = parseBlockPattern(chosenStr, totalH);
+    parts.forEach((len, idx) => {
+      nextBlocks.push({
+        blockId: `${b.assignmentId}:${idx}`,
+        assignmentId: b.assignmentId,
+        blockIndex: idx,
+        blockCount: parts.length,
+        classId: meta.classId,
+        studentGroupId: meta.studentGroupId || null,
+        parallelGroupId: meta.parallelGroupId || null,
+        subjectKey: meta.subjectKey,
+        teacherId: meta.teacherId || null,
+        coTeacherIds: Array.isArray(meta.coTeacherIds) ? meta.coTeacherIds : [],
+        length: Math.min(len, P),
+        roomId: meta.roomId || null,
+        requiredRoomType: meta.requiredRoomType || null,
+        allowMultipleSameDay: Boolean(meta.allowMultipleSameDay),
+        forbidAcrossLunch: meta.forbidAcrossLunch !== false,
+        locked: false,
+        lockedPlacement: null,
+        hintPlacement: null
+      });
+    });
+  }
+  return { ...solverInput, blocks: nextBlocks };
 }

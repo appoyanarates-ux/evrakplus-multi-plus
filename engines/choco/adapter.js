@@ -2,7 +2,12 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BaseSolverAdapter, SolverStatus } from '../../packages/multi-solver/src/base-adapter.js';
+import {
+  BaseSolverAdapter,
+  SolverStatus,
+  createNdjsonStream,
+  killProcessTree
+} from '../../packages/multi-solver/src/base-adapter.js';
 import { evaluateSolution, compareEvaluations } from '../../packages/validator/src/index.js';
 import { resolveJavaBinary } from '../timefold/adapter.js';
 
@@ -11,9 +16,10 @@ const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
 
 export function resolveChocoJar() {
   const candidates = [
+    process.resourcesPath && path.join(process.resourcesPath, 'engines', 'choco', 'evrakplus-choco.jar'),
     path.join(PROJECT_ROOT, 'resources', 'engines', 'choco', 'evrakplus-choco.jar'),
     path.join(__dirname, 'target', 'evrakplus-choco.jar')
-  ];
+  ].filter(Boolean);
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
@@ -57,27 +63,38 @@ export class ChocoAdapter extends BaseSolverAdapter {
       return { healthy: false, engine: this.id, error: `JAR bulunamadı: ${this.jarPath}` };
     }
     return new Promise(resolve => {
-      const proc = spawn(this.javaBin, ['-jar', this.jarPath, '--version'], {
+      let settled = false;
+      const done = v => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); };
+
+      const proc = spawn(this.javaBin, ['-Dfile.encoding=UTF-8', '-jar', this.jarPath, '--version'], {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true
       });
+      const timer = setTimeout(() => {
+        killProcessTree(proc);
+        done({ healthy: false, engine: this.id, error: 'Sağlık kontrolü zaman aşımına uğradı' });
+      }, 10000);
+
       let out = '';
       let err = '';
-      proc.stdout.on('data', d => { out += d.toString(); });
-      proc.stderr.on('data', d => { err += d.toString(); });
-      proc.on('error', e => resolve({ healthy: false, engine: this.id, error: e.message }));
+      proc.stdout.on('data', d => { out += d.toString('utf8'); });
+      proc.stderr.on('data', d => { err += d.toString('utf8'); });
+      proc.on('error', e => done({ healthy: false, engine: this.id, error: e.message }));
       proc.on('close', code => {
         if (code === 0) {
-          try {
-            const info = JSON.parse(out.trim());
-            this.version = info.version;
-            resolve({ healthy: true, engine: this.id, version: info.version, java: info.java, binary: this.javaBin, jar: this.jarPath });
-            return;
-          } catch {
-            // fallthrough
+          const jsonLine = out.split(/\r?\n/).map(l => l.trim()).reverse().find(l => l.startsWith('{'));
+          if (jsonLine) {
+            try {
+              const info = JSON.parse(jsonLine);
+              this.version = info.version;
+              done({ healthy: true, engine: this.id, version: info.version, java: info.java, binary: this.javaBin, jar: this.jarPath });
+              return;
+            } catch {
+              // fallthrough
+            }
           }
         }
-        resolve({ healthy: false, engine: this.id, error: err.trim() || `Exit code ${code}` });
+        done({ healthy: false, engine: this.id, error: err.trim() || `Exit code ${code}` });
       });
     });
   }
@@ -96,12 +113,16 @@ export class ChocoAdapter extends BaseSolverAdapter {
       };
     }
 
+    const totalBlocks = solverInput.blocks.length;
     this.cancelled = false;
     this.bestSolution = null;
     this.progress = {
       state: 'running',
       elapsedMs: 0,
       solutionsFound: 0,
+      assignedBlocks: 0,
+      totalBlocks,
+      qualityScore: null,
       objectiveValue: null,
       bestBound: null,
       optimalityGap: null,
@@ -109,59 +130,72 @@ export class ChocoAdapter extends BaseSolverAdapter {
     };
 
     const t0 = Date.now();
+    const timeLimitSec = Number(solverInput.options?.timeLimitSeconds || 120);
+    const watchdogMs = timeLimitSec > 0 ? Math.max(20000, (timeLimitSec + 25) * 1000) : 0;
+
     return new Promise(resolve => {
-      const proc = spawn(this.javaBin, ['-Xmx1024m', '-jar', this.jarPath], {
+      let settled = false;
+      let timedOut = false;
+      let watchdog = null;
+      const finish = v => {
+        if (settled) return;
+        settled = true;
+        if (watchdog) clearTimeout(watchdog);
+        this.activeProcess = null;
+        resolve(v);
+      };
+
+      const proc = spawn(this.javaBin, ['-Xmx1024m', '-Dfile.encoding=UTF-8', '-jar', this.jarPath], {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true
       });
       this.activeProcess = proc;
 
-      let buffer = '';
+      if (watchdogMs > 0) {
+        watchdog = setTimeout(() => {
+          timedOut = true;
+          killProcessTree(proc);
+        }, watchdogMs);
+      }
+
       let stderr = '';
       let finalPayload = null;
 
-      proc.stdout.on('data', chunk => {
-        buffer += chunk.toString('utf8');
-        let idx;
-        while ((idx = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, idx).trim();
-          buffer = buffer.slice(idx + 1);
-          if (!line) continue;
-          try {
-            const msg = JSON.parse(line);
-            if (msg.type === 'INTERMEDIATE_SOLUTION') {
-              const ev = evaluateSolution(solverInput, msg.placements, SolverStatus.FEASIBLE);
-              this.progress = {
-                state: 'running',
-                elapsedMs: msg.elapsedMs,
-                solutionsFound: msg.solutionsFound,
-                objectiveValue: null,
-                bestBound: null,
-                optimalityGap: null,
-                message: `Alternatif çözüm #${msg.solutionsFound} (kalite: ${ev.qualityScore})`
-              };
-              if (ev.validation.isHardValid && (!this.bestSolution || compareEvaluations(ev, this.bestSolution.evaluation) > 0)) {
-                this.bestSolution = { placements: msg.placements, evaluation: ev };
-              }
-              if (callbacks.onProgress) callbacks.onProgress(this.getProgress());
-              if (callbacks.onIntermediateSolution && this.bestSolution) {
-                callbacks.onIntermediateSolution(this.bestSolution);
-              }
-            } else if (msg.type === 'FINAL_RESULT') {
-              finalPayload = msg;
-            }
-          } catch {
-            // ignore
+      const stream = createNdjsonStream(msg => {
+        if (msg.type === 'INTERMEDIATE_SOLUTION') {
+          const ev = evaluateSolution(solverInput, msg.placements, SolverStatus.FEASIBLE);
+          const assigned = Object.keys(msg.placements || {}).length;
+          this.progress = {
+            state: 'running',
+            elapsedMs: msg.elapsedMs,
+            solutionsFound: msg.solutionsFound,
+            assignedBlocks: assigned,
+            totalBlocks,
+            qualityScore: ev.qualityScore,
+            bestPlacements: ev.validation.isHardValid ? msg.placements : undefined,
+            objectiveValue: null,
+            bestBound: null,
+            optimalityGap: null,
+            message: `Alternatif çözüm #${msg.solutionsFound} (kalite: ${ev.qualityScore})`
+          };
+          if (ev.validation.isHardValid && (!this.bestSolution || compareEvaluations(ev, this.bestSolution.evaluation) > 0)) {
+            this.bestSolution = { placements: msg.placements, evaluation: ev };
           }
+          if (callbacks.onProgress) callbacks.onProgress(this.getProgress());
+          if (callbacks.onIntermediateSolution && this.bestSolution) {
+            callbacks.onIntermediateSolution(this.bestSolution);
+          }
+        } else if (msg.type === 'FINAL_RESULT') {
+          finalPayload = msg;
         }
       });
 
+      proc.stdout.on('data', chunk => stream.push(chunk));
       proc.stderr.on('data', d => { stderr += d.toString('utf8'); });
 
       proc.on('error', err => {
-        this.activeProcess = null;
         this.progress.state = 'error';
-        resolve({
+        finish({
           engine: this.id,
           status: SolverStatus.ERROR,
           rawStatus: 'SPAWN_ERROR',
@@ -174,14 +208,14 @@ export class ChocoAdapter extends BaseSolverAdapter {
       });
 
       proc.on('close', code => {
-        this.activeProcess = null;
+        stream.flush();
         const elapsedMs = Date.now() - t0;
 
         if (this.cancelled) {
           const bestPl = this.bestSolution?.placements || {};
           const ev = evaluateSolution(solverInput, bestPl, SolverStatus.CANCELLED);
           this.progress.state = 'cancelled';
-          resolve({
+          finish({
             engine: this.id,
             status: SolverStatus.CANCELLED,
             rawStatus: 'CANCELLED',
@@ -193,17 +227,36 @@ export class ChocoAdapter extends BaseSolverAdapter {
           return;
         }
 
+        if (timedOut && !finalPayload) {
+          const bestPl = this.bestSolution?.placements || {};
+          const st = Object.keys(bestPl).length > 0 ? SolverStatus.FEASIBLE : SolverStatus.TIME_LIMIT;
+          const ev = evaluateSolution(solverInput, bestPl, st);
+          this.progress.state = 'finished';
+          finish({
+            engine: this.id,
+            version: this.version,
+            status: ev.validation.verifiedStatus,
+            rawStatus: 'WATCHDOG_TIMEOUT',
+            elapsedMs,
+            placements: bestPl,
+            alternatives: [],
+            evaluation: ev
+          });
+          return;
+        }
+
         if (!finalPayload) {
           this.progress.state = 'error';
-          resolve({
+          const fallbackPl = this.bestSolution?.placements || {};
+          finish({
             engine: this.id,
             status: SolverStatus.ERROR,
             rawStatus: `EXIT_${code}`,
             elapsedMs,
             error: stderr.trim() || `Choco beklenmedik şekilde sonlandı (kod ${code})`,
-            placements: this.bestSolution?.placements || {},
+            placements: fallbackPl,
             alternatives: [],
-            evaluation: evaluateSolution(solverInput, this.bestSolution?.placements || {}, SolverStatus.ERROR)
+            evaluation: evaluateSolution(solverInput, fallbackPl, SolverStatus.ERROR)
           });
           return;
         }
@@ -228,6 +281,9 @@ export class ChocoAdapter extends BaseSolverAdapter {
           state: 'finished',
           elapsedMs: finalPayload.elapsedMs ?? elapsedMs,
           solutionsFound: evaluatedAlts.length,
+          assignedBlocks: Object.keys(best.placements || {}).length,
+          totalBlocks,
+          qualityScore: best.evaluation.qualityScore,
           objectiveValue: null,
           bestBound: null,
           optimalityGap: null,
@@ -236,8 +292,9 @@ export class ChocoAdapter extends BaseSolverAdapter {
         if (best.evaluation.validation.isHardValid) {
           this.bestSolution = best;
         }
+        if (callbacks.onProgress) callbacks.onProgress(this.getProgress());
 
-        resolve({
+        finish({
           engine: this.id,
           version: this.version,
           status: best.evaluation.validation.verifiedStatus,
@@ -252,8 +309,7 @@ export class ChocoAdapter extends BaseSolverAdapter {
       });
 
       proc.stdin.on('error', () => {});
-      proc.stdin.write(JSON.stringify(solverInput));
-      proc.stdin.end();
+      proc.stdin.end(JSON.stringify(solverInput), 'utf8');
     });
   }
 }

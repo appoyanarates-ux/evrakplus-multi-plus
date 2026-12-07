@@ -1,6 +1,6 @@
 import os from 'node:os';
 import { buildSolverInput, SolverStatus } from '../../core-schema/src/index.js';
-import { runPrecheck, compareEvaluations } from '../../validator/src/index.js';
+import { runPrecheck, evaluateSolution, compareEvaluations } from '../../validator/src/index.js';
 import { OrToolsAdapter } from '../../../engines/ortools/adapter.js';
 import { TimefoldAdapter } from '../../../engines/timefold/adapter.js';
 import { ChocoAdapter } from '../../../engines/choco/adapter.js';
@@ -16,6 +16,7 @@ export const SolverMode = Object.freeze({
   SEQUENTIAL: 'sequential',
   PARALLEL: 'parallel',
   HYBRID: 'hybrid',
+  IMPROVE: 'improve',
   ULTIMATE: 'ultimate'
 });
 
@@ -81,8 +82,8 @@ export class MultiSolverEngine {
     if (hasBuildingTransitions) {
       return {
         mode: SolverMode.SEQUENTIAL,
-        engines: ['choco', 'ortools'],
-        reason: 'Bina geçiş süresi kısıtı tespit edildi; Choco Solver önceliklendirildi.'
+        engines: ['ortools', 'choco'],
+        reason: 'Bina geçiş süresi kısıtı tespit edildi; çok çekirdekli OR-Tools CP-SAT önceliklendirildi (Choco yedeğiyle).'
       };
     }
     if (tCount <= 35 && bCount <= 250) {
@@ -134,7 +135,14 @@ export class MultiSolverEngine {
         onProgress: p => callbacks.onEngineProgress?.(engineId, p),
         onIntermediateSolution: sol => {
           if (sol?.evaluation?.validation?.isHardValid) {
-            const candidate = { engine: engineId, status: sol.evaluation.validation.verifiedStatus, placements: sol.placements, evaluation: sol.evaluation };
+            const candidate = {
+              engine: engineId,
+              status: sol.evaluation.validation.verifiedStatus,
+              placements: sol.placements,
+              chosenPatterns: sol.chosenPatterns || null,
+              effectiveInput: sol.effectiveInput,
+              evaluation: sol.evaluation
+            };
             this._updateBest(candidate);
             callbacks.onBestUpdated?.(this.bestValid);
           }
@@ -170,6 +178,30 @@ export class MultiSolverEngine {
     let selectedEngines = options.engines || null;
     let strategyNote = '';
 
+    const isImprove = Boolean(options.improveMode || solverInput.options?.improveMode || mode === SolverMode.IMPROVE);
+    let baselineEval = null;
+    if (isImprove) {
+      const baselinePl = {};
+      for (const b of solverInput.blocks) {
+        const src = b.lockedPlacement || b.hintPlacement;
+        if (src && Number.isInteger(src.day) && Number.isInteger(src.period)) {
+          baselinePl[b.blockId] = { day: src.day, period: src.period, roomId: src.roomId || null };
+        }
+      }
+      if (Object.keys(baselinePl).length > 0) {
+        baselineEval = evaluateSolution(solverInput, baselinePl, SolverStatus.FEASIBLE);
+        if (baselineEval.validation.isHardValid) {
+          this.bestValid = {
+            engine: 'mevcut',
+            status: baselineEval.validation.verifiedStatus,
+            placements: baselinePl,
+            evaluation: baselineEval,
+            isBaseline: true
+          };
+        }
+      }
+    }
+
     if (mode === SolverMode.SMART) {
       const smart = this.chooseSmartStrategy(solverInput);
       mode = smart.mode;
@@ -177,9 +209,50 @@ export class MultiSolverEngine {
       strategyNote = smart.reason;
     }
 
+    const stopWhenComplete = Boolean(options.stopWhenComplete || solverInput.options?.stopWhenComplete);
     const allResults = [];
 
-    if (mode === SolverMode.SINGLE) {
+    if (mode === SolverMode.IMPROVE) {
+      const hasBuildingTransitions = (solverInput.buildings || []).some(
+        b => Object.values(b.transitionPeriods || {}).some(v => Number(v) > 0)
+      );
+      const impInput = {
+        ...solverInput,
+        options: {
+          ...(solverInput.options || {}),
+          useHints: true,
+          improveMode: true,
+          streamPlacementProgress: false
+        }
+      };
+      const rem0 = remainingSec();
+      const wave1Budget = hasBuildingTransitions ? rem0 : Math.max(5, Math.min(Math.max(5, rem0 - 5), rem0 * 0.72));
+      const r1 = await this._runEngine('ortools', impInput, wave1Budget, callbacks);
+      if (r1) allResults.push(r1);
+      passLog.push({ pass: 6, name: 'Derin İyileştirme Faz 1 (OR-Tools CP-SAT Çok Çekirdekli LNS)', status: r1?.status, quality: r1?.evaluation?.qualityScore });
+
+      const provenPerfect = r1?.status === SolverStatus.OPTIMAL && (r1?.evaluation?.qualityScore ?? 0) >= 99.2;
+      const improver = this.adapters.get('timefold');
+      if (!hasBuildingTransitions && !provenPerfect && improver && improver.getCapabilities().supportsHints && !this.cancelled && remainingSec() >= 4) {
+        const seedSource = this.bestValid?.placements || r1?.placements || {};
+        const baseForWave2 = r1?.effectiveInput || impInput;
+        const hintedWave2 = {
+          ...baseForWave2,
+          blocks: baseForWave2.blocks.map(b => ({
+            ...b,
+            hintPlacement: seedSource[b.blockId] || b.hintPlacement
+          })),
+          options: { ...(baseForWave2.options || {}), useHints: true, autoImproveStop: false }
+        };
+        const r2 = await this._runEngine('timefold', hintedWave2, Math.max(4, remainingSec()), callbacks);
+        if (r2) {
+          if (r1?.chosenPatterns && !r2.chosenPatterns) r2.chosenPatterns = r1.chosenPatterns;
+          allResults.push(r2);
+        }
+        passLog.push({ pass: 6, name: 'Derin İyileştirme Faz 2 (Timefold Metaheuristik)', status: r2?.status, quality: r2?.evaluation?.qualityScore });
+      }
+      strategyNote = 'Maksimum kalite iyileştirme: OR-Tools CP-SAT 16-çekirdek LNS + Timefold yerel arama.';
+    } else if (mode === SolverMode.SINGLE) {
       const eid = (selectedEngines && selectedEngines[0]) || options.engine || 'ortools';
       const r = await this._runEngine(eid, solverInput, remainingSec(), callbacks);
       if (r) allResults.push(r);
@@ -192,49 +265,82 @@ export class MultiSolverEngine {
         const r = await this._runEngine(eid, solverInput, share, callbacks);
         if (r) allResults.push(r);
         passLog.push({ pass: i === 0 ? 1 : 5, name: `Sıralı (${eid})`, status: r?.status, quality: r?.evaluation?.qualityScore });
-        if (r?.evaluation?.validation?.isValid && options.stopOnFirstValid !== false) break;
+        if (r?.evaluation?.validation?.isValid && (stopWhenComplete || options.stopOnFirstValid !== false)) break;
       }
     } else if (mode === SolverMode.PARALLEL) {
       const pool = selectedEngines || ['ortools', 'choco', 'minizinc', 'highs'];
       const concurrency = this.computeSafeConcurrency(options.maxConcurrency || 3);
       const queue = [...pool];
+      let autoStopped = false;
       const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
-        while (queue.length > 0 && !this.cancelled && remainingSec() >= 2) {
+        while (queue.length > 0 && !this.cancelled && !autoStopped && remainingSec() >= 2) {
           const eid = queue.shift();
           const r = await this._runEngine(eid, solverInput, Math.min(remainingSec(), options.perEngineSeconds || remainingSec()), callbacks);
           if (r) allResults.push(r);
+          if (stopWhenComplete && r?.evaluation?.validation?.isValid) {
+            autoStopped = true;
+            break;
+          }
         }
       });
       await Promise.all(workers);
       passLog.push({ pass: 5, name: `Paralel (${pool.join(', ')}, concurrency=${concurrency})`, completed: allResults.length });
     } else if (mode === SolverMode.HYBRID) {
-      // Faz 1: Başlangıç geçerli çözümü (OR-Tools, başarısızsa Choco)
+      // Faz 1: Başlangıç geçerli çözümü (OR-Tools; hata/süre aşımı durumunda Choco yedeği)
       const primaryId = (selectedEngines && selectedEngines[0]) || 'ortools';
       const improverId = (selectedEngines && selectedEngines[1]) || 'timefold';
-      const r1 = await this._runEngine(primaryId, solverInput, Math.max(4, remainingSec() * 0.45), callbacks);
-      if (r1) allResults.push(r1);
-      passLog.push({ pass: 1, name: `Hibrit Faz 1 (${primaryId})`, status: r1?.status, quality: r1?.evaluation?.qualityScore });
+      const rem0 = remainingSec();
+      const phase1Budget = stopWhenComplete ? rem0 : Math.max(4, Math.min(Math.max(4, rem0 - 4), rem0 * 0.6));
+      let phase1 = await this._runEngine(primaryId, solverInput, phase1Budget, callbacks);
+      if (phase1) allResults.push(phase1);
+      passLog.push({ pass: 1, name: `Hibrit Faz 1 (${primaryId})`, status: phase1?.status, quality: phase1?.evaluation?.qualityScore });
 
-      // Faz 2: Yalnızca supportsHints === true olan iyileştirici motorla warm-start
-      const improver = this.adapters.get(improverId);
-      if (r1?.evaluation?.validation?.isValid && improver && improver.getCapabilities().supportsHints && !this.cancelled && remainingSec() >= 3) {
-        const hintedInput = {
-          ...solverInput,
-          blocks: solverInput.blocks.map(b => ({
-            ...b,
-            hintPlacement: r1.placements[b.blockId] || b.hintPlacement
-          })),
-          options: { ...(solverInput.options || {}), useHints: true }
-        };
-        const r2 = await this._runEngine(improverId, hintedInput, Math.max(4, remainingSec()), callbacks);
-        if (r2) allResults.push(r2);
-        passLog.push({ pass: 6, name: `Hibrit Faz 2 İyileştirme (${improverId})`, status: r2?.status, quality: r2?.evaluation?.qualityScore });
+      if (
+        !phase1?.evaluation?.validation?.isValid &&
+        phase1?.status !== SolverStatus.INFEASIBLE &&
+        primaryId !== 'choco' &&
+        this.adapters.has('choco') &&
+        !this.cancelled &&
+        remainingSec() >= 3
+      ) {
+        const fb = await this._runEngine('choco', solverInput, Math.max(4, remainingSec() * 0.5), callbacks);
+        if (fb) {
+          allResults.push(fb);
+          if (fb.evaluation?.validation?.isValid) phase1 = fb;
+        }
+        passLog.push({ pass: 2, name: 'Hibrit Faz 1 Yedeği (choco)', status: fb?.status, quality: fb?.evaluation?.qualityScore });
+      }
+
+      // Otomatik süre modunda tam dağıtım sağlandığında Faz 2'ye geçmeden anında bitir
+      if (stopWhenComplete && phase1?.evaluation?.validation?.isValid) {
+        passLog.push({ pass: 6, name: 'Otomatik süre: dağıtım tamamlandığı için çalışma bitirildi', status: phase1.status, quality: phase1.evaluation.qualityScore });
+      } else {
+        // Faz 2: Yalnızca supportsHints === true olan iyileştirici motorla warm-start
+        const improver = this.adapters.get(improverId);
+        if (phase1?.evaluation?.validation?.isValid && improver && improver.getCapabilities().supportsHints && !this.cancelled && remainingSec() >= 3) {
+          const baseForPhase2 = phase1.effectiveInput || solverInput;
+          const hintedInput = {
+            ...baseForPhase2,
+            blocks: baseForPhase2.blocks.map(b => ({
+              ...b,
+              hintPlacement: phase1.placements[b.blockId] || b.hintPlacement
+            })),
+            options: { ...(baseForPhase2.options || {}), useHints: true }
+          };
+          const r2 = await this._runEngine(improverId, hintedInput, Math.max(4, remainingSec()), callbacks);
+          if (r2) {
+            if (phase1.chosenPatterns && !r2.chosenPatterns) r2.chosenPatterns = phase1.chosenPatterns;
+            allResults.push(r2);
+          }
+          passLog.push({ pass: 6, name: `Hibrit Faz 2 İyileştirme (${improverId})`, status: r2?.status, quality: r2?.evaluation?.qualityScore });
+        }
       }
     } else if (mode === SolverMode.ULTIMATE) {
       const order = selectedEngines || ['ortools', 'timefold', 'choco', 'minizinc', 'highs'];
       const perEngine = Math.max(4, totalBudgetSec / order.length);
       for (const eid of order) {
         if (this.cancelled || remainingSec() < 2) break;
+        if (stopWhenComplete && this.bestValid?.evaluation?.validation?.isValid) break;
         // Eğer elde geçerli çözüm varsa ve motor hint destekliyorsa warm-start ver
         const adapter = this.adapters.get(eid);
         let runInput = solverInput;
@@ -250,6 +356,7 @@ export class MultiSolverEngine {
         }
         const r = await this._runEngine(eid, runInput, Math.min(perEngine, remainingSec()), callbacks);
         if (r) allResults.push(r);
+        if (stopWhenComplete && r?.evaluation?.validation?.isValid) break;
       }
       passLog.push({ pass: 7, name: `Ultimate (${order.join(' → ')})`, resultsCount: allResults.length });
     }
@@ -257,6 +364,12 @@ export class MultiSolverEngine {
     // PASS 7: Tüm sonuçları bağımsız doğrulayıcı ve 100 puan kalite sistemiyle sırala
     const ranked = [...allResults].sort((a, b) => compareEvaluations(b.evaluation, a.evaluation));
     const best = this.bestValid || ranked[0] || null;
+    const improved = Boolean(
+      isImprove &&
+      best &&
+      !best.isBaseline &&
+      (!baselineEval || compareEvaluations(best.evaluation, baselineEval) > 0)
+    );
 
     // Süre dolduysa ve çözüm yoksa kesinlikle çözümsüz iddia etme -> TIME_LIMIT
     let finalStatus = best?.status || SolverStatus.UNKNOWN;
@@ -267,6 +380,9 @@ export class MultiSolverEngine {
       finalStatus = SolverStatus.CANCELLED;
     }
 
+    const partialHolder = allResults.find(r => r?.partialPlacements && Object.keys(r.partialPlacements).length > 0) || null;
+    const diagHolder = allResults.find(r => r?.infeasibleDiagnostics) || null;
+
     return {
       mode,
       strategyNote,
@@ -275,6 +391,11 @@ export class MultiSolverEngine {
       precheck,
       passLog,
       bestResult: best,
+      improved,
+      baselineQualityScore: baselineEval?.qualityScore ?? null,
+      baselineTeacherGaps: baselineEval?.validation?.metrics?.totalTeacherGaps ?? null,
+      partialPlacements: partialHolder?.partialPlacements || null,
+      infeasibleDiagnostics: diagHolder?.infeasibleDiagnostics || null,
       comparison: ranked.map(r => ({
         engine: r.engine,
         version: r.version || null,

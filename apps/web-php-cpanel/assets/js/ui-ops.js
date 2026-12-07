@@ -70,7 +70,7 @@
     /* 9. Analiz ve İstatistikler */
     function vAnalytics() {
       const S = C.S;
-      const o = EP.occ(S), tot = o.m.blocks.length;
+      const o = C.getOcc ? C.getOcc() : EP.occ(S), tot = o.m.blocks.length;
       return C.H('Analiz ve İstatistikler', 'Öğretmen günlük yük dağılımı, boş pencere analizi, ardışık ders sayıları, yük dengeleme önerileri ve sınıf çizelge uyumu. Öğretmen adına tıklayarak programına doğrudan geçebilirsiniz.',
         `<button class="btn pri" data-act="goQualityReport">Kalite Raporu / Yazdır</button>`) +
         EP.vQuality(S, o, tot) +
@@ -90,7 +90,7 @@
       const dtab = S.ui.dutyTab === 'monthly' ? 'monthly' : 'weekly';
       const ym = dCfg.month || EP.defaultYearMonth();
       const mMode = dCfg.monthlyMode || 'rotate';
-      const o = EP.occ(S), loadsByT = EP.teacherDailyLoads(S, o);
+      const o = C.getOcc ? C.getOcc() : EP.occ(S), loadsByT = EP.teacherDailyLoads(S, o);
       const vpNames = [...new Set([S.school.mudurYardimcisi, ...EP.myList(S).map(m => m.name), ...S.teachers.filter(t => t.role === 'mudur_yardimcisi').map(t => t.name)].filter(Boolean))];
       const eligibleCount = S.teachers.filter(t => !EP.isDutyExempt(S, t)).length;
       const exemptCount = S.teachers.length - eligibleCount;
@@ -883,8 +883,10 @@
         C.snap();
         if (isT) {
           let lastId = '';
+          const wkMax = EP.schoolWeeklyMax(S);
+          const dayMax = +S.school.P || 7;
           for (const r of fresh) {
-            const nt = { id: uid(), name: r.name, short: '', branch: r.branch, role: r.role, dutyExempt: r.dutyExempt, dmax: 7, cmax: 4, wmax: 30, av: {}, extra: [], dutyD: '', dutyP: '', kulup: '' };
+            const nt = { id: uid(), name: r.name, short: '', branch: r.branch, role: r.role, dutyExempt: r.dutyExempt, dmax: dayMax, cmax: 4, wmax: wkMax, av: {}, extra: [], dutyD: '', dutyP: '', kulup: '' };
             S.teachers.push(nt);
             lastId = nt.id;
           }

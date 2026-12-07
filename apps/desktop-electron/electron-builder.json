@@ -48,7 +48,7 @@
     {
       "from": "../../engines",
       "to": "engines",
-      "filter": ["*/adapter.js", "minizinc/dzn-generator.js"]
+      "filter": ["*/adapter.js", "minizinc/dzn-generator.js", "ortools/solver_cpsat.py", "scip/solver_scip.py", "highs/solver_highs.py", "minizinc/model.mzn"]
     }
   ],
   "extraResources": [

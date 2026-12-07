@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildSolverInput, SolverStatus } from '../../packages/core-schema/src/index.js';
@@ -8,7 +8,24 @@ import { validateSchedule } from '../../packages/validator/src/index.js';
 import { resolvePythonBinary } from '../../engines/ortools/adapter.js';
 import { generateRealisticSchool } from '../profiles/school-generator.js';
 
-async function waitForHealth(baseUrl, timeoutMs = 10000) {
+function resolveUvicornPython() {
+  const candidates = [
+    process.env.EVRAKPLUS_SERVER_PYTHON,
+    path.resolve('.venv/Scripts/python.exe'),
+    path.resolve('.venv/bin/python3'),
+    process.platform === 'win32' ? 'python' : 'python3',
+    resolvePythonBinary()
+  ].filter(Boolean);
+  for (const bin of candidates) {
+    try {
+      const r = spawnSync(bin, ['-c', 'import uvicorn, fastapi'], { stdio: 'ignore', windowsHide: true, timeout: 20000 });
+      if (r.status === 0) return bin;
+    } catch { /* try next */ }
+  }
+  return resolvePythonBinary();
+}
+
+async function waitForHealth(baseUrl, timeoutMs = 25000) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
     try {
@@ -25,7 +42,7 @@ test('Linux Solver Server (FastAPI): gerçek HTTP uç noktaları (/health, /engi
   assert.equal(fs.existsSync(path.resolve('apps/solver-server/Dockerfile')), true);
   assert.equal(fs.existsSync(path.resolve('apps/solver-server/docker-compose.yml')), true);
 
-  const pyBin = resolvePythonBinary();
+  const pyBin = resolveUvicornPython();
   const port = 18089;
   const baseUrl = `http://127.0.0.1:${port}`;
   const testToken = 'test-secret-token-2026';

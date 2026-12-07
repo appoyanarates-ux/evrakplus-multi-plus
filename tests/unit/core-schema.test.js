@@ -18,11 +18,11 @@ import {
   buildSolverInput
 } from '../../packages/core-schema/src/index.js';
 
-test('11 MEB kurum türü ve 18 ana menü eksiksiz tanımlı olmalı', () => {
-  assert.equal(SchoolTypes.length, 11);
+test('26 MEB kurum türü ve 18 ana menü eksiksiz tanımlı olmalı', () => {
+  assert.equal(SchoolTypes.length, 26);
   assert.equal(MAIN_MENUS.length, 18);
   const listed = listSchoolTypes();
-  assert.equal(listed.length, 11);
+  assert.equal(listed.length, 26);
   for (const st of listed) {
     assert.equal(st.hasTemplate, true, `${st.id} şablonu eksik`);
     assert.equal(st.officialApproved, false, 'Doğrulanmamış şablon MEB onaylı gösterilemez');

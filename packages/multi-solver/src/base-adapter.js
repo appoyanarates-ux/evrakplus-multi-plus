@@ -1,4 +1,85 @@
+import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { SolverStatus } from '../../core-schema/src/constants.js';
+
+/**
+ * Windows'ta Python/Java/MiniZinc alt süreç ağaçlarını sızıntı bırakmadan sonlandırır.
+ */
+export function killProcessTree(proc) {
+  if (!proc) return;
+  const pid = proc.pid;
+  try {
+    if (!proc.killed) proc.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+  if (process.platform === 'win32' && pid) {
+    try {
+      const killer = spawn('taskkill', ['/F', '/T', '/PID', String(pid)], {
+        stdio: 'ignore',
+        windowsHide: true
+      });
+      killer.on('error', () => {});
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * UTF-8 çok baytlı Türkçe karakterleri parça sınırlarında bozmadan
+ * NDJSON satırlarını ayrıştırır ve süreç kapanırken kalan son satırı da işler.
+ */
+export function createNdjsonStream(onMessage) {
+  const decoder = new StringDecoder('utf8');
+  let buffer = '';
+
+  const dispatchLine = rawLine => {
+    const line = String(rawLine || '').trim();
+    if (!line) return;
+    try {
+      const msg = JSON.parse(line);
+      if (msg && typeof msg === 'object') onMessage(msg);
+    } catch {
+      // JSON olmayan ham log satırlarını sessizce yoksay
+    }
+  };
+
+  return {
+    push(chunk) {
+      buffer += decoder.write(chunk);
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        dispatchLine(line);
+      }
+    },
+    flush() {
+      buffer += decoder.end();
+      if (buffer.trim()) {
+        for (const line of buffer.split(/\r?\n/)) {
+          dispatchLine(line);
+        }
+      }
+      buffer = '';
+    }
+  };
+}
+
+/**
+ * Windows Türkçe (cp1254) yerel ayarlarında Python süreçlerinin
+ * stdin/stdout/stderr kanallarını kesinlikle UTF-8 ve tamponsuz çalıştırır.
+ */
+export function pythonUtf8Env(extra = {}) {
+  return {
+    ...process.env,
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONUNBUFFERED: '1',
+    ...extra
+  };
+}
 
 /**
  * EvrakPlus Multi Solver Optimization Engine — Ortak Motor Arayüzü.
@@ -17,6 +98,9 @@ export class BaseSolverAdapter {
       state: 'idle',
       elapsedMs: 0,
       solutionsFound: 0,
+      assignedBlocks: 0,
+      totalBlocks: 0,
+      qualityScore: null,
       objectiveValue: null,
       bestBound: null,
       optimalityGap: null,
@@ -91,12 +175,8 @@ export class BaseSolverAdapter {
 
   async cancel() {
     this.cancelled = true;
-    if (this.activeProcess && !this.activeProcess.killed) {
-      try {
-        this.activeProcess.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+    if (this.activeProcess) {
+      killProcessTree(this.activeProcess);
     }
     this.progress.state = 'cancelled';
     return true;

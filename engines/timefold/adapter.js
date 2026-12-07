@@ -2,7 +2,12 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BaseSolverAdapter, SolverStatus } from '../../packages/multi-solver/src/base-adapter.js';
+import {
+  BaseSolverAdapter,
+  SolverStatus,
+  createNdjsonStream,
+  killProcessTree
+} from '../../packages/multi-solver/src/base-adapter.js';
 import { evaluateSolution } from '../../packages/validator/src/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -10,13 +15,16 @@ const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
 
 /**
  * Taşınabilir / gömülü Java 21 çalışma ortamını bulur:
- * 1) resources/runtime/java/bin/java.exe (EXE paketine gömülü JDK/JRE 21)
- * 2) EVRAKPLUS_JAVA ortam değişkeni
- * 3) Sistem PATH (java)
+ * 1) EVRAKPLUS_JAVA ortam değişkeni
+ * 2) process.resourcesPath/runtime/java/bin/java.exe (paketli Electron EXE)
+ * 3) resources/runtime/java/bin/java.exe (geliştirme / yerel paket)
+ * 4) Sistem PATH (java)
  */
 export function resolveJavaBinary() {
   const candidates = [
     process.env.EVRAKPLUS_JAVA,
+    process.resourcesPath && path.join(process.resourcesPath, 'runtime', 'java', 'bin', 'java.exe'),
+    process.resourcesPath && path.join(process.resourcesPath, 'runtime', 'java', 'bin', 'java'),
     path.join(PROJECT_ROOT, 'resources', 'runtime', 'java', 'bin', 'java.exe'),
     path.join(PROJECT_ROOT, 'resources', 'runtime', 'java', 'bin', 'java')
   ].filter(Boolean);
@@ -29,9 +37,10 @@ export function resolveJavaBinary() {
 
 export function resolveTimefoldJar() {
   const candidates = [
+    process.resourcesPath && path.join(process.resourcesPath, 'engines', 'timefold', 'evrakplus-timefold.jar'),
     path.join(PROJECT_ROOT, 'resources', 'engines', 'timefold', 'evrakplus-timefold.jar'),
     path.join(__dirname, 'target', 'evrakplus-timefold.jar')
-  ];
+  ].filter(Boolean);
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
@@ -73,27 +82,38 @@ export class TimefoldAdapter extends BaseSolverAdapter {
       return { healthy: false, engine: this.id, error: `JAR bulunamadı: ${this.jarPath}` };
     }
     return new Promise(resolve => {
-      const proc = spawn(this.javaBin, ['-jar', this.jarPath, '--version'], {
+      let settled = false;
+      const done = v => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); };
+
+      const proc = spawn(this.javaBin, ['-Dfile.encoding=UTF-8', '-jar', this.jarPath, '--version'], {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true
       });
+      const timer = setTimeout(() => {
+        killProcessTree(proc);
+        done({ healthy: false, engine: this.id, error: 'Sağlık kontrolü zaman aşımına uğradı' });
+      }, 10000);
+
       let out = '';
       let err = '';
-      proc.stdout.on('data', d => { out += d.toString(); });
-      proc.stderr.on('data', d => { err += d.toString(); });
-      proc.on('error', e => resolve({ healthy: false, engine: this.id, error: e.message }));
+      proc.stdout.on('data', d => { out += d.toString('utf8'); });
+      proc.stderr.on('data', d => { err += d.toString('utf8'); });
+      proc.on('error', e => done({ healthy: false, engine: this.id, error: e.message }));
       proc.on('close', code => {
         if (code === 0) {
-          try {
-            const info = JSON.parse(out.trim());
-            this.version = info.version;
-            resolve({ healthy: true, engine: this.id, version: info.version, java: info.java, binary: this.javaBin, jar: this.jarPath });
-            return;
-          } catch {
-            // fallthrough
+          const jsonLine = out.split(/\r?\n/).map(l => l.trim()).reverse().find(l => l.startsWith('{'));
+          if (jsonLine) {
+            try {
+              const info = JSON.parse(jsonLine);
+              this.version = info.version;
+              done({ healthy: true, engine: this.id, version: info.version, java: info.java, binary: this.javaBin, jar: this.jarPath });
+              return;
+            } catch {
+              // fallthrough
+            }
           }
         }
-        resolve({ healthy: false, engine: this.id, error: err.trim() || `Exit code ${code}` });
+        done({ healthy: false, engine: this.id, error: err.trim() || `Exit code ${code}` });
       });
     });
   }
@@ -111,12 +131,16 @@ export class TimefoldAdapter extends BaseSolverAdapter {
       };
     }
 
+    const totalBlocks = solverInput.blocks.length;
     this.cancelled = false;
     this.bestSolution = null;
     this.progress = {
       state: 'running',
       elapsedMs: 0,
       solutionsFound: 0,
+      assignedBlocks: 0,
+      totalBlocks,
+      qualityScore: null,
       objectiveValue: null,
       bestBound: null,
       optimalityGap: null,
@@ -124,59 +148,72 @@ export class TimefoldAdapter extends BaseSolverAdapter {
     };
 
     const t0 = Date.now();
+    const timeLimitSec = Number(solverInput.options?.timeLimitSeconds || 120);
+    const watchdogMs = timeLimitSec > 0 ? Math.max(20000, (timeLimitSec + 25) * 1000) : 0;
+
     return new Promise(resolve => {
-      const proc = spawn(this.javaBin, ['-Xmx1024m', '-jar', this.jarPath], {
+      let settled = false;
+      let timedOut = false;
+      let watchdog = null;
+      const finish = v => {
+        if (settled) return;
+        settled = true;
+        if (watchdog) clearTimeout(watchdog);
+        this.activeProcess = null;
+        resolve(v);
+      };
+
+      const proc = spawn(this.javaBin, ['-Xmx1024m', '-Dfile.encoding=UTF-8', '-jar', this.jarPath], {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true
       });
       this.activeProcess = proc;
 
-      let buffer = '';
+      if (watchdogMs > 0) {
+        watchdog = setTimeout(() => {
+          timedOut = true;
+          killProcessTree(proc);
+        }, watchdogMs);
+      }
+
       let stderr = '';
       let finalPayload = null;
 
-      proc.stdout.on('data', chunk => {
-        buffer += chunk.toString('utf8');
-        let idx;
-        while ((idx = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, idx).trim();
-          buffer = buffer.slice(idx + 1);
-          if (!line) continue;
-          try {
-            const msg = JSON.parse(line);
-            if (msg.type === 'INTERMEDIATE_SOLUTION') {
-              const ev = evaluateSolution(solverInput, msg.placements, SolverStatus.FEASIBLE);
-              this.progress = {
-                state: 'running',
-                elapsedMs: msg.elapsedMs,
-                solutionsFound: msg.solutionsFound,
-                objectiveValue: msg.softScore,
-                bestBound: null,
-                optimalityGap: null,
-                message: `Score: ${msg.hardScore}hard/${msg.mediumScore}med/${msg.softScore}soft (kalite: ${ev.qualityScore})`
-              };
-              if (ev.validation.isHardValid) {
-                this.bestSolution = { placements: msg.placements, evaluation: ev };
-              }
-              if (callbacks.onProgress) callbacks.onProgress(this.getProgress());
-              if (callbacks.onIntermediateSolution && this.bestSolution) {
-                callbacks.onIntermediateSolution(this.bestSolution);
-              }
-            } else if (msg.type === 'FINAL_RESULT') {
-              finalPayload = msg;
-            }
-          } catch {
-            // ignore non-JSON log lines
+      const stream = createNdjsonStream(msg => {
+        if (msg.type === 'INTERMEDIATE_SOLUTION') {
+          const ev = evaluateSolution(solverInput, msg.placements, SolverStatus.FEASIBLE);
+          const assigned = Object.keys(msg.placements || {}).length;
+          this.progress = {
+            state: 'running',
+            elapsedMs: msg.elapsedMs,
+            solutionsFound: msg.solutionsFound,
+            assignedBlocks: assigned,
+            totalBlocks,
+            qualityScore: ev.qualityScore,
+            bestPlacements: ev.validation.isHardValid ? msg.placements : undefined,
+            objectiveValue: msg.softScore,
+            bestBound: null,
+            optimalityGap: null,
+            message: `Score: ${msg.hardScore}hard/${msg.mediumScore}med/${msg.softScore}soft (kalite: ${ev.qualityScore})`
+          };
+          if (ev.validation.isHardValid) {
+            this.bestSolution = { placements: msg.placements, evaluation: ev };
           }
+          if (callbacks.onProgress) callbacks.onProgress(this.getProgress());
+          if (callbacks.onIntermediateSolution && this.bestSolution) {
+            callbacks.onIntermediateSolution(this.bestSolution);
+          }
+        } else if (msg.type === 'FINAL_RESULT') {
+          finalPayload = msg;
         }
       });
 
+      proc.stdout.on('data', chunk => stream.push(chunk));
       proc.stderr.on('data', d => { stderr += d.toString('utf8'); });
 
       proc.on('error', err => {
-        this.activeProcess = null;
         this.progress.state = 'error';
-        resolve({
+        finish({
           engine: this.id,
           status: SolverStatus.ERROR,
           rawStatus: 'SPAWN_ERROR',
@@ -188,14 +225,14 @@ export class TimefoldAdapter extends BaseSolverAdapter {
       });
 
       proc.on('close', code => {
-        this.activeProcess = null;
+        stream.flush();
         const elapsedMs = Date.now() - t0;
 
         if (this.cancelled) {
           const bestPl = this.bestSolution?.placements || {};
           const ev = evaluateSolution(solverInput, bestPl, SolverStatus.CANCELLED);
           this.progress.state = 'cancelled';
-          resolve({
+          finish({
             engine: this.id,
             status: SolverStatus.CANCELLED,
             rawStatus: 'CANCELLED',
@@ -206,16 +243,34 @@ export class TimefoldAdapter extends BaseSolverAdapter {
           return;
         }
 
+        if (timedOut && !finalPayload) {
+          const bestPl = this.bestSolution?.placements || {};
+          const st = Object.keys(bestPl).length > 0 ? SolverStatus.FEASIBLE : SolverStatus.TIME_LIMIT;
+          const ev = evaluateSolution(solverInput, bestPl, st);
+          this.progress.state = 'finished';
+          finish({
+            engine: this.id,
+            version: this.version,
+            status: ev.validation.verifiedStatus,
+            rawStatus: 'WATCHDOG_TIMEOUT',
+            elapsedMs,
+            placements: bestPl,
+            evaluation: ev
+          });
+          return;
+        }
+
         if (!finalPayload) {
           this.progress.state = 'error';
-          resolve({
+          const fallbackPl = this.bestSolution?.placements || {};
+          finish({
             engine: this.id,
             status: SolverStatus.ERROR,
             rawStatus: `EXIT_${code}`,
             elapsedMs,
             error: stderr.trim() || `Timefold beklenmedik şekilde sonlandı (kod ${code})`,
-            placements: this.bestSolution?.placements || {},
-            evaluation: evaluateSolution(solverInput, this.bestSolution?.placements || {}, SolverStatus.ERROR)
+            placements: fallbackPl,
+            evaluation: evaluateSolution(solverInput, fallbackPl, SolverStatus.ERROR)
           });
           return;
         }
@@ -233,6 +288,9 @@ export class TimefoldAdapter extends BaseSolverAdapter {
           state: 'finished',
           elapsedMs: finalPayload.elapsedMs ?? elapsedMs,
           solutionsFound: finalPayload.solutionsFound ?? 0,
+          assignedBlocks: Object.keys(placements).length,
+          totalBlocks,
+          qualityScore: evaluation.qualityScore,
           objectiveValue: finalPayload.softScore ?? null,
           bestBound: null,
           optimalityGap: null,
@@ -241,8 +299,9 @@ export class TimefoldAdapter extends BaseSolverAdapter {
         if (evaluation.validation.isHardValid) {
           this.bestSolution = { placements, evaluation };
         }
+        if (callbacks.onProgress) callbacks.onProgress(this.getProgress());
 
-        resolve({
+        finish({
           engine: this.id,
           version: this.version,
           status: evaluation.validation.verifiedStatus,
@@ -255,8 +314,7 @@ export class TimefoldAdapter extends BaseSolverAdapter {
       });
 
       proc.stdin.on('error', () => {});
-      proc.stdin.write(JSON.stringify(solverInput));
-      proc.stdin.end();
+      proc.stdin.end(JSON.stringify(solverInput), 'utf8');
     });
   }
 }

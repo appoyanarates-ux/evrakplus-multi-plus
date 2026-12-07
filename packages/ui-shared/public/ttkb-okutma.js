@@ -173,12 +173,24 @@
     return false;
   }
 
+  const _areasCache = new Map();
+  const _courseAreasCache = new Map();
+  const _checkCourseCache = new Map();
+
   function ttkbAreasForBranch(branchName) {
+    const key = String(branchName || '');
+    if (_areasCache.has(key)) return _areasCache.get(key);
     const nb = ttkbNorm(branchName);
-    if (!nb || nb === 'diger') return [];
-    const exact = _areaIndex.filter(a => a.normArea === nb || a.normAliases.includes(nb));
-    if (exact.length) return exact;
-    return _areaIndex.filter(a => a.normArea.includes(nb) || nb.includes(a.normArea));
+    let res;
+    if (!nb || nb === 'diger') {
+      res = [];
+    } else {
+      const exact = _areaIndex.filter(a => a.normArea === nb || a.normAliases.includes(nb));
+      res = exact.length ? exact : _areaIndex.filter(a => a.normArea.includes(nb) || nb.includes(a.normArea));
+    }
+    if (_areasCache.size > 1000) _areasCache.clear();
+    _areasCache.set(key, res);
+    return res;
   }
 
   function ttkbCoursesForBranch(branchName) {
@@ -206,6 +218,8 @@
   }
 
   function ttkbEligibleAreasForCourse(courseName) {
+    const key = String(courseName || '');
+    if (_courseAreasCache.has(key)) return _courseAreasCache.get(key);
     const nc = ttkbNorm(courseName);
     if (!nc) return { areas: [], special: null };
     const primary = [];
@@ -233,7 +247,10 @@
         }
       }
     }
-    return { areas: matched, special };
+    const out = { areas: matched, special };
+    if (_courseAreasCache.size > 2000) _courseAreasCache.clear();
+    _courseAreasCache.set(key, out);
+    return out;
   }
 
   /**
@@ -242,14 +259,22 @@
    * Asla yasak koymaz; yalnızca doğru bilgi ve rehberlik döndürür.
    */
   function ttkbCheckCourse(branchName, courseName, defaultSubjBranch) {
+    const cacheKey = `${branchName || ''}\u0001${courseName || ''}\u0001${defaultSubjBranch || ''}`;
+    if (_checkCourseCache.has(cacheKey)) return _checkCourseCache.get(cacheKey);
+    const saveCache = val => {
+      if (_checkCourseCache.size > 6000) _checkCourseCache.clear();
+      _checkCourseCache.set(cacheKey, val);
+      return val;
+    };
+
     const nb = ttkbNorm(branchName);
     const nc = ttkbNorm(courseName);
     const nd = ttkbNorm(defaultSubjBranch);
-    if (!nb || !nc) return { eligible: false, kind: 'outside', reason: '', suggestedAreas: [] };
+    if (!nb || !nc) return saveCache({ eligible: false, kind: 'outside', reason: '', suggestedAreas: [] });
 
     // 1. Doğrudan aynı branş
     if (nd && nb === nd) {
-      return { eligible: true, kind: 'direct', reason: 'Doğrudan ana branşı.' };
+      return saveCache({ eligible: true, kind: 'direct', reason: 'Doğrudan ana branşı.' });
     }
 
     const teacherAreas = ttkbAreasForBranch(branchName);
@@ -259,7 +284,7 @@
     for (const a of teacherAreas) {
       const hit = a.normCourses.find(c => courseMatchesEntry(nc, c.norm));
       if (hit) {
-        return {
+        return saveCache({
           eligible: true,
           kind: 'ttkb',
           areaNo: a.no,
@@ -267,18 +292,18 @@
           matchedCourse: hit.raw,
           reason: `TTKB 9 Sayılı Karar (Sıra ${a.no} · ${a.area}): "${hit.raw}" dersi aylık karşılığı okutulabilir.`,
           note: a.note || (courseInfo.special ? courseInfo.special.note : '')
-        };
+        });
       }
     }
 
     // 3. Sayfa 44 Özel Açıklamalar — Tüm alan öğretmenleri / Sertifikalı dersler
     if (courseInfo.special && courseInfo.special.allTeachers) {
-      return {
+      return saveCache({
         eligible: true,
         kind: courseInfo.special.cert ? 'all_cert' : 'all_any',
         reason: courseInfo.special.note,
         note: courseInfo.special.note
-      };
+      });
     }
 
     // 4. TTKB listesinde yok — ancak kullanıcı yine de atayabilir (rehberlik bilgisi ver)
@@ -286,13 +311,13 @@
     const reason = sug.length
       ? `TTKB 9 Sayılı Karar'da "${courseName}" dersi ${branchName} alanı listesinde yer almıyor (Çizelgede okutabilen alanlar: ${sug.join(', ')}). İsterseniz yine de atayabilirsiniz.`
       : `TTKB 9 Sayılı Karar'da "${courseName}" dersi için ${branchName} alanında doğrudan eşleşme yok; isterseniz yine de atayabilirsiniz.`;
-    return {
+    return saveCache({
       eligible: false,
       kind: 'outside',
       suggestedAreas: sug,
       reason,
       note: courseInfo.special ? courseInfo.special.note : ''
-    };
+    });
   }
 
   function ttkbAllCourses() {

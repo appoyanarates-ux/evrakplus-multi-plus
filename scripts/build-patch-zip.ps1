@@ -1,4 +1,4 @@
-﻿param(
+param(
   [Parameter(Mandatory = $true)]
   [string]$Version,
   [string]$UnpackedResourcesDir = "D:\evrakplus-build\stage\dist\windows\win-unpacked\resources",
@@ -33,6 +33,16 @@ try {
   # Electron'un .asar sanal dosya sistemi cakismasini onlemek icin yama icinde app.asar.bin olarak saklanir
   Copy-Item -Path $asarPath -Destination (Join-Path $stageDir "app.asar.bin") -Force
   Copy-Item -Path (Join-Path $uiPublicDir "*") -Destination (Join-Path $stageDir "ui-shared\public") -Recurse -Force
+
+  $enginesDir = Join-Path $UnpackedResourcesDir "engines"
+  if (Test-Path $enginesDir) {
+    Get-ChildItem -Path $enginesDir -Recurse -File -Include "*.py", "*.mzn" | ForEach-Object {
+      $rel = $_.FullName.Substring($enginesDir.Length).TrimStart('\', '/')
+      $dest = Join-Path (Join-Path $stageDir "engines") $rel
+      New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force | Out-Null
+      Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
+    }
+  }
 
   $manifest = [ordered]@{
     version               = $Version

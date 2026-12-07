@@ -719,3 +719,377 @@ test('roadmap: EP.diffSchedules detects moved/added blocks, classDiffs, teacherD
   assert.equal(diff.teacherDiffs.t1.gapDelta, -1);
   assert.ok(diff.textReport.includes('5/A') && diff.textReport.includes('Ali Matematik') && diff.textReport.includes('→'));
 });
+
+test('school-type workspace helpers isolate clean state and summarize saved work', () => {
+  const EP = loadUiNamespace();
+
+  const blank = EP.blank();
+  assert.equal(EP.hasWorkspaceData(blank), false, 'Untouched blank state must report hasWorkspaceData=false');
+  assert.equal(EP.schoolTypeKey(''), '__custom__');
+  assert.equal(EP.schoolTypeKey('al'), 'al');
+  assert.equal(EP.schoolTypeLabel('al'), EP.TYPES.al.ad);
+  assert.equal(EP.schoolTypeLabel(''), 'Diğer / şablonsuz');
+
+  // Populated Anadolu Lisesi workspace
+  const alState = EP.createCleanSchoolState('al', blank);
+  assert.equal(alState.school.type, 'al');
+  assert.equal(alState.school.P, EP.TYPES.al.P);
+  alState.school.name = 'Atatürk Anadolu Lisesi';
+  alState.school.mudur = 'Ayşe Yılmaz';
+  alState.classes.push({ id: 'c_9a', name: '9/A', grade: 9, shift: 'full', studentCount: 30, closed: [] });
+  alState.teachers.push({ id: 't_1', name: 'Mehmet Kaya', short: 'M.KY', branch: 'Matematik', av: {}, extra: [] });
+  const kMat = EP.ensureSubj(alState, 'Matematik', 9);
+  const card = EP.newCard(alState, 'c_9a', kMat, 6, 'zorunlu');
+  card.teacherId = 't_1';
+  alState.place[`${card.id}:0`] = { d: 0, p: 0, lock: true };
+  alState.ui.theme = 'dark';
+  alState.ui.uiStyle = 'modern';
+  alState.ui.sideCollapsed = true;
+  alState.ui.ent = 'c_9a';
+  alState.ui.csel = 'c_9a';
+
+  assert.equal(EP.hasWorkspaceData(alState), true);
+  const summary = EP.summarizeWorkspace(alState);
+  assert.equal(summary.type, 'al');
+  assert.equal(summary.schoolName, 'Atatürk Anadolu Lisesi');
+  assert.equal(summary.classCount, 1);
+  assert.equal(summary.teacherCount, 1);
+  assert.equal(summary.cardCount, 1);
+  assert.equal(summary.placedCount, 1);
+
+  // Switch to a different school type -> clean workspace without leaking old school data
+  const fenState = EP.createCleanSchoolState('fen', alState);
+  assert.notEqual(fenState.id, alState.id);
+  assert.equal(fenState.school.type, 'fen');
+  assert.equal(fenState.school.P, EP.TYPES.fen.P);
+  assert.equal(fenState.school.name, 'Yeni Okul');
+  assert.equal(fenState.school.mudur, '');
+  assert.equal(fenState.classes.length, 0);
+  assert.equal(fenState.teachers.length, 0);
+  assert.equal(fenState.cards.length, 0);
+  assert.equal(Object.keys(fenState.place).length, 0);
+  assert.equal(EP.hasWorkspaceData(fenState), false);
+  // Appearance preferences kept, entity selections cleared
+  assert.equal(fenState.ui.theme, 'dark');
+  assert.equal(fenState.ui.uiStyle, 'modern');
+  assert.equal(fenState.ui.sideCollapsed, true);
+  assert.equal(fenState.ui.ent, '');
+  assert.equal(fenState.ui.csel, '');
+});
+
+test('teacher wmax matches schoolWeeklyMax, syncs unless customized, and autoFillElectives + collectClassGaps work cleanly', () => {
+  const EP = loadUiNamespace();
+
+  const S = EP.createCleanSchoolState('al', EP.blank()); // Anadolu Lisesi: D=5, P=8 => 40
+  assert.equal(EP.schoolWeeklyMax(S), 40);
+
+  S.teachers.push(
+    { id: 't1', name: 'Öğretmen 1', branch: 'Matematik', dmax: 8, wmax: 40, av: {}, extra: [] },
+    { id: 't2', name: 'Öğretmen 2', branch: 'Türk Dili ve Edebiyatı', dmax: 8, wmax: 24, av: {}, extra: [] }
+  );
+  // School P changes from 8 -> 7 (35): uncustomized t1 follows 35, customized t2 keeps 24
+  S.school.P = 7;
+  const synced = EP.syncTeachersWithSchoolLimits(S, 5, 8);
+  assert.ok(synced >= 1);
+  assert.equal(S.teachers[0].wmax, 35);
+  assert.equal(S.teachers[0].dmax, 7);
+  assert.equal(S.teachers[1].wmax, 24);
+
+  // Restore P=8 and test collectClassGaps + addMissingMandatoryForClasses + autoFillElectives
+  S.school.P = 8;
+  EP.syncTeachersWithSchoolLimits(S, 5, 7);
+  assert.equal(S.teachers[0].wmax, 40);
+
+  S.classes.push({ id: 'c9a', name: '9/A', grade: 9, shift: 'full', studentCount: 30, closed: [] });
+  let gaps = EP.collectClassGaps(S);
+  assert.equal(gaps.gapClassCount, 1);
+  assert.ok(gaps.missingZorCount > 0, 'New class should report missing mandatory courses');
+  const secNeed = EP.secLimit(EP.typeOf(S), 9);
+  assert.equal(gaps.missingSecHours, secNeed);
+  assert.equal(gaps.missingSecClasses, secNeed > 0 ? 1 : 0);
+
+  const zorMade = EP.addMissingMandatoryForClasses(S);
+  assert.ok(zorMade.length > 0);
+  const secRes = EP.autoFillElectives(S);
+  assert.equal(secRes.remainingHours, 0, 'Elective quota should be filled cleanly');
+  const st = EP.clsStat(S, S.classes[0]);
+  assert.equal(st.s, secNeed);
+
+  gaps = EP.collectClassGaps(S);
+  assert.equal(gaps.missingZorCount, 0);
+  assert.equal(gaps.missingSecHours, 0);
+  assert.ok(gaps.unassignedCount > 0, 'Classes without enough teachers still show unassigned cards');
+});
+
+test('open-teacher free day creation: solver mode, balanced close mode, duty/lock avoidance, and capacity guard', () => {
+  const EP = loadUiNamespace();
+  const S = EP.createCleanSchoolState('ilk', EP.blank()); // D=5, P=7
+  S.classes.push({ id: 'c1', name: '5/A', grade: 5, shift: 'full', studentCount: 28, closed: [] });
+  S.teachers.push(
+    { id: 't1', name: 'Mat 1', branch: 'Matematik', dmax: 7, wmax: 35, av: {}, extra: [], dutyD: 0, wantFreeDays: 0 },
+    { id: 't2', name: 'Mat 2', branch: 'Matematik', dmax: 7, wmax: 35, av: {}, extra: [], dutyD: '', wantFreeDays: 0 },
+    { id: 't3', name: 'Ağır Yük', branch: 'Türkçe', dmax: 7, wmax: 35, av: {}, extra: [], dutyD: '', wantFreeDays: 0 }
+  );
+  S.cards.push(
+    { id: 'cd1', classId: 'c1', subj: 'MAT', hours: 5, pattern: '2+2+1', teacherId: 't1', kind: 'zorunlu' },
+    { id: 'cd2', classId: 'c1', subj: 'FEN', hours: 4, pattern: '2+2', teacherId: 't2', kind: 'zorunlu' },
+    // 32 saat -> 4 günde max 28 saat sığar, 1 tam gün kapatılamaz!
+    { id: 'cd3', classId: 'c1', subj: 'TRK', hours: 32, pattern: '2+2+2+2+2+2+2+2+2+2+2+2+2+2+2+2', teacherId: 't3', kind: 'zorunlu' }
+  );
+
+  // t1 has dutyD=0 -> pickBestFreeDayForTeacher must NOT pick day 0
+  const pick1 = EP.pickBestFreeDayForTeacher(S, S.teachers[0]);
+  assert.equal(pick1.ok, true);
+  assert.notEqual(pick1.day, 0, 'Duty day should be avoided when picking a free day');
+
+  // t3 has 32 hours (> 4*7=28) -> cannot have a free day
+  const cap3 = EP.canTeacherHaveFreeDay(S, S.teachers[2], 1);
+  assert.equal(cap3.ok, false);
+
+  // Bulk solver mode: sets wantFreeDays=1 for open eligible teachers (t1, t2) and skips t3
+  const rSolver = EP.assignFreeDaysToOpenTeachers(S, 'solver');
+  assert.equal(rSolver.updated.length, 2);
+  assert.equal(rSolver.skipped.length, 1);
+  assert.equal(S.teachers[0].wantFreeDays, 1);
+  assert.equal(S.teachers[1].wantFreeDays, 1);
+  assert.equal(S.teachers[2].wantFreeDays, 0);
+
+  // Bulk close mode: closes 1 day each for t1 & t2 on DIFFERENT days (same branch balance!)
+  const rClose = EP.assignFreeDaysToOpenTeachers(S, 'close');
+  assert.equal(rClose.updated.length, 2);
+  const d1 = EP.teacherClosedDays(S, S.teachers[0]);
+  const d2 = EP.teacherClosedDays(S, S.teachers[1]);
+  assert.equal(d1.length, 1);
+  assert.equal(d2.length, 1);
+  assert.notEqual(d1[0], d2[0], 'Same-branch open teachers should receive distinct balanced free days');
+});
+
+test('analyzeUnplacedSuggestions categorizes actionable fixes across teacher, class, day, and other tabs', () => {
+  const EP = loadUiNamespace();
+  const S = EP.demo(true); // conflict demo
+  // Leave some blocks unplaced & introduce specific scenarios:
+  // 1) Make one card unassigned
+  const firstCard = S.cards[0];
+  firstCard.teacherId = '';
+  // 2) Lock a placed block on day 0 period 0 for class 0 so we test lock/class/day suggestions
+  const c0Card = S.cards.find(c => c.classId === S.classes[0].id && c.teacherId);
+  S.place = {};
+  S.place[c0Card.id + ':0'] = { d: 0, p: 0, lock: true };
+  // 3) Close a day on class 0 to trigger class closed suggestion
+  for (let p = 0; p < S.school.P; p++) S.classes[0].closed.push('4-' + p);
+
+  const sug = EP.analyzeUnplacedSuggestions(S);
+  assert.ok(sug.totalUnplaced > 0);
+  assert.ok(sug.byTeacher.length > 0, 'Should produce teacher-level suggestions');
+  assert.ok(sug.byClass.length > 0, 'Should produce class-level suggestions');
+  assert.ok(sug.byDay.length > 0, 'Should produce day-level suggestions');
+  assert.ok(sug.other.length > 0, 'Should produce other program suggestions');
+
+  // Verify specific actionable buttons exist
+  assert.ok(sug.byTeacher.some(x => x.actions.some(a => a.act === 'openTeacherDay')), 'Teacher suggestions should offer openTeacherDay');
+  assert.ok(sug.byTeacher.some(x => x.id.startsWith('t_unassigned_')), 'Unassigned card should appear in byTeacher');
+  assert.ok(sug.byClass.some(x => x.actions.some(a => a.act === 'openClassDay')), 'Class suggestions should offer openClassDay');
+  assert.ok(sug.byDay.some(x => x.actions.some(a => a.act === 'openTeacherDay')), 'Day suggestions should offer opening bottleneck teacher day');
+  assert.ok(sug.other.some(x => x.actions.some(a => a.act === 'splitUnplacedCard')), 'Other suggestions should offer block splitting');
+  assert.ok(sug.other.some(x => x.actions.some(a => a.act === 'relax')), 'Other suggestions should offer automatic relax trial');
+});
+
+test('assignCardsBalanced equalizes branch loads from scratch, assigns remaining courses to underloaded teachers, and scopes single branch', () => {
+  const EP = loadUiNamespace();
+  const S = EP.blank();
+  S.school.D = 5; S.school.P = 7; S.school.type = 'ilk';
+  S.subjects = JSON.parse(JSON.stringify(EP.LEGACY));
+  // 7 classes, mixed math hours [6, 5, 5, 4, 4, 3, 3] = 30 hours total across 3 math teachers -> exact 10/10/10!
+  const mathHrs = [6, 5, 5, 4, 4, 3, 3];
+  S.classes = mathHrs.map((_, i) => ({ id: 'c' + i, name: `5/${String.fromCharCode(65 + i)}`, grade: 5, shift: 'full', closed: [] }));
+  S.teachers = [
+    { id: 'm1', name: 'Mat Öğrt 1', branch: 'Matematik', dmax: 7, wmax: 35, av: {}, extra: [] },
+    { id: 'm2', name: 'Mat Öğrt 2', branch: 'Matematik', dmax: 7, wmax: 35, av: {}, extra: [] },
+    { id: 'm3', name: 'Mat Öğrt 3', branch: 'Matematik', dmax: 7, wmax: 35, av: {}, extra: [] },
+    { id: 't1', name: 'Türkçe Öğrt 1', branch: 'Türkçe', dmax: 7, wmax: 35, av: {}, extra: [] }
+  ];
+  S.cards = mathHrs.map((h, i) => ({
+    id: 'mc' + i, classId: 'c' + i, subj: 'MAT', hours: h, pattern: EP.patFor(h), teacherId: 'm1', roomId: '', kind: 'zorunlu'
+  }));
+  // Add one Türkçe card assigned to t1
+  S.cards.push({ id: 'tc0', classId: 'c0', subj: 'TUR', hours: 6, pattern: '2+2+2', teacherId: 't1', roomId: '', kind: 'zorunlu' });
+
+  // 1) From-scratch single branch (Matematik): resets all math cards and spreads equally to 10/10/10 without touching Türkçe
+  const rScratch = EP.assignCardsBalanced(S, { fromScratch: true, scopeBranch: 'Matematik', mode: 'brans' });
+  assert.equal(rScratch.cleared, 7);
+  assert.equal(rScratch.n, 7);
+  assert.equal(rScratch.miss, 0);
+  const L1 = EP.loads(S);
+  assert.equal(L1.m1, 10, 'Mat Öğrt 1 should get exactly 10h');
+  assert.equal(L1.m2, 10, 'Mat Öğrt 2 should get exactly 10h');
+  assert.equal(L1.m3, 10, 'Mat Öğrt 3 should get exactly 10h');
+  assert.equal(S.cards.find(c => c.id === 'tc0').teacherId, 't1', 'Unscoped Türkçe card must remain untouched');
+
+  // 2) Remaining-only mode: m1 pre-assigned 15h (3 cards), m2 & m3 have 0h, 4 cards (15h) unassigned
+  S.cards.filter(c => c.subj === 'MAT').forEach((c, idx) => { c.teacherId = idx < 3 ? 'm1' : ''; });
+  const preIds = S.cards.filter(c => c.subj === 'MAT' && c.teacherId === 'm1').map(c => c.id);
+  const rRem = EP.assignCardsBalanced(S, { fromScratch: false, mode: 'brans' });
+  assert.equal(rRem.n, 4);
+  assert.equal(rRem.miss, 0);
+  // Pre-assigned cards on m1 must remain untouched
+  for (const cid of preIds) assert.equal(S.cards.find(c => c.id === cid).teacherId, 'm1');
+  const L2 = EP.loads(S);
+  assert.equal(L2.m1, 16, 'm1 pre-assigned 6+5+5=16h must not receive extra cards while m2/m3 are underloaded');
+  assert.ok(L2.m2 >= 6 && L2.m2 <= 8 && L2.m3 >= 6 && L2.m3 <= 8, `Remaining 14h should split evenly between m2 (${L2.m2}) and m3 (${L2.m3})`);
+  assert.equal(L2.m2 + L2.m3, 14);
+});
+
+test('autoFillAndAssignElectives fills missing class electives and assigns branch teachers equally even when amode=off', () => {
+  const EP = loadUiNamespace();
+  const S = EP.blank();
+  S.school.type = 'ilk'; S.school.D = 5; S.school.P = 7;
+  S.ui.amode = 'off';
+  S.subjects = JSON.parse(JSON.stringify(EP.LEGACY));
+  S.classes = [
+    { id: 'c1', name: '5/A', grade: 5, shift: 'full', closed: [] },
+    { id: 'c2', name: '5/B', grade: 5, shift: 'full', closed: [] }
+  ];
+  S.teachers = [
+    { id: 't1', name: 'Mat 1', branch: 'Matematik', dmax: 7, wmax: 35, av: {}, extra: [] },
+    { id: 't2', name: 'Mat 2', branch: 'Matematik', dmax: 7, wmax: 35, av: {}, extra: [] },
+    { id: 't3', name: 'Fen 1', branch: 'Fen Bilimleri', dmax: 7, wmax: 35, av: {}, extra: [] },
+    { id: 't4', name: 'Tr 1', branch: 'Türkçe', dmax: 7, wmax: 35, av: {}, extra: [] },
+    { id: 't5', name: 'Sos 1', branch: 'Sosyal Bilgiler', dmax: 7, wmax: 35, av: {}, extra: [] },
+    { id: 't6', name: 'Din 1', branch: 'Din Kültürü ve Ahlak Bilgisi', dmax: 7, wmax: 35, av: {}, extra: [] }
+  ];
+  const res = EP.autoFillAndAssignElectives(S);
+  assert.equal(res.classesFilled, 2);
+  assert.ok(res.made.length >= 4);
+  assert.ok(res.assigned > 0, 'Electives must receive teachers even when ui.amode is off');
+  const secLim = EP.secLimit(EP.typeOf(S), 5);
+  for (const cl of S.classes) {
+    assert.equal(EP.clsStat(S, cl).s, secLim, `${cl.name} elective hours should match MEB limit (${secLim})`);
+  }
+});
+
+test('Otomatik time preset (-1) is default in blank() and safely serialized in stateToV3Project', () => {
+  const EP = loadUiNamespace();
+  assert.equal(EP.TIME_PRESETS[0][0], -1);
+  assert.ok(/otomatik/i.test(EP.TIME_PRESETS[0][1]));
+  const S = EP.blank();
+  assert.equal(S.ui.time, -1);
+  const v3 = EP.stateToV3Project(S);
+  assert.ok(v3.ui.timeSeconds > 0, 'v3 ui.timeSeconds must remain positive for schema compatibility');
+});
+
+test('recommendFreeDaysForSchedule and applyRecommendedFreeDays analyze teacher load, school slack, duty days, and apply safe/solver free days', () => {
+  const EP = loadUiNamespace();
+  const S = EP.blank();
+  assert.equal(S.ui.prio, 'gaps_max', 'blank() must default objective priority to gaps_max');
+  assert.equal(S.ui.autoFreeDays, false, 'blank() must initialize autoFreeDays as false');
+
+  S.school.D = 5;
+  S.school.P = 7;
+  S.classes = [
+    { id: 'c1', name: '5/A', grade: 5, shift: 'full', closed: [] },
+    { id: 'c2', name: '5/B', grade: 5, shift: 'full', closed: [] }
+  ];
+  // 2 teachers in Matematik, 1 already closed on day 0, 1 open with light load & duty on day 1, 1 full-load teacher ineligible
+  S.teachers = [
+    { id: 't_closed', name: 'Mat 1 (Kapalı)', branch: 'Matematik', dmax: 7, wmax: 35, av: { '0-0': 1, '0-1': 1, '0-2': 1, '0-3': 1, '0-4': 1, '0-5': 1, '0-6': 1 }, extra: [] },
+    { id: 't_light', name: 'Mat 2 (Uygun)', branch: 'Matematik', dmax: 7, wmax: 35, dutyD: '1', av: {}, extra: [] },
+    { id: 't_full', name: 'Tr 1 (Yoğun)', branch: 'Türkçe', dmax: 7, wmax: 35, av: {}, extra: [] }
+  ];
+  S.subjects = { MAT: ['Matematik', 'MAT', 'Matematik'], TUR: ['Türkçe', 'TUR', 'Türkçe'] };
+  S.cards = [
+    { id: 'k1', classId: 'c1', subj: 'MAT', hours: 5, pattern: '2+2+1', teacherId: 't_light', kind: 'zorunlu' },
+    { id: 'k2', classId: 'c2', subj: 'MAT', hours: 5, pattern: '2+2+1', teacherId: 't_closed', kind: 'zorunlu' },
+    { id: 'k3', classId: 'c1', subj: 'TUR', hours: 16, pattern: '2+2+2+2+2+2+2+2', teacherId: 't_full', kind: 'zorunlu' },
+    { id: 'k4', classId: 'c2', subj: 'TUR', hours: 16, pattern: '2+2+2+2+2+2+2+2', teacherId: 't_full', kind: 'zorunlu' }
+  ];
+
+  const rec = EP.recommendFreeDaysForSchedule(S);
+  assert.equal(rec.dayStats.length, 5);
+  assert.ok(rec.alreadyList.some(x => x.teacher.id === 't_closed'), 'Already-closed teacher must be in alreadyList');
+  assert.ok(rec.ineligibleList.some(x => x.teacher.id === 't_full'), 'Full-load 32h teacher (4*7=28 < 32) must be ineligible');
+  const lightItem = [...rec.safeList, ...rec.solverOnlyList].find(x => x.teacher.id === 't_light');
+  assert.ok(lightItem, 'Light-load open teacher must receive a free-day recommendation');
+  assert.notEqual(lightItem.recommendedDay, 1, 'Advisor should avoid duty day (1) when picking recommendedDay');
+  assert.notEqual(lightItem.recommendedDay, 0, 'Advisor should avoid same-branch already-closed day (0) when better open days exist');
+
+  // Apply solver_all first, then verify v3 project serialization carries prio & autoFreeDays
+  const solRes = EP.applyRecommendedFreeDays(S, 'solver_all');
+  assert.equal(solRes.updated.length, rec.recommendedCount);
+  assert.equal(S.teachers.find(x => x.id === 't_light').wantFreeDays, 1);
+
+  S.ui.autoFreeDays = true;
+  const v3 = EP.stateToV3Project(S);
+  assert.equal(v3.ui.prio, 'gaps_max');
+  assert.equal(v3.ui.autoFreeDays, true);
+
+  // Apply safe_close on fresh (open, no wantFreeDays target) light teacher
+  if (rec.safeList.length > 0) {
+    S.teachers.find(x => x.id === 't_light').wantFreeDays = 0;
+    const closeRes = EP.applyRecommendedFreeDays(S, 'safe_close');
+    assert.ok(closeRes.updated.length > 0, 'safe_close must close 1 recommended day for eligible safe teacher');
+    const closedSlots = Object.values(S.teachers.find(x => x.id === 't_light').av || {}).filter(v => v === 1).length;
+    assert.equal(closedSlots, 7);
+  }
+});
+
+test('canTeacherHaveFreeDay clearly states when 2 closed days fit current load (20/21h) and only a 3rd extra day exceeds capacity', () => {
+  const EP = loadUiNamespace();
+  const S = EP.blank();
+  S.school.D = 5;
+  S.school.P = 7;
+  S.subjects = { SOS: ['Sosyal Bilgiler', 'SOS', 'Sosyal Bilgiler'] };
+  S.classes = Array.from({ length: 10 }, (_, i) => ({
+    id: 'c' + i, name: `${5 + (i % 4)}/${String.fromCharCode(65 + Math.floor(i / 4))}`, grade: 5 + (i % 4), shift: 'full', closed: []
+  }));
+  const avTwoClosed = {};
+  for (let d = 0; d < 2; d++) for (let p = 0; p < 7; p++) avTwoClosed[`${d}-${p}`] = 1;
+  S.teachers = [
+    { id: 't1', name: 'YUSUF ULUSOY', branch: 'Sosyal Bilgiler', dmax: 7, wmax: 21, av: avTwoClosed, extra: [] }
+  ];
+  S.cards = S.classes.map((c, i) => ({
+    id: 'k' + i, classId: c.id, subj: 'SOS', hours: 2, pattern: '2', teacherId: 't1', kind: 'zorunlu'
+  }));
+
+  assert.equal(EP.openOf(S, S.teachers[0]).tot, 21);
+  assert.equal(EP.loads(S).t1, 20);
+  const chk = EP.canTeacherHaveFreeDay(S, S.teachers[0], 1);
+  assert.equal(chk.ok, false);
+  assert.ok(chk.reason.includes('Mevcut 2 boş güne ek 1 gün daha kapatılırsa'), `Expected clear extra-day wording, got: ${chk.reason}`);
+});
+
+test('teacherMaxFreeDays and solver_max mode compute and assign maximum feasible free days up to 4', () => {
+  const EP = loadUiNamespace();
+  const S = EP.blank();
+  S.school.D = 5;
+  S.school.P = 7;
+  S.subjects = { MAT: ['Matematik', 'MAT', 'Matematik'] };
+  S.classes = [
+    { id: 'c1', name: '5/A', grade: 5, shift: 'full', closed: [] },
+    { id: 'c2', name: '5/B', grade: 5, shift: 'full', closed: [] }
+  ];
+  S.teachers = [
+    { id: 't4', name: 'Hafif 4h (1 gun yeter -> 4 bos gun)', branch: 'Matematik', dmax: 7, wmax: 35, av: {}, extra: [] },
+    { id: 't3', name: 'Orta 14h (2 gun yeter -> 3 bos gun)', branch: 'Matematik', dmax: 7, wmax: 35, av: {}, extra: [] },
+    { id: 't2', name: 'Yogun 20h (3 gun gerekir -> 2 bos gun)', branch: 'Matematik', dmax: 7, wmax: 35, av: {}, extra: [] }
+  ];
+  S.cards = [
+    { id: 'k1', classId: 'c1', subj: 'MAT', hours: 4, pattern: '2+2', teacherId: 't4', kind: 'zorunlu' },
+    { id: 'k2', classId: 'c2', subj: 'MAT', hours: 14, pattern: '2+2+2+2+2+2+2', teacherId: 't3', kind: 'zorunlu' },
+    { id: 'k3', classId: 'c1', subj: 'MAT', hours: 10, pattern: '2+2+2+2+2', teacherId: 't2', kind: 'zorunlu' },
+    { id: 'k4', classId: 'c2', subj: 'MAT', hours: 10, pattern: '2+2+2+2+2', teacherId: 't2', kind: 'zorunlu' }
+  ];
+  // Turn off diff rule so capacity alone dictates days in this pure load check
+  S.rules = S.rules.map(r => r.type === 'diff' ? Object.assign({}, r, { on: false }) : r);
+
+  assert.equal(EP.teacherMaxFreeDays(S, S.teachers[0]).maxTotalFree, 4, '4h teacher can have up to 4 free days');
+  assert.equal(EP.teacherMaxFreeDays(S, S.teachers[1]).maxTotalFree, 3, '14h teacher can have up to 3 free days');
+  assert.equal(EP.teacherMaxFreeDays(S, S.teachers[2]).maxTotalFree, 2, '20h teacher can have up to 2 free days');
+
+  const res = EP.assignFreeDaysToOpenTeachers(S, 'solver_max');
+  assert.equal(res.updated.length, 3);
+  assert.equal(S.teachers[0].wantFreeDays, 4);
+  assert.equal(S.teachers[1].wantFreeDays, 3);
+  assert.equal(S.teachers[2].wantFreeDays, 2);
+});
+
+

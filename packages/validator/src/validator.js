@@ -244,8 +244,9 @@ export function validateSchedule(solverInput, placements = {}, rawStatus = Solve
     }
   }
 
-  // 6. Öğretmen limitleri, ardışık ders, boşluk ve bina geçiş kontrolleri
+  // 6. Öğretmen limitleri, ardışık ders, boşluk, boş gün ve bina geçiş kontrolleri
   let totalTeacherGaps = 0;
+  let totalTeacherFreeDays = 0;
   let totalBuildingChanges = 0;
 
   for (const t of solverInput.teachers) {
@@ -261,9 +262,11 @@ export function validateSchedule(solverInput, placements = {}, rawStatus = Solve
 
     let weeklyGaps = 0;
     let weeklyBuildingChanges = 0;
+    let activeDays = 0;
 
     for (let d = 0; d < D; d++) {
       const dh = teacherDayHours.get(`${t.id}|${d}`) || 0;
+      if (dh > 0) activeDays++;
       if (dh > t.dmax) {
         addViolation(ConstraintLevel.HARD, 'TEACHER_DAILY_MAX', `${t.name} günlük maks ders aşıldı (gün=${d}: ${dh} > ${t.dmax}).`, { teacherId: t.id, day: d });
       }
@@ -328,6 +331,9 @@ export function validateSchedule(solverInput, placements = {}, rawStatus = Solve
       }
     }
 
+    if (wHrs > 0) {
+      totalTeacherFreeDays += Math.max(0, D - activeDays);
+    }
     if (t.maxWeeklyGaps !== null && weeklyGaps > t.maxWeeklyGaps) {
       addViolation(ConstraintLevel.HIGH, 'TEACHER_WEEKLY_GAPS', `${t.name} haftalık boşluk sınırı aşıldı (${weeklyGaps} > ${t.maxWeeklyGaps}).`, { teacherId: t.id });
     }
@@ -395,6 +401,7 @@ export function validateSchedule(solverInput, placements = {}, rawStatus = Solve
       hardViolationCount: hardViolations.length,
       softViolationCount: softViolations.length,
       totalTeacherGaps,
+      totalTeacherFreeDays,
       totalClassGaps,
       totalBuildingChanges
     },

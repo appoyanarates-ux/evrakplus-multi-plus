@@ -126,5 +126,17 @@ export function compareEvaluations(a, b) {
   if (a.validation.metrics.assignedBlocks !== b.validation.metrics.assignedBlocks) {
     return a.validation.metrics.assignedBlocks - b.validation.metrics.assignedBlocks;
   }
-  return a.qualityScore - b.qualityScore;
+  if (a.qualityScore !== b.qualityScore) {
+    return a.qualityScore - b.qualityScore;
+  }
+  if (a.validation.metrics.totalTeacherGaps !== b.validation.metrics.totalTeacherGaps) {
+    return b.validation.metrics.totalTeacherGaps - a.validation.metrics.totalTeacherGaps;
+  }
+  if ((a.validation.metrics.totalTeacherFreeDays || 0) !== (b.validation.metrics.totalTeacherFreeDays || 0)) {
+    return (a.validation.metrics.totalTeacherFreeDays || 0) - (b.validation.metrics.totalTeacherFreeDays || 0);
+  }
+  if (a.validation.metrics.totalClassGaps !== b.validation.metrics.totalClassGaps) {
+    return b.validation.metrics.totalClassGaps - a.validation.metrics.totalClassGaps;
+  }
+  return b.validation.metrics.softViolationCount - a.validation.metrics.softViolationCount;
 }

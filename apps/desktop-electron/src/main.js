@@ -11,7 +11,7 @@ import { extractZipSafe } from './updater.js';
 import { computeAdaptiveWindowBounds } from './window-bounds.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const APP_VERSION = '2.9.1';
+export const APP_VERSION = '2.9.3';
 export const APP_NAME = 'DersMatrix Ultimate';
 
 async function loadMultiSolver() {
@@ -436,6 +436,7 @@ async function tryHotPatchInstall(info) {
   const psPath = path.join(workDir, 'apply.ps1');
   const vbsPath = path.join(workDir, 'run-hidden.vbs');
 
+  const newEnginesDir = path.join(unpackedDir, 'engines');
   const psEsc = s => String(s).replace(/'/g, "''");
   const psScript = [
     "$ErrorActionPreference = 'Stop'",
@@ -443,6 +444,7 @@ async function tryHotPatchInstall(info) {
     `$resDir = '${psEsc(resDir)}'`,
     `$newAsar = '${psEsc(newAsar)}'`,
     `$newUi = '${psEsc(newUiDir)}'`,
+    `$newEngines = '${psEsc(newEnginesDir)}'`,
     `$exePath = '${psEsc(exePath)}'`,
     `$workDir = '${psEsc(workDir)}'`,
     `$logPath = '${psEsc(logPath)}'`,
@@ -475,6 +477,11 @@ async function tryHotPatchInstall(info) {
     "  if (Test-Path $targetUi) { Move-Item $targetUi $bakUi -Force }",
     "  New-Item -ItemType Directory -Path (Split-Path $targetUi -Parent) -Force | Out-Null",
     "  Copy-Item $newUi $targetUi -Recurse -Force",
+    "  if (Test-Path $newEngines) {",
+    "    $targetEngines = Join-Path $resDir 'engines'",
+    "    New-Item -ItemType Directory -Path $targetEngines -Force | Out-Null",
+    "    Copy-Item -Path (Join-Path $newEngines '*') -Destination $targetEngines -Recurse -Force",
+    "  }",
     "  if (Test-Path $bakAsar) { Remove-Item $bakAsar -Force -ErrorAction SilentlyContinue }",
     "  if (Test-Path $bakUi) { Remove-Item $bakUi -Recurse -Force -ErrorAction SilentlyContinue }",
     "  Set-Content -Path $logPath -Value ('OK ' + (Get-Date -Format o)) -Encoding utf8",
@@ -918,13 +925,26 @@ function registerIpcHandlers() {
 
   ipcMain.handle('solver:solve', async (_ev, payload) => {
     if (!payload || !payload.project) throw new Error('Geçersiz çözüm isteği');
-    const res = await engine.solve(payload.project, payload.options || {}, {
+    const sendProgress = data => {
+      try {
+        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+          mainWindow.webContents.send('solver:progress', data);
+        }
+      } catch {
+        // pencere kapanırken IPC gönderimini sessizce yoksay
+      }
+    };
+    const solveOpts = {
+      findPartialOnInfeasible: true,
+      ...(payload.options || {})
+    };
+    const res = await engine.solve(payload.project, solveOpts, {
       onEngineProgress: (engineId, progress) => {
-        mainWindow?.webContents.send('solver:progress', { engineId, progress });
+        sendProgress({ engineId, progress });
       },
       onBestUpdated: best => {
         if (best && best.placements) {
-          mainWindow?.webContents.send('solver:progress', {
+          sendProgress({
             engineId: best.engine || 'ortools',
             progress: {
               assignedBlocks: Object.keys(best.placements).length,

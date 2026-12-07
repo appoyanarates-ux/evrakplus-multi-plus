@@ -272,14 +272,48 @@ export const CURRICULUM_TEMPLATES = Object.freeze({
   }
 });
 
+const TEMPLATE_ALIASES = Object.freeze({
+  spor_ortaokulu: 'ortaokul',
+  guzel_sanatlar_muzik_ortaokulu: 'ortaokul',
+  anadolu_lisesi_hazirlik: 'anadolu_lisesi',
+  fen_lisesi_hazirlik: 'fen_lisesi',
+  sosyal_bilimler_lisesi_hazirlik: 'sosyal_bilimler_lisesi',
+  ozel_program_anadolu_lisesi: 'anadolu_lisesi',
+  ozel_program_fen_lisesi: 'fen_lisesi',
+  ozel_program_sosyal_bilimler_lisesi: 'sosyal_bilimler_lisesi',
+  anadolu_imam_hatip_lisesi_hazirlik: 'anadolu_imam_hatip_lisesi',
+  anadolu_imam_hatip_lisesi_fsb: 'anadolu_imam_hatip_lisesi',
+  gsl_gorsel_sanatlar: 'anadolu_lisesi',
+  gsl_tiyatro: 'anadolu_lisesi',
+  gsl_muzik: 'anadolu_lisesi',
+  gsl_turk_muzigi: 'anadolu_lisesi',
+  spor_lisesi: 'anadolu_lisesi',
+  spor_lisesi_tematik: 'anadolu_lisesi'
+});
+
 export function getCurriculumTemplate(schoolTypeId) {
-  return CURRICULUM_TEMPLATES.templates[schoolTypeId] || null;
+  if (CURRICULUM_TEMPLATES.templates[schoolTypeId]) {
+    return CURRICULUM_TEMPLATES.templates[schoolTypeId];
+  }
+  const baseKey = TEMPLATE_ALIASES[schoolTypeId];
+  const baseTpl = baseKey ? CURRICULUM_TEMPLATES.templates[baseKey] : null;
+  if (!baseTpl) return null;
+  const st = SchoolTypes.find(x => x.id === schoolTypeId);
+  return {
+    ...baseTpl,
+    schoolTypeId,
+    name: st ? `${st.name} Şablonu` : baseTpl.name,
+    grades: st ? [...st.grades] : baseTpl.grades,
+    defaultPeriodsPerDay: st ? st.defaultPeriods : baseTpl.defaultPeriodsPerDay,
+    officialApproved: false,
+    editable: true
+  };
 }
 
 export function listSchoolTypes() {
   return SchoolTypes.map(t => ({
     ...t,
-    hasTemplate: Boolean(CURRICULUM_TEMPLATES.templates[t.id]),
+    hasTemplate: Boolean(getCurriculumTemplate(t.id)),
     officialApproved: false
   }));
 }

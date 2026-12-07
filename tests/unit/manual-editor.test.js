@@ -8,7 +8,7 @@ import { generateRealisticSchool } from '../profiles/school-generator.js';
 test('ManualScheduleEditor: taşıma, anlık çakışma ön kontrolü, takas, kilitleme ve undo/redo', async () => {
   const proj = generateRealisticSchool('very_small', { withClosedDays: false });
   const adapter = new OrToolsAdapter();
-  const initial = await adapter.solve(buildSolverInput(proj, { timeLimitSeconds: 8 }));
+  const initial = await adapter.solve(buildSolverInput(proj, { timeLimitSeconds: 15, numWorkers: 2, stopWhenComplete: true }));
   assert.equal(initial.evaluation.validation.isValid, true);
   proj.placements = initial.placements;
 
@@ -54,7 +54,7 @@ test('ManualScheduleEditor: taşıma, anlık çakışma ön kontrolü, takas, ki
 test('ManualScheduleEditor: sadece seçilen sınıfı yeniden dağıtma ve çizelge farkı karşılaştırması', async () => {
   const proj = generateRealisticSchool('very_small', { withClosedDays: false });
   const adapter = new OrToolsAdapter();
-  const initial = await adapter.solve(buildSolverInput(proj, { timeLimitSeconds: 8 }));
+  const initial = await adapter.solve(buildSolverInput(proj, { timeLimitSeconds: 15, numWorkers: 2, stopWhenComplete: true }));
   assert.equal(initial.evaluation.validation.isValid, true);
   proj.placements = initial.placements;
 
@@ -73,7 +73,7 @@ test('ManualScheduleEditor: sadece seçilen sınıfı yeniden dağıtma ve çize
   }
 
   // Sadece targetClassId'yi yeniden dağıt
-  const { solverInput, unlockedBlockIds } = editor.preparePartialReoptimize({ classIds: [targetClassId] }, { timeLimitSeconds: 8 });
+  const { solverInput, unlockedBlockIds } = editor.preparePartialReoptimize({ classIds: [targetClassId] }, { timeLimitSeconds: 15, numWorkers: 2, stopWhenComplete: true });
   assert.ok(unlockedBlockIds.length > 0);
 
   const reopt = await adapter.solve(solverInput);

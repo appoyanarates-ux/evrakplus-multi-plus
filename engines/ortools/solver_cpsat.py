@@ -7,26 +7,317 @@ ilerleme, ara cozum ve nihai sonucu dondurur.
 import json
 import os
 import sys
+import threading
 import time
+import traceback
 from collections import defaultdict
 import ortools
 from ortools.sat.python import cp_model
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+_configure_utf8_stdio()
+
+
 def emit(event_type, payload):
-    sys.stdout.write(json.dumps({"type": event_type, **payload}, ensure_ascii=False) + "\n")
+    # ensure_ascii=True -> Windows cp1254/UTF-8 borularinda Turkce karakter bozulmasini tamamen onler
+    sys.stdout.write(json.dumps({"type": event_type, **payload}, ensure_ascii=True) + "\n")
     sys.stdout.flush()
 
 
+def _soft_level_weight(level, high_w=200, norm_w=90, pref_w=45):
+    lvl = str(level or "NORMAL").upper()
+    if lvl == "HARD":
+        return 0
+    if lvl == "HIGH":
+        return high_w
+    if lvl == "PREFERENCE":
+        return pref_w
+    return norm_w
+
+
+def _parse_pattern(pat_str, expected_hours, P):
+    parts = []
+    for tok in str(pat_str or "").split("+"):
+        tok = tok.strip()
+        if tok.isdigit():
+            v = int(tok)
+            if v > 0:
+                parts.append(v)
+    exp = int(expected_hours or 0)
+    if parts and (exp <= 0 or sum(parts) == exp):
+        return [min(x, P) for x in parts]
+    rem = max(1, exp if exp > 0 else (sum(parts) or 1))
+    fb = []
+    while rem >= 2:
+        fb.append(min(2, P))
+        rem -= 2
+    if rem > 0:
+        fb.append(min(rem, P))
+    return fb
+
+
+def _extract_constraint_maps(constraints, lunch_after):
+    diff_hard = False
+    diff_soft_w = 0
+    lunch_hard = False
+    lunch_soft_w = 0
+    forbid_hard = defaultdict(set)
+    forbid_soft = defaultdict(lambda: defaultdict(int))
+    pair_hard = []
+    pair_soft = []
+
+    for c in constraints or []:
+        ctype = c.get("type")
+        lvl = str(c.get("level") or "HARD").upper()
+        params = c.get("params") or {}
+
+        if ctype == "subject_diff_days":
+            if lvl == "HARD":
+                diff_hard = True
+            else:
+                diff_soft_w = max(diff_soft_w, _soft_level_weight(lvl, 200, 90, 45))
+        elif ctype == "block_no_across_lunch":
+            if lvl == "HARD":
+                lunch_hard = True
+            elif lunch_after > 0:
+                lunch_soft_w = max(lunch_soft_w, _soft_level_weight(lvl, 180, 85, 40))
+        elif ctype == "subject_forbid_periods":
+            sk = params.get("subjectKey")
+            if not sk:
+                continue
+            periods = [int(pp) for pp in (params.get("periods") or [])]
+            if lvl == "HARD":
+                for pp in periods:
+                    forbid_hard[sk].add(pp)
+            else:
+                w = _soft_level_weight(lvl, 185, 85, 40)
+                for pp in periods:
+                    forbid_soft[sk][pp] += w
+        elif ctype == "subject_pair_diff_day":
+            p_a = params.get("subjectA")
+            p_b = params.get("subjectB")
+            if not p_a or not p_b:
+                continue
+            if lvl == "HARD":
+                pair_hard.append((p_a, p_b))
+            else:
+                pair_soft.append((p_a, p_b, _soft_level_weight(lvl, 190, 90, 45)))
+
+    if diff_hard:
+        diff_soft_w = 0
+    if lunch_hard:
+        lunch_soft_w = 0
+    return {
+        "diff_hard": diff_hard,
+        "diff_soft_w": diff_soft_w,
+        "lunch_hard": lunch_hard,
+        "lunch_soft_w": lunch_soft_w,
+        "forbid_hard": forbid_hard,
+        "forbid_soft": forbid_soft,
+        "pair_hard": pair_hard,
+        "pair_soft": pair_soft,
+    }
+
+
+def _build_day_envelope(model, tag, occ_list):
+    """
+    O(P) monoton prefix/suffix merdiven formulasyonu ile gunluk calisma gostergesi (wday)
+    ve ic bosluk (gap) degiskenlerini uretir. O(P^2) AddMaxEquality ihtiyacini ortadan kaldirir.
+    """
+    non_empty = [i for i, v in enumerate(occ_list) if v is not None]
+    k_len = len(non_empty)
+    if k_len == 0:
+        return None, []
+    if k_len == 1:
+        return occ_list[non_empty[0]], []
+
+    pref = [occ_list[non_empty[0]]]
+    for m in range(1, k_len):
+        cur_v = occ_list[non_empty[m]]
+        pv = model.NewBoolVar(f"pf_{tag}_{m}")
+        model.Add(pv >= pref[m - 1])
+        model.Add(pv >= cur_v)
+        model.Add(pv <= pref[m - 1] + cur_v)
+        pref.append(pv)
+
+    suff = [None] * k_len
+    suff[k_len - 1] = occ_list[non_empty[k_len - 1]]
+    for m in range(k_len - 2, -1, -1):
+        cur_v = occ_list[non_empty[m]]
+        sv = model.NewBoolVar(f"sf_{tag}_{m}")
+        model.Add(sv >= suff[m + 1])
+        model.Add(sv >= cur_v)
+        model.Add(sv <= suff[m + 1] + cur_v)
+        suff[m] = sv
+
+    wday = pref[-1]
+    day_gaps = []
+    m_left = 0
+    m_right = 1
+    for p in range(non_empty[0] + 1, non_empty[-1]):
+        while m_left + 1 < k_len and non_empty[m_left + 1] < p:
+            m_left += 1
+        while m_right < k_len and non_empty[m_right] <= p:
+            m_right += 1
+        has_before = pref[m_left]
+        has_after = suff[m_right]
+        is_gap = model.NewBoolVar(f"gap_{tag}_{p}")
+        if occ_list[p] is None:
+            model.Add(is_gap >= has_before + has_after - 1)
+        else:
+            model.Add(is_gap >= has_before + has_after - occ_list[p] - 1)
+        day_gaps.append(is_gap)
+
+    return wday, day_gaps
+
+
+def _add_building_constraints(model, D, P, teachers, buildings, teacher_bldg_slot_vars, penalties=None, tag="b"):
+    if not buildings or not teacher_bldg_slot_vars:
+        return
+    bldg_map = {b["id"]: b for b in buildings if b.get("id")}
+    if len(bldg_map) < 2:
+        return
+
+    b_occ = {}
+    for (tid, d, p, bid), vlist in teacher_bldg_slot_vars.items():
+        if not vlist or bid not in bldg_map:
+            continue
+        if len(vlist) == 1:
+            b_occ[(tid, d, p, bid)] = vlist[0]
+        else:
+            bv = model.NewBoolVar(f"bocc_{tag}_{tid}_{d}_{p}_{bid}")
+            model.Add(bv == sum(vlist))
+            b_occ[(tid, d, p, bid)] = bv
+
+    # 1. ZORUNLU bina gecis suresi (transitionPeriods)
+    for b1, bobj in bldg_map.items():
+        trans = bobj.get("transitionPeriods") or {}
+        for b2, raw_gap in trans.items():
+            req_gap = int(raw_gap or 0)
+            if b1 == b2 or req_gap <= 0 or b2 not in bldg_map:
+                continue
+            for tid in teachers.keys():
+                for d in range(D):
+                    for p1 in range(P):
+                        u = b_occ.get((tid, d, p1, b1))
+                        if u is None:
+                            continue
+                        for p2 in range(p1 + 1, min(P, p1 + 1 + req_gap)):
+                            v = b_occ.get((tid, d, p2, b2))
+                            if v is not None:
+                                model.Add(u + v <= 1)
+
+    if penalties is None:
+        return
+
+    # 2. Gunluk/haftalik bina degisim sayisi ve yumusak cezalar
+    all_bids = sorted(bldg_map.keys())
+    for tid, t in teachers.items():
+        week_chgs = []
+        for d in range(D):
+            day_blds = [bid for bid in all_bids if any((tid, d, p, bid) in b_occ for p in range(P))]
+            if len(day_blds) < 2:
+                continue
+            last_is = {}
+            for b1 in day_blds:
+                last_is[(0, b1)] = b_occ.get((tid, d, 0, b1), 0)
+            for p in range(1, P):
+                for b1 in day_blds:
+                    cur_b1 = b_occ.get((tid, d, p, b1), 0)
+                    other_terms = [b_occ[(tid, d, p, b2)] for b2 in day_blds if b2 != b1 and (tid, d, p, b2) in b_occ]
+                    prev_b1 = last_is[(p - 1, b1)]
+                    if isinstance(prev_b1, int) and prev_b1 == 0 and isinstance(cur_b1, int) and cur_b1 == 0:
+                        last_is[(p, b1)] = 0
+                    else:
+                        lv = model.NewBoolVar(f"lb_{tag}_{tid}_{d}_{p}_{b1}")
+                        if not isinstance(cur_b1, int):
+                            model.Add(lv >= cur_b1)
+                        if other_terms:
+                            model.Add(lv <= 1 - sum(other_terms))
+                        model.Add(lv >= prev_b1 - (sum(other_terms) if other_terms else 0))
+                        model.Add(lv <= prev_b1 + cur_b1)
+                        last_is[(p, b1)] = lv
+
+            day_chgs = []
+            for p in range(1, P):
+                pair_clauses = []
+                for b2 in day_blds:
+                    cur_b2 = b_occ.get((tid, d, p, b2))
+                    if cur_b2 is None:
+                        continue
+                    for b1 in day_blds:
+                        if b1 == b2:
+                            continue
+                        prev_b1 = last_is[(p - 1, b1)]
+                        if isinstance(prev_b1, int) and prev_b1 == 0:
+                            continue
+                        pair_clauses.append((prev_b1, cur_b2))
+                if pair_clauses:
+                    chg = model.NewBoolVar(f"bchg_{tag}_{tid}_{d}_{p}")
+                    for pb1, cb2 in pair_clauses:
+                        model.Add(chg >= pb1 + cb2 - 1)
+                    day_chgs.append(chg)
+                    week_chgs.append(chg)
+                    penalties.append(chg * 12)
+
+            if day_chgs and t.get("maxDailyBuildingChanges") is not None:
+                dlim = max(0, int(t["maxDailyBuildingChanges"]))
+                ex_d = model.NewIntVar(0, len(day_chgs), f"exdbc_{tag}_{tid}_{d}")
+                model.Add(ex_d >= sum(day_chgs) - dlim)
+                penalties.append(ex_d * 180)
+
+        if week_chgs and t.get("maxWeeklyBuildingChanges") is not None:
+            wlim = max(0, int(t["maxWeeklyBuildingChanges"]))
+            ex_w = model.NewIntVar(0, len(week_chgs), f"exwbc_{tag}_{tid}")
+            model.Add(ex_w >= sum(week_chgs) - wlim)
+            penalties.append(ex_w * 180)
+
+
 class SolutionStreamer(cp_model.CpSolverSolutionCallback):
-    def __init__(self, x_vars, room_vars, blocks, start_time):
+    def __init__(self, x_vars, room_vars, blocks, start_time, stop_when_complete=False, grace_seconds=1.2, auto_improve_stop=False, stagnation_seconds=6.5):
         super().__init__()
         self._x_vars = x_vars
         self._room_vars = room_vars
         self._blocks = blocks
         self._start_time = start_time
+        self._stop_when_complete = bool(stop_when_complete)
+        self._grace_seconds = max(0.2, float(grace_seconds))
+        self._auto_improve_stop = bool(auto_improve_stop)
+        self._stagnation_seconds = max(2.0, float(stagnation_seconds))
+        self._stop_timer = None
+        self._timer_lock = threading.Lock()
         self.solutions_found = 0
         self.last_placements = {}
+
+    def cancel_timer(self):
+        with self._timer_lock:
+            if self._stop_timer is not None:
+                try:
+                    self._stop_timer.cancel()
+                except Exception:
+                    pass
+                self._stop_timer = None
+
+    def _reset_timer(self, delay_sec):
+        with self._timer_lock:
+            if self._stop_timer is not None:
+                try:
+                    self._stop_timer.cancel()
+                except Exception:
+                    pass
+            t = threading.Timer(delay_sec, self.StopSearch)
+            t.daemon = True
+            self._stop_timer = t
+            t.start()
 
     def on_solution_callback(self):
         self.solutions_found += 1
@@ -41,7 +332,8 @@ class SolutionStreamer(cp_model.CpSolverSolutionCallback):
                 chosen_room = b.get("roomId")
                 if bi in self._room_vars:
                     for rid, rvar in self._room_vars[bi].items():
-                        if self.Value(rvar) == 1:
+                        rval = rvar if isinstance(rvar, int) else self.Value(rvar)
+                        if rval == 1:
                             chosen_room = rid
                             break
                 placements[b["blockId"]] = {
@@ -59,12 +351,524 @@ class SolutionStreamer(cp_model.CpSolverSolutionCallback):
             "objectiveValue": obj,
             "bestBound": bound,
             "assignedBlocks": len(placements),
+            "totalBlocks": len(self._blocks),
             "placements": placements
         })
+        is_proven_opt = obj is None or obj <= 0 or (bound is not None and obj <= bound + 1e-6)
+        if self._stop_when_complete and len(placements) == len(self._blocks):
+            if is_proven_opt:
+                self.cancel_timer()
+                self.StopSearch()
+            else:
+                with self._timer_lock:
+                    if self._stop_timer is None:
+                        t = threading.Timer(self._grace_seconds, self.StopSearch)
+                        t.daemon = True
+                        self._stop_timer = t
+                        t.start()
+        elif self._auto_improve_stop and len(placements) == len(self._blocks):
+            if is_proven_opt:
+                self.cancel_timer()
+                self.StopSearch()
+            else:
+                self._reset_timer(self._stagnation_seconds)
 
 
-def solve_instance(data):
-    t0 = time.time()
+class PartialProgressCallback(cp_model.CpSolverSolutionCallback):
+    def __init__(self, x_vars, room_vars, blocks, start_time, initial_best=0):
+        super().__init__()
+        self._x_vars = x_vars
+        self._room_vars = room_vars
+        self._blocks = blocks
+        self._start_time = start_time
+        self.best_cnt = int(initial_best or 0)
+        self.best_placements = {}
+
+    def on_solution_callback(self):
+        placements = {}
+        for bi, b in enumerate(self._blocks):
+            chosen_dp = None
+            for (d, p), var in self._x_vars[bi].items():
+                if self.Value(var) == 1:
+                    chosen_dp = (d, p)
+                    break
+            if chosen_dp is not None:
+                chosen_room = b.get("roomId")
+                if bi in self._room_vars:
+                    for rid, rvar in self._room_vars[bi].items():
+                        rval = rvar if isinstance(rvar, int) else self.Value(rvar)
+                        if rval == 1:
+                            chosen_room = rid
+                            break
+                placements[b["blockId"]] = {
+                    "day": chosen_dp[0],
+                    "period": chosen_dp[1],
+                    "roomId": chosen_room
+                }
+        cnt = len(placements)
+        if cnt > self.best_cnt:
+            self.best_cnt = cnt
+            self.best_placements = placements
+            emit("PROGRESS_PLACEMENT", {
+                "assignedBlocks": cnt,
+                "totalBlocks": len(self._blocks),
+                "elapsedMs": int((time.time() - self._start_time) * 1000),
+                "stage": "cpsat_climb",
+                "placements": placements
+            })
+        if cnt >= len(self._blocks):
+            self.StopSearch()
+
+
+def _stream_fast_constructive(data, start_t0):
+    """
+    Dagitim basladigi anda tum zorunlu kurallari (kapali saat, ogretmen/sinif/derslik cakismasi,
+    bina gecisi, farkli gun, cift ders, dmax, cmax, kilitli ders, paralel grup) koruyarak
+    MRV sirasiyla gercek blok yerlesim sayilarini (orn. 0/387 -> 18/387 -> ... -> 387/387)
+    anlik olarak arayuze akitir ve CP-SAT icin gecerli baslangic tohumunu uretir.
+    """
+    school = data["school"]
+    D = int(school["daysPerWeek"])
+    P = int(school["periodsPerDay"])
+    lunch_after = int(school.get("lunchAfterPeriod") or 0)
+    teachers = {t["id"]: t for t in data.get("teachers", [])}
+    classes = {c["id"]: c for c in data.get("classes", [])}
+    rooms = {r["id"]: r for r in data.get("rooms", [])}
+    buildings = {b["id"]: b for b in data.get("buildings", []) if b.get("id")}
+    blocks = data.get("blocks", [])
+    total_b = len(blocks)
+    if total_b == 0:
+        return {}
+
+    cmaps = _extract_constraint_maps(data.get("constraints", []), lunch_after)
+    diff_hard = cmaps["diff_hard"]
+    lunch_hard = cmaps["lunch_hard"]
+    forbid_hard = cmaps["forbid_hard"]
+    forbid_soft = cmaps["forbid_soft"]
+    pair_partners = defaultdict(set)
+    for sa, sb in cmaps["pair_hard"]:
+        pair_partners[sa].add(sb)
+        pair_partners[sb].add(sa)
+
+    aid_block_cnt = defaultdict(int)
+    for b in blocks:
+        aid_block_cnt[b["assignmentId"]] += 1
+
+    # Her blok icin uygun derslikler ve statik gecerli (d, p) adaylari
+    elig_rooms = []
+    static_dps = []
+    block_tids = []
+    for bi, b in enumerate(blocks):
+        cid = b["classId"]
+        cls = classes.get(cid, {})
+        cls_closed = set(cls.get("closedSlots", []))
+        t_ids = [t for t in ([b.get("teacherId")] + list(b.get("coTeacherIds", []))) if t]
+        block_tids.append(t_ids)
+        t_closed = set()
+        for tid in t_ids:
+            t_closed.update(teachers.get(tid, {}).get("closedSlots", []))
+
+        req_type = b.get("requiredRoomType")
+        locked = bool(b.get("locked"))
+        locked_pl = b.get("lockedPlacement")
+        locked_room = (locked_pl or {}).get("roomId") if locked else None
+        fixed_room = locked_room or b.get("roomId") or (None if req_type else cls.get("homeRoomId"))
+        if rooms and (fixed_room or req_type):
+            er = [
+                rid for rid, r in rooms.items()
+                if (not fixed_room or rid == fixed_room)
+                and (not req_type or r.get("type") == req_type)
+                and int(cls.get("studentCount") or 0) <= int(r.get("capacity") or 999)
+            ]
+        else:
+            er = []
+        elig_rooms.append(er)
+
+        length = int(b["length"])
+        sk = b["subjectKey"]
+        fp = forbid_hard.get(sk, set())
+        dps = []
+        for d in range(D):
+            for p in range(P - length + 1):
+                if locked and locked_pl and (int(locked_pl["day"]) != d or int(locked_pl["period"]) != p):
+                    continue
+                if lunch_hard and b.get("forbidAcrossLunch", True) and lunch_after > 0 and length > 1 and p < lunch_after and p + length > lunch_after:
+                    continue
+                if all(f"{d}-{p + k}" not in cls_closed and f"{d}-{p + k}" not in t_closed and (p + k) not in fp for k in range(length)):
+                    dps.append((d, p))
+        static_dps.append(dps)
+
+    t_busy = set()
+    c_busy_full = set()
+    c_busy_grp = defaultdict(set)
+    r_busy = set()
+    t_day_load = defaultdict(int)
+    c_day_load = defaultdict(int)
+    t_day_bldg = defaultdict(dict)  # (tid, d) -> {p: bid}
+    aid_days = defaultdict(set)
+    c_subj_days = defaultdict(set)
+    pg_fixed_dp = {}
+
+    r_closed_map = {rid: set(r.get("closedSlots", [])) for rid, r in rooms.items()}
+    t_pref_free = {tid: set(t.get("preferredFreeSlots", [])) for tid, t in teachers.items()}
+
+    def check_and_pick_room(bi, d, p):
+        b = blocks[bi]
+        length = int(b["length"])
+        cid = b["classId"]
+        sg = b.get("studentGroupId")
+        t_ids = block_tids[bi]
+        aid = b["assignmentId"]
+        sk = b["subjectKey"]
+        pg = b.get("parallelGroupId")
+
+        if pg and pg in pg_fixed_dp and pg_fixed_dp[pg] != (d, p):
+            return False, None
+        if diff_hard and not b.get("allowMultipleSameDay") and aid_block_cnt[aid] <= D and d in aid_days[aid]:
+            return False, None
+        for partner_sk in pair_partners.get(sk, ()):
+            if d in c_subj_days[(cid, partner_sk)]:
+                return False, None
+
+        cls_dmax = int(classes.get(cid, {}).get("dmax") or P)
+        if sg is None and c_day_load[(cid, d)] + length > cls_dmax:
+            return False, None
+
+        for k in range(length):
+            pk = p + k
+            if (cid, d, pk) in c_busy_full:
+                return False, None
+            if sg is None:
+                if c_busy_grp.get((cid, d, pk)):
+                    return False, None
+            elif sg in c_busy_grp.get((cid, d, pk), ()):
+                return False, None
+            for tid in t_ids:
+                if (tid, d, pk) in t_busy:
+                    return False, None
+
+        for tid in t_ids:
+            t_obj = teachers.get(tid, {})
+            dmax = int(t_obj.get("dmax") or P)
+            if t_day_load[(tid, d)] + length > dmax:
+                return False, None
+            cmax = int(t_obj.get("cmax") or 0)
+            if cmax > 0 and cmax < P:
+                run = length
+                q = p - 1
+                while q >= 0 and (tid, d, q) in t_busy:
+                    run += 1
+                    q -= 1
+                q = p + length
+                while q < P and (tid, d, q) in t_busy:
+                    run += 1
+                    q += 1
+                if run > cmax:
+                    return False, None
+
+        er = elig_rooms[bi]
+        if rooms and (b.get("roomId") or b.get("requiredRoomType") or classes.get(cid, {}).get("homeRoomId")):
+            if not er:
+                return False, None
+            chosen_rid = None
+            for rid in er:
+                rc = r_closed_map.get(rid, set())
+                if any(f"{d}-{p + k}" in rc or (rid, d, p + k) in r_busy for k in range(length)):
+                    continue
+                bid = rooms[rid].get("buildingId")
+                if bid and len(buildings) >= 2:
+                    b_ok = True
+                    for tid in t_ids:
+                        existing_b = t_day_bldg.get((tid, d), {})
+                        for ep, ebid in existing_b.items():
+                            if ebid == bid:
+                                continue
+                            for k in range(length):
+                                pk = p + k
+                                if ep < pk:
+                                    req = int((buildings.get(ebid, {}).get("transitionPeriods") or {}).get(bid) or 0)
+                                    if pk - ep - 1 < req:
+                                        b_ok = False
+                                        break
+                                elif pk < ep:
+                                    req = int((buildings.get(bid, {}).get("transitionPeriods") or {}).get(ebid) or 0)
+                                    if ep - pk - 1 < req:
+                                        b_ok = False
+                                        break
+                            if not b_ok:
+                                break
+                        if not b_ok:
+                            break
+                    if not b_ok:
+                        continue
+                chosen_rid = rid
+                break
+            if chosen_rid is None:
+                return False, None
+            return True, chosen_rid
+
+        return True, b.get("roomId")
+
+    order = sorted(
+        range(total_b),
+        key=lambda i: (
+            0 if blocks[i].get("locked") else (1 if blocks[i].get("parallelGroupId") else 2),
+            len(static_dps[i]),
+            -int(blocks[i]["length"])
+        )
+    )
+
+    placements = {}
+    step = max(1, total_b // 22)
+    pace_sec = 0.008 if total_b >= 30 else 0.0
+    step_emit_idx = 0
+
+    for bi in order:
+        b = blocks[bi]
+        cid = b["classId"]
+        sg = b.get("studentGroupId")
+        t_ids = block_tids[bi]
+        length = int(b["length"])
+        sk = b["subjectKey"]
+        sf_map = forbid_soft.get(sk, {})
+
+        best_choice = None
+        best_score = 1e12
+        for (d, p) in static_dps[bi]:
+            ok, rid = check_and_pick_room(bi, d, p)
+            if not ok:
+                continue
+            sc = p * 0.4
+            for k in range(length):
+                if (p + k) in sf_map:
+                    sc += sf_map[p + k]
+                for tid in t_ids:
+                    if f"{d}-{p + k}" in t_pref_free.get(tid, ()):
+                        sc += 20
+            for tid in t_ids:
+                if t_day_load[(tid, d)] > 0:
+                    adj = ((tid, d, p - 1) in t_busy) or ((tid, d, p + length) in t_busy)
+                    sc += -12 if adj else 8
+            if best_choice is None or sc < best_score:
+                best_score = sc
+                best_choice = (d, p, rid)
+
+        if best_choice is None:
+            continue
+
+        d, p, rid = best_choice
+        placements[b["blockId"]] = {"day": d, "period": p, "roomId": rid}
+        if b.get("parallelGroupId"):
+            pg_fixed_dp[b["parallelGroupId"]] = (d, p)
+        aid_days[b["assignmentId"]].add(d)
+        c_subj_days[(cid, sk)].add(d)
+        if sg is None:
+            c_day_load[(cid, d)] += length
+        bid = rooms[rid].get("buildingId") if (rid and rid in rooms) else None
+        for k in range(length):
+            pk = p + k
+            if sg is None:
+                c_busy_full.add((cid, d, pk))
+            else:
+                c_busy_grp[(cid, d, pk)].add(sg)
+            for tid in t_ids:
+                t_busy.add((tid, d, pk))
+                if bid:
+                    t_day_bldg[(tid, d)][pk] = bid
+            if rid:
+                r_busy.add((rid, d, pk))
+        for tid in t_ids:
+            t_day_load[(tid, d)] += length
+
+        cnt = len(placements)
+        if cnt % step == 0 or cnt == total_b:
+            step_emit_idx += 1
+            inc_pl = (cnt == total_b) or (step_emit_idx % 4 == 0)
+            emit("PROGRESS_PLACEMENT", {
+                "assignedBlocks": cnt,
+                "totalBlocks": total_b,
+                "elapsedMs": int((time.time() - start_t0) * 1000),
+                "stage": "constructive",
+                "placements": dict(placements) if inc_pl else None
+            })
+            if pace_sec > 0 and cnt < total_b:
+                time.sleep(pace_sec)
+
+    if placements and (len(placements) % step != 0 and len(placements) != total_b):
+        emit("PROGRESS_PLACEMENT", {
+            "assignedBlocks": len(placements),
+            "totalBlocks": total_b,
+            "elapsedMs": int((time.time() - start_t0) * 1000),
+            "stage": "constructive",
+            "placements": dict(placements)
+        })
+
+    return placements
+
+
+def build_infeasible_diagnostics(data, zero_candidate_blocks=None):
+    school = data["school"]
+    D = int(school["daysPerWeek"])
+    P = int(school["periodsPerDay"])
+    teachers = {t["id"]: t for t in data.get("teachers", [])}
+    classes = {c["id"]: c for c in data.get("classes", [])}
+    blocks = data.get("blocks", [])
+    constraints = data.get("constraints", [])
+
+    t_hours = defaultdict(int)
+    c_hours = defaultdict(int)
+    for b in blocks:
+        length = int(b["length"])
+        if not b.get("studentGroupId"):
+            c_hours[b["classId"]] += length
+        for tid in [t for t in ([b.get("teacherId")] + list(b.get("coTeacherIds", []))) if t]:
+            t_hours[tid] += length
+
+    overloaded_teachers = []
+    t_open_days = {}
+    t_day_cap = defaultdict(int)
+    for tid, t in teachers.items():
+        hrs = t_hours.get(tid, 0)
+        t_closed = set(t.get("closedSlots", []))
+        dmax = int(t.get("dmax") or P)
+        wmax = int(t.get("wmax") or (D * P))
+        cap = 0
+        odays = 0
+        for d in range(D):
+            day_open = sum(1 for p in range(P) if f"{d}-{p}" not in t_closed)
+            if day_open > 0:
+                odays += 1
+            dcap = min(day_open, dmax)
+            cap += dcap
+            if hrs > 0:
+                t_day_cap[d] += dcap
+        eff_cap = min(cap, wmax) if wmax > 0 else cap
+        t_open_days[tid] = odays
+        if hrs > eff_cap:
+            overloaded_teachers.append({
+                "teacherId": tid,
+                "name": t.get("name", tid),
+                "assignedHours": hrs,
+                "openCapacity": eff_cap,
+                "deficit": hrs - eff_cap
+            })
+
+    overloaded_classes = []
+    c_open_days = {}
+    c_day_open_map = {}
+    for cid, cls in classes.items():
+        hrs = c_hours.get(cid, 0)
+        c_closed = set(cls.get("closedSlots", []))
+        dmax = int(cls.get("dmax") or P)
+        cap = 0
+        odays = 0
+        day_caps = []
+        for d in range(D):
+            day_open = sum(1 for p in range(P) if f"{d}-{p}" not in c_closed)
+            if day_open > 0:
+                odays += 1
+            dcap = min(day_open, dmax)
+            cap += dcap
+            day_caps.append(dcap)
+        c_open_days[cid] = odays
+        c_day_open_map[cid] = day_caps
+        if hrs > cap:
+            overloaded_classes.append({
+                "classId": cid,
+                "name": cls.get("name", cid),
+                "assignedHours": hrs,
+                "openCapacity": cap,
+                "deficit": hrs - cap
+            })
+
+    # Gun bazli darbogaz tespiti (guvercin yuvasi alt siniri)
+    day_bottlenecks = []
+    for d in range(D):
+        min_class_demand = 0
+        for cid, day_caps in c_day_open_map.items():
+            hrs = c_hours.get(cid, 0)
+            if hrs <= 0:
+                continue
+            other_cap = sum(day_caps[d2] for d2 in range(D) if d2 != d)
+            min_class_demand += max(0, hrs - other_cap)
+        avail_supply = t_day_cap.get(d, 0)
+        if min_class_demand > avail_supply:
+            day_bottlenecks.append({
+                "day": d,
+                "requiredClassHours": min_class_demand,
+                "availableTeacherSlots": avail_supply,
+                "deficit": min_class_demand - avail_supply
+            })
+
+    # Ayni ders farkli gun (HARD) darbogazi tespiti
+    diff_hard = any(c.get("type") == "subject_diff_days" and str(c.get("level") or "HARD").upper() == "HARD" for c in constraints)
+    diff_day_conflicts = []
+    if diff_hard:
+        by_aid = defaultdict(list)
+        for b in blocks:
+            by_aid[b["assignmentId"]].append(b)
+        for aid, blist in by_aid.items():
+            b0 = blist[0]
+            if b0.get("allowMultipleSameDay") or len(blist) > D or len(blist) <= 1:
+                continue
+            cid = b0["classId"]
+            tid = b0.get("teacherId")
+            max_days = c_open_days.get(cid, D)
+            if tid and tid in t_open_days:
+                max_days = min(max_days, t_open_days[tid])
+            if len(blist) > max_days:
+                diff_day_conflicts.append({
+                    "assignmentId": aid,
+                    "classId": cid,
+                    "teacherId": tid,
+                    "subjectKey": b0.get("subjectKey"),
+                    "blockCount": len(blist),
+                    "openDays": max_days
+                })
+
+    # Paralel grup ortak acik saat kontrolu
+    parallel_conflicts = []
+    pg_blocks = defaultdict(list)
+    for b in blocks:
+        if b.get("parallelGroupId"):
+            pg_blocks[b["parallelGroupId"]].append(b)
+    for pg_id, blist in pg_blocks.items():
+        if len(blist) < 2:
+            continue
+        common = None
+        for b in blist:
+            length = int(b["length"])
+            cls_closed = set(classes.get(b["classId"], {}).get("closedSlots", []))
+            t_closed = set()
+            for tid in [t for t in ([b.get("teacherId")] + list(b.get("coTeacherIds", []))) if t]:
+                t_closed.update(teachers.get(tid, {}).get("closedSlots", []))
+            valid_dps = set()
+            for d in range(D):
+                for p in range(P - length + 1):
+                    if all(f"{d}-{p + k}" not in cls_closed and f"{d}-{p + k}" not in t_closed for k in range(length)):
+                        valid_dps.add((d, p))
+            common = valid_dps if common is None else (common & valid_dps)
+        if not common:
+            parallel_conflicts.append({
+                "parallelGroupId": pg_id,
+                "blockIds": [b["blockId"] for b in blist]
+            })
+
+    return {
+        "zeroCandidateBlocks": list(zero_candidate_blocks or []),
+        "overloadedTeachers": overloaded_teachers,
+        "overloadedClasses": overloaded_classes,
+        "dayBottlenecks": day_bottlenecks,
+        "diffDayConflicts": diff_day_conflicts,
+        "parallelGroupConflicts": parallel_conflicts
+    }
+
+
+def solve_max_partial(data, partial_time_limit=2.5, emit_live=False, seed_placements=None, start_t0=None):
+    """
+    Model INFEASIBLE oldugunda veya progresif tirmandirma asamasinda zorunlu cakisma/kapali saat
+    kurallarini koruyarak yerlestirilebilen maksimum blok alt kumesini bulur.
+    """
     school = data["school"]
     D = int(school["daysPerWeek"])
     P = int(school["periodsPerDay"])
@@ -73,36 +877,29 @@ def solve_instance(data):
     teachers = {t["id"]: t for t in data.get("teachers", [])}
     classes = {c["id"]: c for c in data.get("classes", [])}
     rooms = {r["id"]: r for r in data.get("rooms", [])}
+    buildings = data.get("buildings", [])
     blocks = data.get("blocks", [])
     constraints = data.get("constraints", [])
     options = data.get("options", {})
 
-    diff_day_active = any(c["type"] == "subject_diff_days" and c.get("level") == "HARD" for c in constraints)
-    lunch_hard = any(c["type"] == "block_no_across_lunch" and c.get("level") == "HARD" for c in constraints)
-    forbid_map = defaultdict(set)
-    pair_rules = []
-    for c in constraints:
-        if c["type"] == "subject_forbid_periods" and c.get("level") == "HARD":
-            sk = c.get("params", {}).get("subjectKey")
-            for pp in c.get("params", {}).get("periods", []):
-                forbid_map[sk].add(int(pp))
-        elif c["type"] == "subject_pair_diff_day" and c.get("level") == "HARD":
-            p_a = c.get("params", {}).get("subjectA")
-            p_b = c.get("params", {}).get("subjectB")
-            if p_a and p_b:
-                pair_rules.append((p_a, p_b))
+    cmaps = _extract_constraint_maps(constraints, lunch_after)
+    diff_day_active = cmaps["diff_hard"]
+    lunch_hard = cmaps["lunch_hard"]
+    forbid_map = cmaps["forbid_hard"]
+    pair_rules = cmaps["pair_hard"]
 
     model = cp_model.CpModel()
-
-    # 1. Her blok icin gecerli (d, p) aday degiskenleri olustur
     x_vars = []
-    block_day_vars = []  # block_day_vars[bi][d] = list of x vars on day d
-    teacher_slot_vars = defaultdict(list)  # (tid, d, p) -> list of x vars
-    class_slot_vars = defaultdict(list)    # (cid, studentGroupId_or_None, d, p) -> list of x vars
+    placed_vars = []
+    teacher_slot_vars = defaultdict(list)
+    teacher_bldg_slot_vars = defaultdict(list)
+    teacher_placed_terms = defaultdict(list)
+    class_slot_vars = defaultdict(list)
     class_all_groups = defaultdict(set)
     assignment_day_vars = defaultdict(lambda: defaultdict(list))
     class_subj_day_vars = defaultdict(lambda: defaultdict(list))
     parallel_groups = defaultdict(list)
+    zero_candidates = []
 
     for bi, b in enumerate(blocks):
         cid = b["classId"]
@@ -118,11 +915,8 @@ def solve_instance(data):
         forbid_p = forbid_map.get(sk, set())
         locked = bool(b.get("locked"))
         locked_pl = b.get("lockedPlacement")
-        hint_pl = b.get("hintPlacement") if options.get("useHints", True) else None
 
         b_vars = {}
-        b_days = defaultdict(list)
-
         for d in range(D):
             for p in range(P - length + 1):
                 if locked and locked_pl:
@@ -140,12 +934,816 @@ def solve_instance(data):
                 if not ok:
                     continue
 
+                var = model.NewBoolVar(f"px_{bi}_{d}_{p}")
+                b_vars[(d, p)] = var
+                for k in range(length):
+                    for tid in t_ids:
+                        teacher_slot_vars[(tid, d, p + k)].append(var)
+                    sg = b.get("studentGroupId")
+                    class_slot_vars[(cid, sg, d, p + k)].append(var)
+                    class_all_groups[cid].add(sg)
+                assignment_day_vars[b["assignmentId"]][d].append(var)
+                class_subj_day_vars[(cid, sk)][d].append(var)
+
+        p_var = model.NewBoolVar(f"pl_{bi}")
+        if b_vars:
+            model.Add(sum(b_vars.values()) == p_var)
+        else:
+            model.Add(p_var == 0)
+            zero_candidates.append({
+                "blockId": b["blockId"],
+                "classId": cid,
+                "teacherId": b.get("teacherId"),
+                "subjectKey": sk,
+                "length": length,
+                "reason": "NO_CANDIDATE_SLOT"
+            })
+        for tid in t_ids:
+            teacher_placed_terms[tid].append(p_var * length)
+        x_vars.append(b_vars)
+        placed_vars.append(p_var)
+        if b.get("parallelGroupId") and b_vars:
+            parallel_groups[b["parallelGroupId"]].append(bi)
+
+    for (tid, d, p), vlist in teacher_slot_vars.items():
+        if len(vlist) > 1:
+            model.AddAtMostOne(vlist)
+
+    for cid, groups in class_all_groups.items():
+        for d in range(D):
+            for p in range(P):
+                full_vars = class_slot_vars.get((cid, None, d, p), [])
+                sub_groups = [g for g in groups if g is not None]
+                if not sub_groups:
+                    if len(full_vars) > 1:
+                        model.AddAtMostOne(full_vars)
+                else:
+                    for g in sub_groups:
+                        combined = full_vars + class_slot_vars.get((cid, g, d, p), [])
+                        if len(combined) > 1:
+                            model.AddAtMostOne(combined)
+
+    for pg_id, bi_list in parallel_groups.items():
+        if len(bi_list) < 2:
+            continue
+        ref_bi = bi_list[0]
+        for other_bi in bi_list[1:]:
+            all_dps = set(x_vars[ref_bi].keys()) | set(x_vars[other_bi].keys())
+            for dp in all_dps:
+                v1 = x_vars[ref_bi].get(dp)
+                v2 = x_vars[other_bi].get(dp)
+                if v1 is not None and v2 is not None:
+                    model.Add(v1 == v2)
+                elif v1 is not None:
+                    model.Add(v1 == 0)
+                elif v2 is not None:
+                    model.Add(v2 == 0)
+
+    room_vars = {}
+    if rooms:
+        room_slot_vars = defaultdict(list)
+        for bi, b in enumerate(blocks):
+            if not x_vars[bi]:
+                continue
+            cls = classes.get(b["classId"], {})
+            t_ids = [t for t in ([b.get("teacherId")] + list(b.get("coTeacherIds", []))) if t]
+            req_type = b.get("requiredRoomType")
+            locked_room = (b.get("lockedPlacement") or {}).get("roomId") if b.get("locked") else None
+            fixed_room = locked_room or b.get("roomId") or (None if req_type else cls.get("homeRoomId"))
+            if not fixed_room and not req_type:
+                continue
+            eligible = []
+            for rid, r in rooms.items():
+                if fixed_room and rid != fixed_room:
+                    continue
+                if req_type and r.get("type") != req_type:
+                    continue
+                if int(cls.get("studentCount") or 0) > int(r.get("capacity") or 999):
+                    continue
+                eligible.append(rid)
+            if not eligible:
+                model.Add(placed_vars[bi] == 0)
+                zero_candidates.append({
+                    "blockId": b["blockId"],
+                    "classId": b["classId"],
+                    "teacherId": b.get("teacherId"),
+                    "subjectKey": b["subjectKey"],
+                    "length": int(b["length"]),
+                    "reason": "NO_ELIGIBLE_ROOM"
+                })
+                continue
+            if len(eligible) == 1:
+                rid = eligible[0]
+                r_closed = set(rooms[rid].get("closedSlots", []))
+                bid = rooms[rid].get("buildingId")
+                for (d, p), var in x_vars[bi].items():
+                    for k in range(int(b["length"])):
+                        if f"{d}-{p + k}" in r_closed:
+                            model.Add(var == 0)
+                        else:
+                            room_slot_vars[(rid, d, p + k)].append(var)
+                            if bid:
+                                for tid in t_ids:
+                                    teacher_bldg_slot_vars[(tid, d, p + k, bid)].append(var)
+                room_vars[bi] = {rid: placed_vars[bi]}
+            else:
+                rv = {rid: model.NewBoolVar(f"pr_{bi}_{rid}") for rid in eligible}
+                model.Add(sum(rv.values()) == placed_vars[bi])
+                room_vars[bi] = rv
+                for rid in eligible:
+                    r_closed = set(rooms[rid].get("closedSlots", []))
+                    bid = rooms[rid].get("buildingId")
+                    for (d, p), xvar in x_vars[bi].items():
+                        both = model.NewBoolVar(f"pxr_{bi}_{rid}_{d}_{p}")
+                        model.AddBoolAnd([xvar, rv[rid]]).OnlyEnforceIf(both)
+                        model.AddBoolOr([xvar.Not(), rv[rid].Not()]).OnlyEnforceIf(both.Not())
+                        for k in range(int(b["length"])):
+                            if f"{d}-{p + k}" in r_closed:
+                                model.Add(both == 0)
+                            else:
+                                room_slot_vars[(rid, d, p + k)].append(both)
+                                if bid:
+                                    for tid in t_ids:
+                                        teacher_bldg_slot_vars[(tid, d, p + k, bid)].append(both)
+        for (rid, d, p), vlist in room_slot_vars.items():
+            if len(vlist) > 1:
+                model.AddAtMostOne(vlist)
+
+    _add_building_constraints(model, D, P, teachers, buildings, teacher_bldg_slot_vars, penalties=None, tag="p")
+
+    if diff_day_active:
+        block_counts = defaultdict(int)
+        allow_multi = {}
+        for b in blocks:
+            block_counts[b["assignmentId"]] += 1
+            allow_multi[b["assignmentId"]] = bool(b.get("allowMultipleSameDay"))
+        for aid, dmap in assignment_day_vars.items():
+            if allow_multi.get(aid) or block_counts[aid] > D:
+                continue
+            for d, vlist in dmap.items():
+                if len(vlist) > 1:
+                    model.AddAtMostOne(vlist)
+
+    for ri, (sa, sb) in enumerate(pair_rules):
+        for cid in classes.keys():
+            for d in range(D):
+                va = class_subj_day_vars[(cid, sa)].get(d, [])
+                vb = class_subj_day_vars[(cid, sb)].get(d, [])
+                if va and vb:
+                    ha = va[0] if len(va) == 1 else model.NewBoolVar(f"phas_{ri}_{cid}_{d}")
+                    if len(va) > 1:
+                        for v in va:
+                            model.Add(ha >= v)
+                    for v in vb:
+                        model.Add(ha + v <= 1)
+
+    for tid, t in teachers.items():
+        wmax = int(t.get("wmax") or 0)
+        if wmax > 0 and teacher_placed_terms.get(tid):
+            model.Add(sum(teacher_placed_terms[tid]) <= wmax)
+        dmax = int(t.get("dmax") or P)
+        cmax = int(t.get("cmax") or 0)
+        for d in range(D):
+            day_occ = []
+            for p in range(P):
+                vlist = teacher_slot_vars.get((tid, d, p), [])
+                if not vlist:
+                    day_occ.append(None)
+                elif len(vlist) == 1:
+                    day_occ.append(vlist[0])
+                else:
+                    s_var = model.NewBoolVar(f"ptocc_{tid}_{d}_{p}")
+                    model.Add(s_var == sum(vlist))
+                    day_occ.append(s_var)
+            active_occ = [v for v in day_occ if v is not None]
+            if active_occ and dmax < P:
+                model.Add(sum(active_occ) <= dmax)
+            if cmax > 0 and cmax < P:
+                for p in range(P - cmax):
+                    win = [day_occ[p + k] for k in range(cmax + 1) if day_occ[p + k] is not None]
+                    if len(win) > cmax:
+                        model.Add(sum(win) <= cmax)
+
+    for cid, cls in classes.items():
+        dmax = int(cls.get("dmax") or P)
+        if dmax < P:
+            for d in range(D):
+                day_vars = []
+                for p in range(P):
+                    day_vars.extend(class_slot_vars.get((cid, None, d, p), []))
+                if day_vars:
+                    model.Add(sum(day_vars) <= dmax)
+
+    if seed_placements:
+        for bi, b in enumerate(blocks):
+            sp = seed_placements.get(b["blockId"])
+            if sp and x_vars[bi]:
+                sdp = (int(sp["day"]), int(sp["period"]))
+                if sdp in x_vars[bi]:
+                    model.AddHint(placed_vars[bi], 1)
+                    for dp_k, xvar in x_vars[bi].items():
+                        model.AddHint(xvar, 1 if dp_k == sdp else 0)
+
+    obj_terms = []
+    for bi, b in enumerate(blocks):
+        w = int(b["length"]) * 100 + (10000 if b.get("locked") else 0)
+        obj_terms.append(placed_vars[bi] * w)
+    if obj_terms:
+        model.Maximize(sum(obj_terms))
+
+    solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = max(0.5, float(partial_time_limit))
+    num_workers = int(options.get("numWorkers") or 0)
+    solver.parameters.num_search_workers = num_workers if num_workers > 0 else max(1, min(6, os.cpu_count() or 2))
+    solver.parameters.random_seed = int(options.get("seed") or 42)
+    cb = None
+    if emit_live:
+        cb = PartialProgressCallback(
+            x_vars,
+            room_vars,
+            blocks,
+            start_t0 if start_t0 is not None else time.time(),
+            initial_best=len(seed_placements or {})
+        )
+        st = solver.Solve(model, cb)
+    else:
+        st = solver.Solve(model)
+
+    partial_placements = {}
+    if cb is not None and cb.best_placements:
+        partial_placements = cb.best_placements
+    elif st in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        for bi, b in enumerate(blocks):
+            for (d, p), var in x_vars[bi].items():
+                if solver.Value(var) == 1:
+                    chosen_room = b.get("roomId")
+                    if bi in room_vars:
+                        for rid, rvar in room_vars[bi].items():
+                            rval = rvar if isinstance(rvar, int) else solver.Value(rvar)
+                            if rval == 1:
+                                chosen_room = rid
+                                break
+                    partial_placements[b["blockId"]] = {
+                        "day": d,
+                        "period": p,
+                        "roomId": chosen_room
+                    }
+                    break
+    if seed_placements and len(seed_placements) > len(partial_placements):
+        partial_placements = dict(seed_placements)
+
+    return partial_placements, zero_candidates
+
+
+def solve_with_pattern_choices(data, t0, time_budget):
+    """
+    Birincil blok oruntuleri INFEASIBLE oldugunda, coklu blok oruntusu (candidatePatterns)
+    tanimli dersler icin CP-SAT'in en uygun blok bolunmesini (orn. 1+1+1+1 yerine 2+2 veya
+    2+2+1 yerine 3+2) eszamanli secmesini saglar.
+    """
+    raw_cands = data.get("patternCandidates") or []
+    cand_by_aid = {}
+    for pc in raw_cands:
+        aid = pc.get("assignmentId")
+        pats = list(dict.fromkeys(str(x) for x in (pc.get("candidatePatterns") or []) if x))
+        if aid and len(pats) > 1 and not pc.get("parallelGroupId"):
+            cand_by_aid[aid] = {**pc, "candidatePatterns": pats}
+
+    if not cand_by_aid:
+        return None
+
+    school = data["school"]
+    D = int(school["daysPerWeek"])
+    P = int(school["periodsPerDay"])
+    lunch_after = int(school.get("lunchAfterPeriod") or 0)
+    teachers = {t["id"]: t for t in data.get("teachers", [])}
+    classes = {c["id"]: c for c in data.get("classes", [])}
+    rooms = {r["id"]: r for r in data.get("rooms", [])}
+    buildings = data.get("buildings", [])
+    blocks = data.get("blocks", [])
+    constraints = data.get("constraints", [])
+    options = data.get("options", {})
+    cmaps = _extract_constraint_maps(constraints, lunch_after)
+
+    model = cp_model.CpModel()
+    penalties = []
+
+    # Sanal blok kayitlari: her biri active_var (1 veya p_sel BoolVar) ile kontrol edilir
+    vblocks = []
+    aid_pattern_vars = {}  # aid -> list of (pat_str, p_sel)
+    emitted_aids = set()
+
+    for b in blocks:
+        aid = b["assignmentId"]
+        if aid not in cand_by_aid:
+            vblocks.append({
+                **b,
+                "activeVar": 1,
+                "patIndex": 0
+            })
+            continue
+        if aid in emitted_aids:
+            continue
+        emitted_aids.add(aid)
+        pc = cand_by_aid[aid]
+        p_choices = []
+        for pi, pat_str in enumerate(pc["candidatePatterns"]):
+            psel = model.NewBoolVar(f"psel_{aid}_{pi}")
+            p_choices.append((pat_str, psel))
+            if pi > 0:
+                penalties.append(psel * (pi * 6))
+            parts = _parse_pattern(pat_str, pc.get("hours"), P)
+            for idx, length in enumerate(parts):
+                vblocks.append({
+                    "blockId": f"{aid}:{idx}",
+                    "assignmentId": aid,
+                    "blockIndex": idx,
+                    "blockCount": len(parts),
+                    "classId": pc["classId"],
+                    "studentGroupId": pc.get("studentGroupId"),
+                    "parallelGroupId": None,
+                    "subjectKey": pc["subjectKey"],
+                    "teacherId": pc.get("teacherId"),
+                    "coTeacherIds": pc.get("coTeacherIds") or [],
+                    "length": length,
+                    "roomId": pc.get("roomId"),
+                    "requiredRoomType": pc.get("requiredRoomType"),
+                    "allowMultipleSameDay": bool(pc.get("allowMultipleSameDay")),
+                    "forbidAcrossLunch": pc.get("forbidAcrossLunch", True),
+                    "locked": False,
+                    "lockedPlacement": None,
+                    "activeVar": psel,
+                    "patIndex": pi
+                })
+        model.AddExactlyOne([pv for _, pv in p_choices])
+        aid_pattern_vars[aid] = p_choices
+
+    x_vars = []
+    teacher_slot_vars = defaultdict(list)
+    teacher_bldg_slot_vars = defaultdict(list)
+    class_slot_vars = defaultdict(list)
+    class_all_groups = defaultdict(set)
+    aid_pat_day_vars = defaultdict(lambda: defaultdict(list))
+    class_subj_day_vars = defaultdict(lambda: defaultdict(list))
+    parallel_groups = defaultdict(list)
+
+    for vbi, b in enumerate(vblocks):
+        cid = b["classId"]
+        cls = classes.get(cid, {})
+        cls_closed = set(cls.get("closedSlots", []))
+        t_ids = [t for t in ([b.get("teacherId")] + list(b.get("coTeacherIds", []))) if t]
+        t_closed = set()
+        for tid in t_ids:
+            t_closed.update(teachers.get(tid, {}).get("closedSlots", []))
+
+        length = int(b["length"])
+        sk = b["subjectKey"]
+        forbid_p = cmaps["forbid_hard"].get(sk, set())
+        soft_forbid_p = cmaps["forbid_soft"].get(sk, {})
+        locked = bool(b.get("locked"))
+        locked_pl = b.get("lockedPlacement")
+        act_var = b["activeVar"]
+
+        b_vars = {}
+        for d in range(D):
+            for p in range(P - length + 1):
+                if locked and locked_pl:
+                    if int(locked_pl["day"]) != d or int(locked_pl["period"]) != p:
+                        continue
+                crosses_lunch = bool(b.get("forbidAcrossLunch", True) and lunch_after > 0 and length > 1 and p < lunch_after and p + length > lunch_after)
+                if cmaps["lunch_hard"] and crosses_lunch:
+                    continue
+                ok = True
+                soft_f_pen = 0
+                for k in range(length):
+                    slot = f"{d}-{p + k}"
+                    if slot in cls_closed or slot in t_closed or (p + k) in forbid_p:
+                        ok = False
+                        break
+                    if (p + k) in soft_forbid_p:
+                        soft_f_pen += soft_forbid_p[p + k]
+                if not ok:
+                    continue
+
+                var = model.NewBoolVar(f"cx_{vbi}_{d}_{p}")
+                b_vars[(d, p)] = var
+                if cmaps["lunch_soft_w"] > 0 and crosses_lunch:
+                    penalties.append(var * cmaps["lunch_soft_w"])
+                if soft_f_pen > 0:
+                    penalties.append(var * soft_f_pen)
+
+                for k in range(length):
+                    for tid in t_ids:
+                        teacher_slot_vars[(tid, d, p + k)].append(var)
+                    sg = b.get("studentGroupId")
+                    class_slot_vars[(cid, sg, d, p + k)].append(var)
+                    class_all_groups[cid].add(sg)
+                aid_pat_day_vars[(b["assignmentId"], b["patIndex"], b["blockCount"], bool(b.get("allowMultipleSameDay")))][d].append(var)
+                class_subj_day_vars[(cid, sk)][d].append(var)
+
+        if not b_vars:
+            if isinstance(act_var, int):
+                return None
+            model.Add(act_var == 0)
+        else:
+            if isinstance(act_var, int):
+                model.AddExactlyOne(list(b_vars.values()))
+            else:
+                model.Add(sum(b_vars.values()) == act_var)
+
+        x_vars.append(b_vars)
+        if b.get("parallelGroupId"):
+            parallel_groups[b["parallelGroupId"]].append(vbi)
+
+    for (tid, d, p), vlist in teacher_slot_vars.items():
+        if len(vlist) > 1:
+            model.AddAtMostOne(vlist)
+
+    for cid, groups in class_all_groups.items():
+        for d in range(D):
+            for p in range(P):
+                full_vars = class_slot_vars.get((cid, None, d, p), [])
+                sub_groups = [g for g in groups if g is not None]
+                if not sub_groups:
+                    if len(full_vars) > 1:
+                        model.AddAtMostOne(full_vars)
+                else:
+                    for g in sub_groups:
+                        combined = full_vars + class_slot_vars.get((cid, g, d, p), [])
+                        if len(combined) > 1:
+                            model.AddAtMostOne(combined)
+
+    for pg_id, bi_list in parallel_groups.items():
+        if len(bi_list) < 2:
+            continue
+        ref_bi = bi_list[0]
+        for other_bi in bi_list[1:]:
+            all_dps = set(x_vars[ref_bi].keys()) | set(x_vars[other_bi].keys())
+            for dp in all_dps:
+                v1 = x_vars[ref_bi].get(dp)
+                v2 = x_vars[other_bi].get(dp)
+                if v1 is not None and v2 is not None:
+                    model.Add(v1 == v2)
+                elif v1 is not None:
+                    model.Add(v1 == 0)
+                elif v2 is not None:
+                    model.Add(v2 == 0)
+
+    room_vars = {}
+    if rooms:
+        room_slot_vars = defaultdict(list)
+        for vbi, b in enumerate(vblocks):
+            if not x_vars[vbi]:
+                continue
+            cls = classes.get(b["classId"], {})
+            t_ids = [t for t in ([b.get("teacherId")] + list(b.get("coTeacherIds", []))) if t]
+            req_type = b.get("requiredRoomType")
+            locked_room = (b.get("lockedPlacement") or {}).get("roomId") if b.get("locked") else None
+            fixed_room = locked_room or b.get("roomId") or (None if req_type else cls.get("homeRoomId"))
+            if not fixed_room and not req_type:
+                continue
+            eligible = [
+                rid for rid, r in rooms.items()
+                if (not fixed_room or rid == fixed_room)
+                and (not req_type or r.get("type") == req_type)
+                and int(cls.get("studentCount") or 0) <= int(r.get("capacity") or 999)
+            ]
+            act_var = b["activeVar"]
+            if not eligible:
+                if isinstance(act_var, int):
+                    return None
+                model.Add(act_var == 0)
+                continue
+            if len(eligible) == 1:
+                rid = eligible[0]
+                r_closed = set(rooms[rid].get("closedSlots", []))
+                bid = rooms[rid].get("buildingId")
+                for (d, p), var in x_vars[vbi].items():
+                    for k in range(int(b["length"])):
+                        if f"{d}-{p + k}" in r_closed:
+                            model.Add(var == 0)
+                        else:
+                            room_slot_vars[(rid, d, p + k)].append(var)
+                            if bid:
+                                for tid in t_ids:
+                                    teacher_bldg_slot_vars[(tid, d, p + k, bid)].append(var)
+                room_vars[vbi] = {rid: act_var}
+            else:
+                rv = {rid: model.NewBoolVar(f"cr_{vbi}_{rid}") for rid in eligible}
+                model.Add(sum(rv.values()) == act_var)
+                room_vars[vbi] = rv
+                for rid in eligible:
+                    r_closed = set(rooms[rid].get("closedSlots", []))
+                    bid = rooms[rid].get("buildingId")
+                    for (d, p), xvar in x_vars[vbi].items():
+                        both = model.NewBoolVar(f"cxr_{vbi}_{rid}_{d}_{p}")
+                        model.AddBoolAnd([xvar, rv[rid]]).OnlyEnforceIf(both)
+                        model.AddBoolOr([xvar.Not(), rv[rid].Not()]).OnlyEnforceIf(both.Not())
+                        for k in range(int(b["length"])):
+                            if f"{d}-{p + k}" in r_closed:
+                                model.Add(both == 0)
+                            else:
+                                room_slot_vars[(rid, d, p + k)].append(both)
+                                if bid:
+                                    for tid in t_ids:
+                                        teacher_bldg_slot_vars[(tid, d, p + k, bid)].append(both)
+        for (rid, d, p), vlist in room_slot_vars.items():
+            if len(vlist) > 1:
+                model.AddAtMostOne(vlist)
+
+    _add_building_constraints(model, D, P, teachers, buildings, teacher_bldg_slot_vars, penalties=penalties, tag="c")
+
+    if cmaps["diff_hard"] or cmaps["diff_soft_w"] > 0:
+        for (aid, pi, bcnt, allow_m), dmap in aid_pat_day_vars.items():
+            if allow_m or bcnt > D:
+                continue
+            for d, vlist in dmap.items():
+                if len(vlist) > 1:
+                    if cmaps["diff_hard"]:
+                        model.AddAtMostOne(vlist)
+                    else:
+                        ex = model.NewIntVar(0, len(vlist) - 1, f"csdex_{aid}_{pi}_{d}")
+                        model.Add(ex >= sum(vlist) - 1)
+                        penalties.append(ex * cmaps["diff_soft_w"])
+
+    for ri, (sa, sb) in enumerate(cmaps["pair_hard"]):
+        for cid in classes.keys():
+            for d in range(D):
+                va = class_subj_day_vars[(cid, sa)].get(d, [])
+                vb = class_subj_day_vars[(cid, sb)].get(d, [])
+                if va and vb:
+                    ha = va[0] if len(va) == 1 else model.NewBoolVar(f"chas_{ri}_{cid}_{d}")
+                    if len(va) > 1:
+                        for v in va:
+                            model.Add(ha >= v)
+                    for v in vb:
+                        model.Add(ha + v <= 1)
+
+    for ri, (sa, sb, w) in enumerate(cmaps["pair_soft"]):
+        for cid in classes.keys():
+            for d in range(D):
+                va = class_subj_day_vars[(cid, sa)].get(d, [])
+                vb = class_subj_day_vars[(cid, sb)].get(d, [])
+                if va and vb:
+                    ha = va[0] if len(va) == 1 else model.NewBoolVar(f"cshasA_{ri}_{cid}_{d}")
+                    if len(va) > 1:
+                        for v in va:
+                            model.Add(ha >= v)
+                    hb = vb[0] if len(vb) == 1 else model.NewBoolVar(f"cshasB_{ri}_{cid}_{d}")
+                    if len(vb) > 1:
+                        for v in vb:
+                            model.Add(hb >= v)
+                    both_ab = model.NewBoolVar(f"csboth_{ri}_{cid}_{d}")
+                    model.Add(both_ab >= ha + hb - 1)
+                    penalties.append(both_ab * w)
+
+    for tid, t in teachers.items():
+        dmax = int(t.get("dmax") or P)
+        cmax = int(t.get("cmax") or 0)
+        for d in range(D):
+            occ_p = []
+            for p in range(P):
+                vlist = teacher_slot_vars.get((tid, d, p), [])
+                if not vlist:
+                    occ_p.append(None)
+                elif len(vlist) == 1:
+                    occ_p.append(vlist[0])
+                else:
+                    s_var = model.NewBoolVar(f"ctocc_{tid}_{d}_{p}")
+                    model.Add(s_var == sum(vlist))
+                    occ_p.append(s_var)
+            active_occ = [v for v in occ_p if v is not None]
+            if active_occ and dmax < P:
+                model.Add(sum(active_occ) <= dmax)
+            if cmax > 0 and cmax < P:
+                for p in range(P - cmax):
+                    win = [occ_p[p + k] for k in range(cmax + 1) if occ_p[p + k] is not None]
+                    if len(win) > cmax:
+                        model.Add(sum(win) <= cmax)
+            _, day_gaps = _build_day_envelope(model, f"ct_{tid}_{d}", occ_p)
+            for gvar in day_gaps:
+                penalties.append(gvar * 200)
+
+    for cid, cls in classes.items():
+        dmax = int(cls.get("dmax") or P)
+        for d in range(D):
+            occ_c = []
+            for p in range(P):
+                vlist = class_slot_vars.get((cid, None, d, p), [])
+                if not vlist:
+                    occ_c.append(None)
+                elif len(vlist) == 1:
+                    occ_c.append(vlist[0])
+                else:
+                    s_var = model.NewBoolVar(f"ccocc_{cid}_{d}_{p}")
+                    model.Add(s_var == sum(vlist))
+                    occ_c.append(s_var)
+            active_c = [v for v in occ_c if v is not None]
+            if active_c and dmax < P:
+                model.Add(sum(active_c) <= dmax)
+            _, c_gaps = _build_day_envelope(model, f"cc_{cid}_{d}", occ_c)
+            for gvar in c_gaps:
+                penalties.append(gvar * 100)
+
+    if penalties:
+        model.Minimize(sum(penalties))
+
+    solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = max(1.5, float(time_budget))
+    num_workers = int(options.get("numWorkers") or 0)
+    solver.parameters.num_search_workers = num_workers if num_workers > 0 else max(1, min(12, os.cpu_count() or 4))
+    solver.parameters.random_seed = int(options.get("seed") or 42)
+    solver.parameters.symmetry_level = 2
+    solver.parameters.linearization_level = 1
+
+    st = solver.Solve(model)
+    if st not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return None
+
+    chosen_patterns = {}
+    for aid, p_choices in aid_pattern_vars.items():
+        for pat_str, psel in p_choices:
+            if solver.Value(psel) == 1:
+                chosen_patterns[aid] = pat_str
+                break
+
+    placements = {}
+    for vbi, b in enumerate(vblocks):
+        act_var = b["activeVar"]
+        if not isinstance(act_var, int) and solver.Value(act_var) == 0:
+            continue
+        for (d, p), var in x_vars[vbi].items():
+            if solver.Value(var) == 1:
+                chosen_room = b.get("roomId")
+                if vbi in room_vars:
+                    for rid, rvar in room_vars[vbi].items():
+                        rval = rvar if isinstance(rvar, int) else solver.Value(rvar)
+                        if rval == 1:
+                            chosen_room = rid
+                            break
+                placements[b["blockId"]] = {
+                    "day": d,
+                    "period": p,
+                    "roomId": chosen_room
+                }
+                break
+
+    elapsed_ms = int((time.time() - t0) * 1000)
+    obj_val = solver.ObjectiveValue()
+    best_bound = solver.BestObjectiveBound()
+    emit("INTERMEDIATE_SOLUTION", {
+        "solutionsFound": 1,
+        "elapsedMs": elapsed_ms,
+        "objectiveValue": obj_val,
+        "bestBound": best_bound,
+        "assignedBlocks": len(placements),
+        "totalBlocks": len(placements),
+        "placements": placements,
+        "chosenPatterns": chosen_patterns
+    })
+
+    return {
+        "status": "OPTIMAL" if st == cp_model.OPTIMAL else "FEASIBLE",
+        "rawStatus": solver.StatusName(st),
+        "elapsedMs": elapsed_ms,
+        "solutionsFound": 1,
+        "objectiveValue": obj_val,
+        "bestBound": best_bound,
+        "chosenPatterns": chosen_patterns,
+        "statistics": {
+            "branches": solver.NumBranches(),
+            "conflicts": solver.NumConflicts(),
+            "wallTimeSec": solver.WallTime(),
+            "numWorkers": solver.parameters.num_search_workers
+        },
+        "placements": placements
+    }
+
+
+def solve_instance(data):
+    t0 = time.time()
+    school = data["school"]
+    D = int(school["daysPerWeek"])
+    P = int(school["periodsPerDay"])
+    lunch_after = int(school.get("lunchAfterPeriod") or 0)
+
+    teachers = {t["id"]: t for t in data.get("teachers", [])}
+    classes = {c["id"]: c for c in data.get("classes", [])}
+    rooms = {r["id"]: r for r in data.get("rooms", [])}
+    buildings = data.get("buildings", [])
+    blocks = data.get("blocks", [])
+    constraints = data.get("constraints", [])
+    options = data.get("options", {})
+    want_partial = bool(options.get("findPartialOnInfeasible"))
+    improve_mode = bool(options.get("improveMode"))
+    auto_improve_stop = bool(options.get("autoImproveStop"))
+    stream_progress = bool(options.get("streamPlacementProgress", True))
+    time_limit = float(options.get("timeLimitSeconds") or 120)
+    num_workers_opt = int(options.get("numWorkers") or 0)
+    max_auto_workers = 16 if improve_mode else 12
+    resolved_workers = num_workers_opt if num_workers_opt > 0 else max(1, min(max_auto_workers, os.cpu_count() or 4))
+
+    emit("SOLVER_STARTED", {
+        "totalBlocks": len(blocks),
+        "numWorkers": resolved_workers,
+        "timeLimitSeconds": time_limit,
+        "improveMode": improve_mode
+    })
+
+    # Canli blok yerlestirme akisi: 0/N -> ... -> N/N anlik sayac degisimi + CP-SAT warm-start tohumu
+    seed_placements = {}
+    if not improve_mode and stream_progress and len(blocks) > 0:
+        seed_placements = _stream_fast_constructive(data, t0)
+        if len(seed_placements) < len(blocks) and len(blocks) >= 10 and time_limit >= 3.0:
+            climb_budget = min(1.6, max(0.6, time_limit * 0.15))
+            climb_pl, _ = solve_max_partial(
+                data,
+                partial_time_limit=climb_budget,
+                emit_live=True,
+                seed_placements=seed_placements,
+                start_t0=t0
+            )
+            if len(climb_pl) > len(seed_placements):
+                seed_placements = climb_pl
+
+    use_seed_hints = len(seed_placements) == len(blocks) and len(blocks) > 0
+
+    cmaps = _extract_constraint_maps(constraints, lunch_after)
+    diff_day_active = cmaps["diff_hard"]
+    diff_soft_weight = cmaps["diff_soft_w"]
+    lunch_hard = cmaps["lunch_hard"]
+    lunch_soft_weight = cmaps["lunch_soft_w"]
+    forbid_map = cmaps["forbid_hard"]
+    forbid_soft_map = cmaps["forbid_soft"]
+    pair_rules = cmaps["pair_hard"]
+    pair_soft_rules = cmaps["pair_soft"]
+
+    model = cp_model.CpModel()
+    penalties = []
+
+    # 1. Her blok icin gecerli (d, p) aday degiskenleri olustur
+    x_vars = []
+    block_day_vars = []
+    teacher_slot_vars = defaultdict(list)
+    teacher_bldg_slot_vars = defaultdict(list)
+    class_slot_vars = defaultdict(list)
+    class_all_groups = defaultdict(set)
+    assignment_day_vars = defaultdict(lambda: defaultdict(list))
+    class_subj_day_vars = defaultdict(lambda: defaultdict(list))
+    parallel_groups = defaultdict(list)
+    teacher_assigned_hours = defaultdict(int)
+
+    for bi, b in enumerate(blocks):
+        cid = b["classId"]
+        cls = classes.get(cid, {})
+        cls_closed = set(cls.get("closedSlots", []))
+        t_ids = [t for t in ([b.get("teacherId")] + list(b.get("coTeacherIds", []))) if t]
+        t_closed = set()
+        for tid in t_ids:
+            t_closed.update(teachers.get(tid, {}).get("closedSlots", []))
+            teacher_assigned_hours[tid] += int(b["length"])
+
+        length = int(b["length"])
+        sk = b["subjectKey"]
+        forbid_p = forbid_map.get(sk, set())
+        soft_forbid_p = forbid_soft_map.get(sk, {})
+        locked = bool(b.get("locked"))
+        locked_pl = b.get("lockedPlacement")
+        hint_pl = b.get("hintPlacement") if options.get("useHints", True) else None
+        if not hint_pl and use_seed_hints:
+            hint_pl = seed_placements.get(b["blockId"])
+
+        b_vars = {}
+        b_days = defaultdict(list)
+
+        for d in range(D):
+            for p in range(P - length + 1):
+                if locked and locked_pl:
+                    if int(locked_pl["day"]) != d or int(locked_pl["period"]) != p:
+                        continue
+                crosses_lunch = bool(b.get("forbidAcrossLunch", True) and lunch_after > 0 and length > 1 and p < lunch_after and p + length > lunch_after)
+                if lunch_hard and crosses_lunch:
+                    continue
+                ok = True
+                soft_forbid_pen = 0
+                for k in range(length):
+                    slot = f"{d}-{p + k}"
+                    if slot in cls_closed or slot in t_closed or (p + k) in forbid_p:
+                        ok = False
+                        break
+                    if (p + k) in soft_forbid_p:
+                        soft_forbid_pen += soft_forbid_p[p + k]
+                if not ok:
+                    continue
+
                 var = model.NewBoolVar(f"x_{bi}_{d}_{p}")
                 b_vars[(d, p)] = var
                 b_days[d].append(var)
 
-                if hint_pl and int(hint_pl["day"]) == d and int(hint_pl["period"]) == p:
-                    model.AddHint(var, 1)
+                if lunch_soft_weight > 0 and crosses_lunch:
+                    penalties.append(var * lunch_soft_weight)
+                if soft_forbid_pen > 0:
+                    penalties.append(var * soft_forbid_pen)
 
                 for k in range(length):
                     for tid in t_ids:
@@ -158,14 +1756,35 @@ def solve_instance(data):
                 class_subj_day_vars[(cid, sk)][d].append(var)
 
         if not b_vars:
+            if data.get("patternCandidates"):
+                rem_budget = max(2.0, (time_limit - (time.time() - t0)) if time_limit > 0 else 15.0)
+                alt_res = solve_with_pattern_choices(data, t0, rem_budget)
+                if alt_res is not None:
+                    return alt_res
+            partial_pl = {}
+            diag = None
+            if want_partial:
+                partial_pl, zc = solve_max_partial(data, partial_time_limit=2.5, seed_placements=seed_placements)
+                diag = build_infeasible_diagnostics(data, zc)
             elapsed_ms = int((time.time() - t0) * 1000)
-            return {
+            out = {
                 "status": "INFEASIBLE",
                 "rawStatus": "NO_CANDIDATE_SLOT",
                 "elapsedMs": elapsed_ms,
                 "placements": {},
                 "message": f"Blok {b['blockId']} icin hic uygun zaman dilimi yok."
             }
+            if want_partial:
+                out["partialPlacements"] = partial_pl
+                out["infeasibleDiagnostics"] = diag
+            return out
+
+        # Tam ve tutarli warm-start ipucu (hem secili hem rakip degiskenler)
+        if hint_pl:
+            h_dp = (int(hint_pl["day"]), int(hint_pl["period"]))
+            if h_dp in b_vars:
+                for dp_key, var in b_vars.items():
+                    model.AddHint(var, 1 if dp_key == h_dp else 0)
 
         # Her blok tam olarak bir yere yerlesmeli
         model.AddExactlyOne(list(b_vars.values()))
@@ -190,7 +1809,6 @@ def solve_instance(data):
                     if len(full_vars) > 1:
                         model.AddAtMostOne(full_vars)
                 else:
-                    # Her alt grup kendi icinde + tam sinif dersleriyle cakisamaz
                     for g in sub_groups:
                         combined = full_vars + class_slot_vars.get((cid, g, d, p), [])
                         if len(combined) > 1:
@@ -213,14 +1831,16 @@ def solve_instance(data):
                 elif v2 is not None:
                     model.Add(v2 == 0)
 
-    # 5. Derslik atamasi ve cakismasizligi (rooms tanimliysa)
+    # 5. Derslik atamasi, kapasite ve bina takibi
     room_vars = {}
     if rooms:
         room_slot_vars = defaultdict(list)
         for bi, b in enumerate(blocks):
             cls = classes.get(b["classId"], {})
+            t_ids = [t for t in ([b.get("teacherId")] + list(b.get("coTeacherIds", []))) if t]
             req_type = b.get("requiredRoomType")
-            fixed_room = b.get("roomId") or (None if req_type else cls.get("homeRoomId"))
+            locked_room = (b.get("lockedPlacement") or {}).get("roomId") if b.get("locked") else None
+            fixed_room = locked_room or b.get("roomId") or (None if req_type else cls.get("homeRoomId"))
             if not fixed_room and not req_type:
                 continue
 
@@ -235,31 +1855,49 @@ def solve_instance(data):
                 eligible.append(rid)
 
             if not eligible:
+                partial_pl = {}
+                diag = None
+                if want_partial:
+                    partial_pl, zc = solve_max_partial(data, partial_time_limit=2.5)
+                    diag = build_infeasible_diagnostics(data, zc)
                 elapsed_ms = int((time.time() - t0) * 1000)
-                return {
+                out = {
                     "status": "INFEASIBLE",
                     "rawStatus": "NO_ELIGIBLE_ROOM",
                     "elapsedMs": elapsed_ms,
                     "placements": {},
                     "message": f"Blok {b['blockId']} icin uygun derslik bulunamadi."
                 }
+                if want_partial:
+                    out["partialPlacements"] = partial_pl
+                    out["infeasibleDiagnostics"] = diag
+                return out
 
             if len(eligible) == 1:
                 rid = eligible[0]
                 r_closed = set(rooms[rid].get("closedSlots", []))
+                bid = rooms[rid].get("buildingId")
                 for (d, p), var in x_vars[bi].items():
                     for k in range(int(b["length"])):
                         if f"{d}-{p + k}" in r_closed:
                             model.Add(var == 0)
                         else:
                             room_slot_vars[(rid, d, p + k)].append(var)
-                room_vars[bi] = {rid: model.NewConstant(1)}
+                            if bid:
+                                for tid in t_ids:
+                                    teacher_bldg_slot_vars[(tid, d, p + k, bid)].append(var)
+                room_vars[bi] = {rid: 1}
             else:
                 rv = {rid: model.NewBoolVar(f"r_{bi}_{rid}") for rid in eligible}
                 model.AddExactlyOne(list(rv.values()))
                 room_vars[bi] = rv
+                hint_room = (b.get("hintPlacement") or {}).get("roomId") if options.get("useHints", True) else None
+                if hint_room and hint_room in rv:
+                    for rid_k, rvar in rv.items():
+                        model.AddHint(rvar, 1 if rid_k == hint_room else 0)
                 for rid in eligible:
                     r_closed = set(rooms[rid].get("closedSlots", []))
+                    bid = rooms[rid].get("buildingId")
                     for (d, p), xvar in x_vars[bi].items():
                         both = model.NewBoolVar(f"xr_{bi}_{rid}_{d}_{p}")
                         model.AddBoolAnd([xvar, rv[rid]]).OnlyEnforceIf(both)
@@ -269,13 +1907,19 @@ def solve_instance(data):
                                 model.Add(both == 0)
                             else:
                                 room_slot_vars[(rid, d, p + k)].append(both)
+                                if bid:
+                                    for tid in t_ids:
+                                        teacher_bldg_slot_vars[(tid, d, p + k, bid)].append(both)
 
         for (rid, d, p), vlist in room_slot_vars.items():
             if len(vlist) > 1:
                 model.AddAtMostOne(vlist)
 
-    # 6. Ayni dersin bloklari farkli gunlere
-    if diff_day_active:
+    # 5b. Bina gecis sureleri (HARD) ve bina degisim limitleri (HIGH/soft)
+    _add_building_constraints(model, D, P, teachers, buildings, teacher_bldg_slot_vars, penalties=penalties, tag="m")
+
+    # 6. Ayni dersin bloklari farkli gunlere (HARD veya HIGH/NORMAL/PREFERENCE)
+    if diff_day_active or diff_soft_weight > 0:
         block_counts = defaultdict(int)
         allow_multi = {}
         for b in blocks:
@@ -286,66 +1930,114 @@ def solve_instance(data):
                 continue
             for d, vlist in dmap.items():
                 if len(vlist) > 1:
-                    model.AddAtMostOne(vlist)
+                    if diff_day_active:
+                        model.AddAtMostOne(vlist)
+                    else:
+                        same_day_ex = model.NewIntVar(0, len(vlist) - 1, f"sdex_{aid}_{d}")
+                        model.Add(same_day_ex >= sum(vlist) - 1)
+                        penalties.append(same_day_ex * diff_soft_weight)
 
-    # 7. Iki ders ayni gune dusmesin
-    for (sa, sb) in pair_rules:
+    # 7. Iki ders ayni gune dusmesin (HARD ve HIGH/NORMAL/PREFERENCE)
+    for ri, (sa, sb) in enumerate(pair_rules):
         for cid in classes.keys():
             for d in range(D):
                 va = class_subj_day_vars[(cid, sa)].get(d, [])
                 vb = class_subj_day_vars[(cid, sb)].get(d, [])
                 if va and vb:
-                    ha = model.NewBoolVar(f"has_{cid}_{sa}_{d}")
-                    hb = model.NewBoolVar(f"has_{cid}_{sb}_{d}")
-                    model.Add(sum(va) >= 1).OnlyEnforceIf(ha)
-                    model.Add(sum(va) == 0).OnlyEnforceIf(ha.Not())
-                    model.Add(sum(vb) >= 1).OnlyEnforceIf(hb)
-                    model.Add(sum(vb) == 0).OnlyEnforceIf(hb.Not())
-                    model.Add(ha + hb <= 1)
+                    ha = va[0] if len(va) == 1 else model.NewBoolVar(f"has_{ri}_{cid}_{sa}_{d}")
+                    if len(va) > 1:
+                        for v in va:
+                            model.Add(ha >= v)
+                    for v in vb:
+                        model.Add(ha + v <= 1)
 
-    # 8. Ogretmen gunluk maks ders (dmax) ve ardisik maks ders (cmax)
-    for tid, t in teachers.items():
-        dmax = int(t.get("dmax") or P)
-        cmax = int(t.get("cmax") or 0)
-        for d in range(D):
-            day_occ = []
-            for p in range(P):
-                vlist = teacher_slot_vars.get((tid, d, p), [])
-                if not vlist:
-                    day_occ.append(None)
-                elif len(vlist) == 1:
-                    day_occ.append(vlist[0])
-                else:
-                    s_var = model.NewBoolVar(f"tocc_{tid}_{d}_{p}")
-                    model.Add(s_var == sum(vlist))
-                    day_occ.append(s_var)
-            active_occ = [v for v in day_occ if v is not None]
-            if active_occ and dmax < P:
-                model.Add(sum(active_occ) <= dmax)
-            if cmax > 0 and cmax < P:
-                for p in range(P - cmax):
-                    win = [day_occ[p + k] for k in range(cmax + 1) if day_occ[p + k] is not None]
-                    if len(win) > cmax:
-                        model.Add(sum(win) <= cmax)
-
-    # 9. Sinif gunluk maks ders (dmax)
-    for cid, cls in classes.items():
-        dmax = int(cls.get("dmax") or P)
-        if dmax < P:
+    for ri, (sa, sb, w) in enumerate(pair_soft_rules):
+        for cid in classes.keys():
             for d in range(D):
-                day_vars = []
-                for p in range(P):
-                    day_vars.extend(class_slot_vars.get((cid, None, d, p), []))
-                if day_vars:
-                    model.Add(sum(day_vars) <= dmax)
+                va = class_subj_day_vars[(cid, sa)].get(d, [])
+                vb = class_subj_day_vars[(cid, sb)].get(d, [])
+                if va and vb:
+                    ha = va[0] if len(va) == 1 else model.NewBoolVar(f"shasA_{ri}_{cid}_{d}")
+                    if len(va) > 1:
+                        for v in va:
+                            model.Add(ha >= v)
+                    hb = vb[0] if len(vb) == 1 else model.NewBoolVar(f"shasB_{ri}_{cid}_{d}")
+                    if len(vb) > 1:
+                        for v in vb:
+                            model.Add(hb >= v)
+                    both_ab = model.NewBoolVar(f"sboth_{ri}_{cid}_{d}")
+                    model.Add(both_ab >= ha + hb - 1)
+                    penalties.append(both_ab * w)
 
-    # 10. Esnek Amac Fonksiyonu (Ogretmen bosluklari + tercihen bos saatler + tercih edilmeyen gunler)
-    penalties = []
-    gap_weight = 10 if options.get("objectivePriority", "gaps") == "gaps" else 3
+    # 8-10. Ogretmen/Sinif gunluk limitleri, O(P) pencere zarfi, yuk dengesi, nobet gunu ve bos gun optimizasyonu
+    prio = str(options.get("objectivePriority") or "gaps_max")
+    if prio == "gaps_max":
+        gap_weight = 520 if improve_mode else 400
+        multi_gap_weight = 180 if improve_mode else 120
+        free_day_weight = 280 if improve_mode else 220
+        class_gap_weight = 180 if improve_mode else 140
+        bal_weight = 24 if improve_mode else 8
+    elif prio == "gaps":
+        gap_weight = 160 if improve_mode else 90
+        multi_gap_weight = 50 if improve_mode else 25
+        free_day_weight = 300 if improve_mode else 250
+        class_gap_weight = 150 if improve_mode else 110
+        bal_weight = 28 if improve_mode else 12
+    else:
+        gap_weight = 60 if improve_mode else 25
+        multi_gap_weight = 15 if improve_mode else 5
+        free_day_weight = 300 if improve_mode else 250
+        class_gap_weight = 150 if improve_mode else 110
+        bal_weight = 75 if improve_mode else 55
+
+    auto_free_open = bool(options.get("autoFreeDayForOpenTeachers"))
+
+    teacher_min_days = defaultdict(int)
+    if diff_day_active:
+        t_assign_cnt = defaultdict(lambda: defaultdict(int))
+        for b in blocks:
+            if b.get("allowMultipleSameDay"):
+                continue
+            aid = b["assignmentId"]
+            for tb in [t for t in ([b.get("teacherId")] + list(b.get("coTeacherIds", []))) if t]:
+                t_assign_cnt[tb][aid] += 1
+        for tb, amap in t_assign_cnt.items():
+            mx = max(amap.values()) if amap else 0
+            teacher_min_days[tb] = min(D, mx)
 
     for tid, t in teachers.items():
         pref_free = set(t.get("preferredFreeSlots", []))
         avoid_days = set(int(x) for x in t.get("avoidDays", []))
+        t_closed = set(t.get("closedSlots", []))
+        dmin = int(t.get("dmin") or 0)
+        dmax = int(t.get("dmax") or P)
+        cmax = int(t.get("cmax") or 0)
+        closed_days_cnt = sum(1 for d in range(D) if all(f"{d}-{p}" in t_closed for p in range(P)))
+        assigned_h = teacher_assigned_hours.get(tid, 0)
+        min_req_days = teacher_min_days.get(tid, 1 if assigned_h > 0 else 0)
+
+        want_free = max(0, min(D - 1, int(t.get("wantFreeDays") or 0)))
+        eff_dmax = max(1, min(P, dmax))
+        min_days_cap = ((assigned_h + eff_dmax - 1) // eff_dmax) if assigned_h > 0 else 0
+        min_needed_days = max(min_days_cap, min_req_days, 1 if assigned_h > 0 else 0)
+        can_optimize_days = assigned_h > 0 and D > 1 and min_needed_days < D
+        if want_free == 0 and closed_days_cnt == 0 and auto_free_open and can_optimize_days:
+            want_free = 1
+        compact_days = bool(t.get("compactDays")) or improve_mode
+
+        open_days_cnt = max(1, D - closed_days_cnt)
+        if auto_free_open and can_optimize_days:
+            exp_days = max(1, min(open_days_cnt, min_needed_days))
+        elif want_free > 0:
+            exp_days = max(1, min(open_days_cnt, D - want_free))
+        else:
+            exp_days = open_days_cnt
+        bal_ceil = max(1, (assigned_h + exp_days - 1) // exp_days) if assigned_h > 0 else P
+
+        working_day_vars = []
+        wday_by_d = {}
+        week_gaps = []
+
         for d in range(D):
             occ_p = []
             for p in range(P):
@@ -361,43 +2053,159 @@ def solve_instance(data):
                 occ_p.append(s_var)
 
                 if f"{d}-{p}" in pref_free:
-                    penalties.append(s_var * 20)
+                    penalties.append(s_var * (30 if improve_mode else 20))
                 if d in avoid_days:
-                    penalties.append(s_var * 8)
+                    penalties.append(s_var * (14 if improve_mode else 8))
+                if improve_mode and p == P - 1 and P >= 6:
+                    penalties.append(s_var * 2)
 
-            # Gunluk pencere (bosluk) sayisi: p noktasinda ders yoksa ama oncesinde ve sonrasinda varsa gap=1
-            non_empty = [i for i, v in enumerate(occ_p) if v is not None]
-            if len(non_empty) >= 2:
-                for p in range(non_empty[0] + 1, non_empty[-1]):
-                    before = [occ_p[q] for q in range(p) if occ_p[q] is not None]
-                    after = [occ_p[q] for q in range(p + 1, P) if occ_p[q] is not None]
-                    if not before or not after:
-                        continue
-                    has_before = model.NewBoolVar(f"hb_{tid}_{d}_{p}")
-                    has_after = model.NewBoolVar(f"ha_{tid}_{d}_{p}")
-                    model.AddMaxEquality(has_before, before)
-                    model.AddMaxEquality(has_after, after)
-                    is_gap = model.NewBoolVar(f"gap_{tid}_{d}_{p}")
-                    if occ_p[p] is None:
-                        model.Add(is_gap >= has_before + has_after - 1)
-                    else:
-                        model.Add(is_gap >= has_before + has_after - occ_p[p] - 1)
-                    penalties.append(is_gap * gap_weight)
+            active_day = [v for v in occ_p if v is not None]
+            if active_day and dmax < P:
+                model.Add(sum(active_day) <= dmax)
+            if cmax > 0 and cmax < P:
+                for p in range(P - cmax):
+                    win = [occ_p[p + k] for k in range(cmax + 1) if occ_p[p + k] is not None]
+                    if len(win) > cmax:
+                        model.Add(sum(win) <= cmax)
+
+            wday, day_gaps = _build_day_envelope(model, f"t_{tid}_{d}", occ_p)
+            if wday is not None:
+                working_day_vars.append(wday)
+                wday_by_d[d] = wday
+                if compact_days:
+                    penalties.append(wday * (6 if improve_mode else 2))
+
+                # Gunluk minimum ders (dmin) veya tek saatlik yalniz gun onleme
+                if dmin > 0:
+                    req_dmin = min(P, dmin)
+                    udmin = model.NewIntVar(0, req_dmin, f"udmin_{tid}_{d}")
+                    model.Add(udmin >= req_dmin * wday - sum(active_day))
+                    penalties.append(udmin * (95 if improve_mode else 75))
+                elif assigned_h >= 8 and len(active_day) >= 2:
+                    shr = model.NewIntVar(0, 2, f"shr_{tid}_{d}")
+                    model.Add(shr >= 2 * wday - sum(active_day))
+                    penalties.append(shr * (35 if improve_mode else 18))
+
+                # Gunluk ders yuku dengesi
+                if assigned_h >= 4 and bal_weight > 0 and len(active_day) > bal_ceil:
+                    obal = model.NewIntVar(0, P, f"obal_{tid}_{d}")
+                    model.Add(obal >= sum(active_day) - bal_ceil)
+                    penalties.append(obal * bal_weight)
+
+            for gvar in day_gaps:
+                penalties.append(gvar * gap_weight)
+                week_gaps.append(gvar)
+
+            if multi_gap_weight > 0 and len(day_gaps) >= 2:
+                extra_gaps = model.NewIntVar(0, len(day_gaps), f"egap_{tid}_{d}")
+                model.Add(extra_gaps >= sum(day_gaps) - 1)
+                penalties.append(extra_gaps * multi_gap_weight)
+
+            if day_gaps and t.get("maxDailyGaps") is not None:
+                dglim = max(0, int(t["maxDailyGaps"]))
+                ex_dg = model.NewIntVar(0, len(day_gaps), f"exdg_{tid}_{d}")
+                model.Add(ex_dg >= sum(day_gaps) - dglim)
+                penalties.append(ex_dg * 160)
+
+        if week_gaps and t.get("maxWeeklyGaps") is not None:
+            wglim = max(0, int(t["maxWeeklyGaps"]))
+            ex_wg = model.NewIntVar(0, len(week_gaps), f"exwg_{tid}")
+            model.Add(ex_wg >= sum(week_gaps) - wglim)
+            penalties.append(ex_wg * 160)
+
+        # Nobet gunu bos kalmasin tercihi (bos gun secilirken nobetsiz gunu tercih eder)
+        duty_day = t.get("dutyDay")
+        if duty_day is not None and assigned_h > 0 and (want_free > 0 or auto_free_open or improve_mode):
+            dd = int(duty_day)
+            if dd in wday_by_d:
+                empty_duty = model.NewBoolVar(f"eduty_{tid}")
+                model.Add(empty_duty + wday_by_d[dd] >= 1)
+                penalties.append(empty_duty * (45 if improve_mode else 35))
+
+        if want_free > 0 and working_day_vars and D > 1:
+            target_max_days = max(1, D - want_free)
+            excess_days = model.NewIntVar(0, D, f"exday_{tid}")
+            model.Add(excess_days >= sum(working_day_vars) - target_max_days)
+            penalties.append(excess_days * free_day_weight)
+        if (auto_free_open or improve_mode) and can_optimize_days and working_day_vars:
+            max_free_weight = (180 if improve_mode else 140) if auto_free_open else 60
+            extra_work_days = model.NewIntVar(0, D, f"mxday_{tid}")
+            model.Add(extra_work_days >= sum(working_day_vars) - min_needed_days)
+            penalties.append(extra_work_days * max_free_weight)
+
+    # Sinif gunluk maks ders (dmax) ve gun ici bosluk cezasi
+    for cid, cls in classes.items():
+        dmax = int(cls.get("dmax") or P)
+        cls_gap_lim = cls.get("maxDailyGaps")
+        for d in range(D):
+            occ_c = []
+            for p in range(P):
+                vlist = class_slot_vars.get((cid, None, d, p), [])
+                if not vlist:
+                    occ_c.append(None)
+                elif len(vlist) == 1:
+                    occ_c.append(vlist[0])
+                else:
+                    s_var = model.NewBoolVar(f"co_{cid}_{d}_{p}")
+                    model.Add(s_var == sum(vlist))
+                    occ_c.append(s_var)
+            active_c = [v for v in occ_c if v is not None]
+            if active_c and dmax < P:
+                model.Add(sum(active_c) <= dmax)
+            if improve_mode and P >= 6 and occ_c[P - 1] is not None:
+                penalties.append(occ_c[P - 1] * 2)
+
+            _, c_gaps = _build_day_envelope(model, f"c_{cid}_{d}", occ_c)
+            for gvar in c_gaps:
+                penalties.append(gvar * class_gap_weight)
+            if c_gaps and cls_gap_lim is not None:
+                cgl = max(0, int(cls_gap_lim))
+                if cgl > 0:
+                    ex_cg = model.NewIntVar(0, len(c_gaps), f"excg_{cid}_{d}")
+                    model.Add(ex_cg >= sum(c_gaps) - cgl)
+                    penalties.append(ex_cg * 140)
 
     if penalties:
         model.Minimize(sum(penalties))
 
-    # 11. Cozucu yapilandirmasi
-    solver = cp_model.CpSolver()
-    time_limit = float(options.get("timeLimitSeconds") or 120)
-    if time_limit > 0:
-        solver.parameters.max_time_in_seconds = time_limit
-    num_workers = int(options.get("numWorkers") or 0)
-    solver.parameters.num_search_workers = num_workers if num_workers > 0 else max(1, min(8, os.cpu_count() or 2))
-    solver.parameters.random_seed = int(options.get("seed") or 42)
+    # 11. Cozucu yapilandirmasi (cok cekirdekli LNS + simetri kirma + lineer kesiler)
+    has_pat_cands = bool(data.get("patternCandidates"))
+    spent_sec = max(0.0, time.time() - t0)
+    rem_total = max(1.5, time_limit - spent_sec) if time_limit > 0 else 0.0
+    primary_limit = rem_total
+    if has_pat_cands and rem_total >= 6.0:
+        primary_limit = max(3.0, rem_total * 0.72)
 
-    callback = SolutionStreamer(x_vars, room_vars, blocks, t0)
-    status_code = solver.Solve(model, callback)
+    solver = cp_model.CpSolver()
+    if primary_limit > 0:
+        solver.parameters.max_time_in_seconds = primary_limit
+    solver.parameters.num_search_workers = resolved_workers
+    solver.parameters.random_seed = int(options.get("seed") or 42)
+    solver.parameters.symmetry_level = 2
+    solver.parameters.linearization_level = 1
+
+    callback = SolutionStreamer(
+        x_vars,
+        room_vars,
+        blocks,
+        t0,
+        stop_when_complete=bool(options.get("stopWhenComplete")),
+        grace_seconds=float(options.get("autoStopGraceSeconds") or 1.2),
+        auto_improve_stop=auto_improve_stop,
+        stagnation_seconds=float(options.get("improveStagnationSeconds") or 6.5)
+    )
+    try:
+        status_code = solver.Solve(model, callback)
+    finally:
+        callback.cancel_timer()
+
+    # Eger birincil blok oruntuleri ile INFEASIBLE donduyse ve coklu blok adayi varsa otomatik dene!
+    if status_code == cp_model.INFEASIBLE and has_pat_cands:
+        rem_budget = max(2.0, (time_limit - (time.time() - t0)) if time_limit > 0 else 15.0)
+        alt_res = solve_with_pattern_choices(data, t0, rem_budget)
+        if alt_res is not None:
+            return alt_res
+
     elapsed_ms = int((time.time() - t0) * 1000)
 
     status_map = {
@@ -405,7 +2213,7 @@ def solve_instance(data):
         cp_model.FEASIBLE: "FEASIBLE",
         cp_model.INFEASIBLE: "INFEASIBLE",
         cp_model.MODEL_INVALID: "ERROR",
-        cp_model.UNKNOWN: "TIME_LIMIT" if (time_limit > 0 and elapsed_ms >= int(time_limit * 950)) else "UNKNOWN"
+        cp_model.UNKNOWN: "TIME_LIMIT" if (primary_limit > 0 and elapsed_ms >= int(primary_limit * 900)) else "UNKNOWN"
     }
     mapped_status = status_map.get(status_code, "UNKNOWN")
     raw_name = solver.StatusName(status_code)
@@ -420,7 +2228,8 @@ def solve_instance(data):
                         chosen_room = b.get("roomId")
                         if bi in room_vars:
                             for rid, rvar in room_vars[bi].items():
-                                if solver.Value(rvar) == 1:
+                                rval = rvar if isinstance(rvar, int) else solver.Value(rvar)
+                                if rval == 1:
                                     chosen_room = rid
                                     break
                         placements[b["blockId"]] = {"day": d, "period": p, "roomId": chosen_room}
@@ -429,7 +2238,7 @@ def solve_instance(data):
     obj_val = solver.ObjectiveValue() if status_code in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None
     best_bound = solver.BestObjectiveBound() if status_code in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None
 
-    return {
+    result = {
         "status": mapped_status,
         "rawStatus": raw_name,
         "elapsedMs": elapsed_ms,
@@ -445,20 +2254,39 @@ def solve_instance(data):
         "placements": placements
     }
 
+    if status_code == cp_model.INFEASIBLE and want_partial:
+        partial_limit = min(3.0, max(1.5, time_limit * 0.25 if time_limit > 0 else 2.5))
+        partial_pl, zc = solve_max_partial(data, partial_time_limit=partial_limit, seed_placements=seed_placements)
+        result["partialPlacements"] = partial_pl
+        result["infeasibleDiagnostics"] = build_infeasible_diagnostics(data, zc)
+        result["elapsedMs"] = int((time.time() - t0) * 1000)
+
+    return result
+
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] == "--version":
-        print(json.dumps({"engine": "ortools", "version": ortools.__version__, "python": sys.version.split()[0]}))
-        return
+    try:
+        if len(sys.argv) > 1 and sys.argv[1] == "--version":
+            print(json.dumps({"engine": "ortools", "version": ortools.__version__, "python": sys.version.split()[0]}, ensure_ascii=True))
+            return
 
-    raw = sys.stdin.read()
-    if not raw.strip():
-        emit("FINAL_RESULT", {"status": "ERROR", "rawStatus": "EMPTY_INPUT", "message": "Bos girdi", "placements": {}})
+        raw = sys.stdin.read()
+        if not raw.strip():
+            emit("FINAL_RESULT", {"status": "ERROR", "rawStatus": "EMPTY_INPUT", "message": "Bos girdi", "placements": {}})
+            sys.exit(1)
+
+        data = json.loads(raw)
+        result = solve_instance(data)
+        emit("FINAL_RESULT", result)
+    except Exception as exc:
+        emit("FINAL_RESULT", {
+            "status": "ERROR",
+            "rawStatus": "PYTHON_EXCEPTION",
+            "message": f"{type(exc).__name__}: {exc}",
+            "traceback": traceback.format_exc()[-1000:],
+            "placements": {}
+        })
         sys.exit(1)
-
-    data = json.loads(raw)
-    result = solve_instance(data)
-    emit("FINAL_RESULT", result)
 
 
 if __name__ == "__main__":

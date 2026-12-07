@@ -1,5 +1,20 @@
 # DersMatrix Ultimate (by EvrakPlus) — Değişiklik Geçmişi (CHANGELOG)
 
+## [2.9.3] - 2026-12-07
+
+### Google OR-Tools CP-SAT Maksimum Optimizasyon, Anlık Blok Sayacı & Derin İyileştirme (`İyileştir`)
+- **Dağıtım Sırasında Anlık Yerleşen / Yerleşmeyen Blok Sayacı (`0 / 387 → 387 / 387`)**:
+  - `Dağıtım ve Program` ekranında dağıtım başladığı anda `Yerleşen blok` (`0 / N → ... → N / N`) ve `Yerleşmeyen` (`N → ... → 0`) göstergeleriyle ilerleme çubuğu gerçek zamanlı (`PROGRESS_PLACEMENT` akışı ve monoton sayaç korumasıyla) anlık güncellenir.
+- **Maksimum Güçlü `İyileştir` (`SolverMode.IMPROVE` + 16 Çekirdekli OR-Tools LNS + Timefold Cilası)**:
+  - Mevcut geçerli programı **asla kötüleştirmeyen** taban kalite koruması (`isBaseline`), 16 iş parçacıklı OR-Tools CP-SAT LNS + Timefold metaheuristik ikinci fazı, optimal kanıt veya durgunlukta otomatik erken bitirme (`autoImproveStop`) ve tarayıcı yedeğinde Tavlama Benzetimi (`Simulated Annealing`) eklendi.
+  - İyileştirme tamamlandığında kalite puanı, öğretmen pencere (boşluk) sayısı ve toplam boş gün sayısındaki öncesi → sonrası kazanımlar anlık raporlanır.
+- **OR-Tools CP-SAT ↔ DersMatrix Tam Kısıt ve Model Uyumu**:
+  - 4 seviyeli esnek/zorunlu kurallar (`HARD`, `HIGH`, `NORMAL`, `PREFERENCE`), kampüs/bina geçiş süreleri (`transitionPeriods` + günlük/haftalık bina değişim limitleri), $O(P)$ doğrusal pencere zarfı (`_build_day_envelope`), otomatik çoklu blok örüntüsü seçimi (`candidatePatterns` → `chosenPatterns`), nöbet günü (`dutyDay`) boş gün koruması, tek saatlik gün önleme ve günlük yük dengesi eklendi.
+- **Öğretmen Boş Gün Hedefleri (1–4) & `Maksimum Boş Gün` Senkronizasyonu + Değişiklik Uyarısı Kapatma**:
+  - `Öğretmenler → Otomatik Boş Gün (1–4)` ile `Dağıtım ve Program → Maksimum boş gün` özellikleri tam paralel hale getirildi; `Değişiklik Algılandı` uyarısına manuel kapatma (`Kapat ✕`) ve yeni değişiklikte otomatik yeniden uyarma özelliği eklendi.
+- **Akıllı Mini Yama (`DersMatrix-Patch-2.9.3.zip`) Motor Betiği Senkronizasyonu**:
+  - Mini yama paketleri artık güncellenen Python/MiniZinc çözücü betiklerini (`solver_cpsat.py` vb.) de içerir ve eski sürümlerden mini yama ile geçişte otomatik disk senkronizasyonu yapar.
+
 ## [2.7.5] - 2026-11-28
 
 ### Temiz & Doğrudan PDF Yazdırma Sistemi
