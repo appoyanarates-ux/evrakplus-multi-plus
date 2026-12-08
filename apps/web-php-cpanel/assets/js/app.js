@@ -512,6 +512,7 @@
     pendingUiOnly = true;
     if (!S) return;
     const needHeavy = dirtyDataSave || !uiOnly;
+    if (needHeavy) { try { syncAltCfgOnly(); } catch (_) {} }
     if (needHeavy) {
       S.updatedAt = new Date().toISOString();
       S.revision = Number(S.revision || 1) + 1;
@@ -675,7 +676,7 @@
     $('#mX').addEventListener('click', () => { M.innerHTML = ''; });
   }
 
-  const APP_VER = (bridge && bridge.appVersion) || '2.9.5';
+  const APP_VER = (bridge && bridge.appVersion) || '2.9.6';
   let updateInfo = null;
   let updateProgress = null;
   const isMember = () => Boolean(authUser && (authUser.loggedIn || authUser.entitlementValid));
@@ -3231,6 +3232,42 @@
     }
   }
 
+  /* Alternatif sekmesine özgü (bağımsız) program girdileri:
+   * Öğretmenler ve Müsaitlik, Dersler ve Bloklar, Ders Görevlendirmeleri, Kural ve Kısıt Yönetimi.
+   * Okul, şube/sınıf, derslik gibi temel kadro verisi tüm alternatiflerde ortaktır. */
+  const ALT_CFG_KEYS = ['teachers', 'cards', 'rules', 'blk', 'blkMode', 'duty', 'custom', 'customClubs', 'rehSlot'];
+  const ALT_META_KEYS = ['lastSolvedHash', 'pendingChangeMenus', 'dismissedChangeHash'];
+  const ALT_EDIT_STEPS = ['teachers', 'subjects', 'assignments', 'constraints'];
+
+  function altCfgSnap() {
+    const cfg = {};
+    for (const k of ALT_CFG_KEYS) if (S[k] !== undefined) cfg[k] = JSON.parse(JSON.stringify(S[k]));
+    return cfg;
+  }
+  function altMetaSnap() {
+    const meta = {};
+    for (const k of ALT_META_KEYS) if (S[k] !== undefined) meta[k] = JSON.parse(JSON.stringify(S[k]));
+    return meta;
+  }
+  function altCfgApply(cfg, meta) {
+    if (cfg) for (const k of ALT_CFG_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(cfg, k)) S[k] = JSON.parse(JSON.stringify(cfg[k]));
+      else delete S[k];
+    }
+    if (meta) for (const k of ALT_META_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(meta, k)) S[k] = JSON.parse(JSON.stringify(meta[k]));
+      else delete S[k];
+    }
+  }
+  /* Yalnızca girdi (cfg) senkronu: kayıt sırasında ucuz çalışır, aktif sekmenin verisini sekmeye yazar */
+  function syncAltCfgOnly() {
+    if (!S || !Array.isArray(S.altPlans) || !S.altPlans.length) return;
+    const cur = S.altPlans.find(p => p.id === (S.ui.altTabId || S.activeAltId));
+    if (!cur) return;
+    cur.cfg = altCfgSnap();
+    cur.meta = altMetaSnap();
+  }
+
   function ensureAltTabsInitialized() {
     S.altPlans = Array.isArray(S.altPlans) ? S.altPlans : [];
     if (!S.altPlans.length) {
@@ -3242,7 +3279,9 @@
         place: JSON.parse(JSON.stringify(S.place || {})),
         last: S.last ? JSON.parse(JSON.stringify(S.last)) : null,
         stats: snapScheduleMetrics(S.place),
-        qualityScore: S.last && S.last.qualityScore != null ? S.last.qualityScore : null
+        qualityScore: S.last && S.last.qualityScore != null ? S.last.qualityScore : null,
+        cfg: altCfgSnap(),
+        meta: altMetaSnap()
       });
       S.activeAltId = mainId;
       S.ui.altTabId = mainId;
@@ -3253,6 +3292,10 @@
     if (!S.ui.altTabId || !S.altPlans.some(p => p.id === S.ui.altTabId)) {
       S.ui.altTabId = S.activeAltId;
     }
+    // Eski sürümden gelen sekmeler: mevcut girdileri kendi bağımsız kopyaları olarak al
+    for (const p of S.altPlans) {
+      if (!p.cfg) { p.cfg = altCfgSnap(); p.meta = altMetaSnap(); }
+    }
   }
 
   function syncActiveAltTabFromState() {
@@ -3262,6 +3305,8 @@
     if (!cur) return;
     cur.place = JSON.parse(JSON.stringify(S.place || {}));
     cur.last = S.last ? JSON.parse(JSON.stringify(S.last)) : null;
+    cur.cfg = altCfgSnap();
+    cur.meta = altMetaSnap();
     cur.stats = snapScheduleMetrics(S.place);
     cur.qualityScore = S.last && S.last.qualityScore != null ? S.last.qualityScore : cur.qualityScore;
   }
@@ -3270,9 +3315,11 @@
     if (!S || !Array.isArray(S.altPlans)) return;
     const tgt = S.altPlans.find(p => p.id === targetId);
     if (!tgt) return;
+    altCfgApply(tgt.cfg, tgt.meta);
     S.place = JSON.parse(JSON.stringify(tgt.place || {}));
     S.last = tgt.last ? JSON.parse(JSON.stringify(tgt.last)) : null;
     S.ui.altTabId = tgt.id;
+    bumpDataRev();
   }
 
   function restoreMainAltBeforeLeaving() {
@@ -4299,7 +4346,12 @@
   function go(s) {
     closePop();
     if (s !== 'auto_schedule') {
-      restoreMainAltBeforeLeaving();
+      if (ALT_EDIT_STEPS.includes(s)) {
+        // Alternatife özgü düzenleme menüleri: seçili alternatifte kal, girdilerini sekmeye yaz
+        syncAltCfgOnly();
+      } else {
+        restoreMainAltBeforeLeaving();
+      }
     }
     if (s === 'rooms' || s === 'classes') { S.ui.stab = s; s = 'school'; }
     step = s;
@@ -4435,7 +4487,14 @@
       system: vSystem, help: vHelp
     };
     const prevScrolls = [...document.querySelectorAll('#view .scroll')].map(el => [el.scrollLeft, el.scrollTop]);
-    $('#view').innerHTML = (views[step] || vDagitim)();
+    let viewHtml = (views[step] || vDagitim)();
+    if (ALT_EDIT_STEPS.includes(step) && Array.isArray(S.altPlans) && S.altPlans.length > 1 && S.ui.altTabId && S.ui.altTabId !== S.activeAltId) {
+      const ap = S.altPlans.find(p => p.id === S.ui.altTabId);
+      if (ap) {
+        viewHtml = `<div class="msg info" style="margin-bottom:12px"><span class="ic">i</span><div><b>“${esc(ap.name)}” alternatifi üzerinde çalışıyorsunuz</b><div class="sug">Bu menüdeki değişiklikler yalnızca bu alternatife uygulanır; Ana Program etkilenmez. Bitince <b>Dağıtım ve Program</b> sayfasında bu alternatif için Baştan dağıt yapın.</div></div><div class="row" style="gap:6px"><button class="btn sm pri" data-step="auto_schedule">Dağıtıma Dön</button></div></div>` + viewHtml;
+      }
+    }
+    $('#view').innerHTML = viewHtml;
     const nextScrolls = document.querySelectorAll('#view .scroll');
     prevScrolls.forEach(([sl, st], idx) => {
       if (nextScrolls[idx]) { nextScrolls[idx].scrollLeft = sl; nextScrolls[idx].scrollTop = st; }
@@ -4534,12 +4593,14 @@
           place: JSON.parse(JSON.stringify(S.place || {})),
           last: S.last ? JSON.parse(JSON.stringify(S.last)) : null,
           stats: snapScheduleMetrics(S.place),
-          qualityScore: S.last && S.last.qualityScore != null ? S.last.qualityScore : null
+          qualityScore: S.last && S.last.qualityScore != null ? S.last.qualityScore : null,
+          cfg: altCfgSnap(),
+          meta: altMetaSnap()
         };
         S.altPlans.push(newTab);
         loadAltTabIntoState(altId);
         bumpDataRev(); save(); render();
-        toast(`"${newTab.name}" sekmesi açıldı. Mevcut Ana Programı bozmadan burada Baştan dağıt, İyileştir veya elle düzenleme yapabilirsiniz.`);
+        toast(`"${newTab.name}" sekmesi açıldı. Öğretmenler ve Müsaitlik, Dersler ve Bloklar, Ders Görevlendirmeleri ve Kural/Kısıt menülerinde yapacağınız değişiklikler yalnızca bu alternatife uygulanır; Ana Program bozulmaz.`, 9000);
       } break;
       case 'altSwitch': {
         ensureAltTabsInitialized();

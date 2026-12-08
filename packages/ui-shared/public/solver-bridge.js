@@ -75,7 +75,7 @@
     return {
       v: 3,
       schemaVersion: 3,
-      appVersion: '2.9.5',
+      appVersion: '2.9.6',
       id: uid(),
       revision: 1,
       updatedAt: new Date().toISOString(),
@@ -409,7 +409,7 @@
     const cleanUiState = sanitizeExportProject(S);
     return {
       schemaVersion: 3,
-      appVersion: '2.9.5',
+      appVersion: '2.9.6',
       id: S.id || uid(),
       revision: Number(S.revision || 1),
       updatedAt: new Date().toISOString(),
