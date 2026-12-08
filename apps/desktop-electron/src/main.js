@@ -4,14 +4,14 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Menu, screen, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, screen, session, shell } from 'electron';
 import { SqliteProjectStore } from './sqlite-store.js';
 import { resolveEmbeddedPaths } from './engine-paths.js';
 import { extractZipSafe } from './updater.js';
 import { computeAdaptiveWindowBounds } from './window-bounds.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const APP_VERSION = '2.9.4';
+export const APP_VERSION = '2.9.5';
 export const APP_NAME = 'DersMatrix Ultimate';
 
 async function loadMultiSolver() {
@@ -277,9 +277,29 @@ function canHotPatch() {
   }
 }
 
+/* Güncelleme ağ istekleri: Chromium ağ yığını (sistem proxy/antivirüs/sertifika uyumlu) + Node fetch yedeği + yeniden deneme */
+async function updFetch(url, options = {}) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const engines = [];
+    if (net && typeof net.fetch === 'function') engines.push((u, o) => net.fetch(u, { ...o, redirect: 'follow' }));
+    engines.push((u, o) => fetch(u, { ...o, redirect: 'follow' }));
+    for (const run of engines) {
+      try {
+        return await run(url, options);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+  }
+  const cause = lastErr && lastErr.cause ? (lastErr.cause.code || lastErr.cause.message) : '';
+  throw new Error(`İnternet bağlantısı kurulamadı${cause ? ` (${cause})` : ''}. Bağlantınızı/güvenlik duvarını kontrol edip tekrar deneyin.`);
+}
+
 async function checkLatestRelease() {
   try {
-    const res = await fetch(RELEASE_API_URL, {
+    const res = await updFetch(RELEASE_API_URL, {
       headers: {
         'Accept': 'application/vnd.github+json',
         'User-Agent': `DersMatrix-Ultimate/${APP_VERSION}`
@@ -329,7 +349,7 @@ async function checkLatestRelease() {
 
 async function downloadAndVerifyAsset({ url, destPath, assetName, sha256Url, totalHint = 0, label = 'Güncelleme indiriliyor' }) {
   notifyUpdater({ type: 'progress', percent: 1, message: `${label}…` });
-  const resp = await fetch(url, {
+  const resp = await updFetch(url, {
     headers: { 'User-Agent': `DersMatrix-Ultimate/${APP_VERSION}` }
   });
   if (!resp.ok || !resp.body) {
@@ -372,8 +392,8 @@ async function downloadAndVerifyAsset({ url, destPath, assetName, sha256Url, tot
   const actualSha = hash.digest('hex').toLowerCase();
   if (sha256Url && /^https:\/\//i.test(sha256Url)) {
     notifyUpdater({ type: 'verifying', percent: 99, message: 'SHA-256 bütünlük doğrulaması yapılıyor…' });
-    const sumResp = await fetch(sha256Url, { headers: { 'User-Agent': `DersMatrix-Ultimate/${APP_VERSION}` } });
-    if (sumResp.ok) {
+    const sumResp = await updFetch(sha256Url, { headers: { 'User-Agent': `DersMatrix-Ultimate/${APP_VERSION}` } }).catch(() => null);
+    if (sumResp && sumResp.ok) {
       const txt = await sumResp.text();
       const line = txt.split(/\r?\n/).find(l => l.trim().endsWith(assetName));
       if (line) {
