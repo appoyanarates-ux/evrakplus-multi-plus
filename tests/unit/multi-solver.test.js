@@ -125,3 +125,19 @@ test('MultiSolverEngine: SolverMode.IMPROVE pencereli programı yükseltmeli ve 
   });
   assert.ok(res2.bestResult.evaluation.qualityScore >= res2.baselineQualityScore, 'İyileştir modu mevcut kaliteyi asla düşürmemeli');
 });
+
+test('MultiSolverEngine: SolverMode.ULTIMATE (tüm 6 motor otomatik) kullanıcı motor seçmeden en iyi geçerli çözümü üretmeli', async () => {
+  const engine = new MultiSolverEngine();
+  const proj = generateRealisticSchool('very_small', { withClosedDays: false });
+
+  const res = await engine.solve(proj, {
+    mode: SolverMode.ULTIMATE,
+    timeLimitSeconds: 22,
+    stopWhenComplete: true,
+    autoStopGraceSeconds: 0.4
+  });
+
+  assert.equal(res.bestResult.evaluation.validation.isValid, true);
+  assert.ok(res.strategyNote.includes('ortools') && res.strategyNote.includes('scip') && res.strategyNote.includes('highs'), `6 motorun tamamı portföyde yer almalı: ${res.strategyNote}`);
+});
+

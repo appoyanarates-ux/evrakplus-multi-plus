@@ -27,8 +27,12 @@
     const a = String(c.pattern || '').split('+').map(x => parseInt(x, 10));
     return a.length > 0 && a.every(x => x > 0) && a.reduce((x, y) => x + y, 0) === +c.hours;
   }
+  const _autoDefCache = new Map();
   function autoDefault(h) {
-    h = +h || 1; const r = [];
+    h = +h || 1;
+    const hit = _autoDefCache.get(h);
+    if (hit) return hit.slice();
+    const r = [];
     let a = patFor(h).split('+').map(Number);
     r.push(a.join('+'));
     while (a.includes(2)) {
@@ -36,17 +40,24 @@
       a = [...a.slice(0, i), 1, 1, ...a.slice(i + 1)];
       r.push(a.join('+'));
     }
-    return r;
+    if (_autoDefCache.size < 64) _autoDefCache.set(h, r);
+    return r.slice();
   }
+  const _partCache = new Map();
   function partitions(h) {
-    h = +h || 1; const out = [];
+    h = +h || 1;
+    const hit = _partCache.get(h);
+    if (hit) return hit.slice();
+    const out = [];
     const rec = (rem, max, acc) => {
       if (!rem) { out.push(acc.join('+')); return; }
       for (let p = Math.min(max, rem); p >= 1; p--) { acc.push(p); rec(rem - p, p, acc); acc.pop(); }
     };
     rec(h, Math.min(3, h), []);
     const def = autoDefault(h);
-    return [...def, ...out.filter(p => !def.includes(p)).sort((a, b) => a.split('+').length - b.split('+').length || Math.max(...a.split('+').map(Number)) - Math.max(...b.split('+').map(Number)))];
+    const res = [...def, ...out.filter(p => !def.includes(p)).sort((a, b) => a.split('+').length - b.split('+').length || Math.max(...a.split('+').map(Number)) - Math.max(...b.split('+').map(Number)))];
+    if (_partCache.size < 64) _partCache.set(h, res);
+    return res.slice();
   }
   const minPats = h => Math.min(2, partitions(h).length);
   function ensure2(pats, h) {
@@ -64,7 +75,7 @@
     return {
       v: 3,
       schemaVersion: 3,
-      appVersion: '2.9.3',
+      appVersion: '2.9.4',
       id: uid(),
       revision: 1,
       updatedAt: new Date().toISOString(),
@@ -398,7 +409,7 @@
     const cleanUiState = sanitizeExportProject(S);
     return {
       schemaVersion: 3,
-      appVersion: '2.9.3',
+      appVersion: '2.9.4',
       id: S.id || uid(),
       revision: Number(S.revision || 1),
       updatedAt: new Date().toISOString(),
@@ -442,26 +453,32 @@
       },
       buildings: (S.buildings || []).map(b => ({ id: b.id, name: b.name, code: b.code || '', transitionPeriods: b.transitionPeriods || {} })),
       rooms: (S.rooms || []).map(r => ({ id: r.id, name: r.name, type: r.type || 'classroom', buildingId: r.buildingId || null, capacity: Number(r.capacity || 30), closed: r.closed || [] })),
-      teachers: (S.teachers || []).map(t => {
-        const exempt = typeof EP.isDutyExempt === 'function' ? EP.isDutyExempt(S, t) : Boolean(t.dutyExempt);
-        const dObj = (!exempt && typeof EP.dutyOf === 'function') ? EP.dutyOf(t) : null;
-        const ddRaw = dObj ? dObj.d : (t.dutyD != null && t.dutyD !== '' ? Number(t.dutyD) : (t.dutyDay != null && t.dutyDay !== '' ? Number(t.dutyDay) : -1));
-        const dutyDay = (!exempt && Number.isInteger(ddRaw) && ddRaw >= 0 && ddRaw < D) ? ddRaw : null;
-        return {
-          id: t.id, name: t.name, short: t.short || '', branch: t.branch || 'Diğer',
-          dmin: Number(t.dmin || 0), dmax: Math.max(1, Math.min(P, Number(t.dmax || P))),
-          wmin: Number(t.wmin || 0), wmax: Number(t.wmax || D * P), cmax: Number(t.cmax || 0),
-          maxDailyGaps: t.maxDailyGaps ?? null,
-          maxWeeklyGaps: t.maxWeeklyGaps ?? null,
-          maxDailyBuildingChanges: t.maxDailyBuildingChanges ?? null,
-          maxWeeklyBuildingChanges: t.maxWeeklyBuildingChanges ?? null,
-          avoidDays: t.avoidDays || [],
-          dutyDay,
-          wantFreeDays: Math.max(0, Math.min(D - 1, Number(t.wantFreeDays || 0))),
-          compactDays: Boolean(t.compactDays),
-          av: t.av || {}, extra: t.extra || []
-        };
-      }),
+      teachers: (() => {
+        const v3FreeCtx = buildFreeDayContext(S);
+        return (S.teachers || []).map(t => {
+          const exempt = typeof EP.isDutyExempt === 'function' ? EP.isDutyExempt(S, t) : Boolean(t.dutyExempt);
+          const dObj = (!exempt && typeof EP.dutyOf === 'function') ? EP.dutyOf(t) : null;
+          const ddRaw = dObj ? dObj.d : (t.dutyD != null && t.dutyD !== '' ? Number(t.dutyD) : (t.dutyDay != null && t.dutyDay !== '' ? Number(t.dutyDay) : -1));
+          const dutyDay = (!exempt && Number.isInteger(ddRaw) && ddRaw >= 0 && ddRaw < D) ? ddRaw : null;
+          const rawWant = Math.max(0, Math.min(D - 1, Number(t.wantFreeDays || 0)));
+          const mf = rawWant > 0 ? teacherMaxFreeDays(S, t, v3FreeCtx) : null;
+          const safeWant = rawWant > 0 && mf ? (mf.fitsCurrent ? Math.min(rawWant, mf.maxTotalFree) : 0) : rawWant;
+          return {
+            id: t.id, name: t.name, short: t.short || '', branch: t.branch || 'Diğer',
+            dmin: Number(t.dmin || 0), dmax: Math.max(1, Math.min(P, Number(t.dmax || P))),
+            wmin: Number(t.wmin || 0), wmax: Number(t.wmax || D * P), cmax: Number(t.cmax || 0),
+            maxDailyGaps: t.maxDailyGaps ?? null,
+            maxWeeklyGaps: t.maxWeeklyGaps ?? null,
+            maxDailyBuildingChanges: t.maxDailyBuildingChanges ?? null,
+            maxWeeklyBuildingChanges: t.maxWeeklyBuildingChanges ?? null,
+            avoidDays: t.avoidDays || [],
+            dutyDay,
+            wantFreeDays: safeWant,
+            compactDays: Boolean(t.compactDays),
+            av: t.av || {}, extra: t.extra || []
+          };
+        });
+      })(),
       classes: (S.classes || []).map(c => ({
         id: c.id, name: c.name, grade: c.grade != null && c.grade !== '' ? Number(c.grade) : 5, shift: c.shift || 'full',
         studentCount: Number(c.studentCount || 30), homeRoomId: c.homeRoomId || null,
@@ -760,9 +777,18 @@
   /* ---------- Öğretmen Atama, TTKB 9 Sayılı Karar, Branş Dışı & Sınıf Başına Sınır ---------- */
   const SCOPE = { dis: 'branş dışı', brans: 'branş / TTKB aylık karşılığı', all: 'branş ve branş dışı (toplam)' };
   const inScope = (scope, m) => (scope === 'all' ? true : scope === 'dis' ? (m === 'ek' || m === 'dis' || m === 'ttkb_cert') : (m === 'brans' || m === 'ttkb'));
+  const _ttkbCheckCache = new Map();
   function ttkbInfoFor(S, t, subjKey) {
     if (!t || !subjKey || typeof EP.ttkbCheckCourse !== 'function') return { eligible: false, kind: 'outside', reason: '', suggestedAreas: [] };
-    return EP.ttkbCheckCourse(t.branch || '', SN(S, subjKey), SB(S, subjKey));
+    const br = t.branch || '', cNameStr = SN(S, subjKey), cBrStr = SB(S, subjKey);
+    const ck = `${br}\u0001${cNameStr}\u0001${cBrStr}`;
+    let hit = _ttkbCheckCache.get(ck);
+    if (!hit) {
+      hit = EP.ttkbCheckCourse(br, cNameStr, cBrStr);
+      if (_ttkbCheckCache.size > 4096) _ttkbCheckCache.clear();
+      _ttkbCheckCache.set(ck, hit);
+    }
+    return hit;
   }
   function modeFor(S, t, card) {
     const br = SB(S, card.subj);
@@ -2192,8 +2218,34 @@
     return out;
   }
 
-  function teacherMinDistinctDays(S, t) {
-    if (!t || !(S.rules || []).some(r => r.type === 'diff' && r.on)) return 1;
+  function buildFreeDayContext(S) {
+    const D = +S.school.D || 5;
+    const diffOn = (S.rules || []).some(r => r.type === 'diff' && r.on);
+    const loadsMap = loads(S);
+    const minDaysMap = new Map();
+    if (diffOn) {
+      for (const cd of (S.cards || [])) {
+        if (!cd.teacherId && !cd.coTeacherId) continue;
+        const n = Math.min(...effPats(S, cd).map(p => p.split('+').length));
+        if (n <= D && n > 1) {
+          if (cd.teacherId && n > (minDaysMap.get(cd.teacherId) || 1)) minDaysMap.set(cd.teacherId, n);
+          if (cd.coTeacherId && n > (minDaysMap.get(cd.coTeacherId) || 1)) minDaysMap.set(cd.coTeacherId, n);
+        }
+      }
+    }
+    const openMap = new Map();
+    const closedDaysMap = new Map();
+    for (const t of (S.teachers || [])) {
+      openMap.set(t.id, openOf(S, t));
+      closedDaysMap.set(t.id, teacherClosedDays(S, t));
+    }
+    return { loadsMap, minDaysMap, openMap, closedDaysMap };
+  }
+
+  function teacherMinDistinctDays(S, t, ctx) {
+    if (!t) return 1;
+    if (ctx && ctx.minDaysMap) return ctx.minDaysMap.get(t.id) || 1;
+    if (!(S.rules || []).some(r => r.type === 'diff' && r.on)) return 1;
     const D = +S.school.D || 5;
     let need = 1;
     for (const cd of (S.cards || [])) {
@@ -2204,14 +2256,14 @@
     return need;
   }
 
-  function canTeacherHaveFreeDay(S, t, extraDays = 1) {
+  function canTeacherHaveFreeDay(S, t, extraDays = 1, ctx) {
     const D = +S.school.D || 5, P = +S.school.P || 7;
     const extra = Math.max(1, Number(extraDays) || 1);
-    const closedDays = teacherClosedDays(S, t);
+    const closedDays = (ctx && ctx.closedDaysMap && ctx.closedDaysMap.get(t.id)) || teacherClosedDays(S, t);
     const openDays = D - closedDays.length;
-    const load = loads(S)[t.id] || 0;
+    const load = (ctx && ctx.loadsMap ? ctx.loadsMap[t.id] : loads(S)[t.id]) || 0;
     const dmax = Math.max(1, Math.min(P, +t.dmax || P));
-    const minDays = teacherMinDistinctDays(S, t);
+    const minDays = teacherMinDistinctDays(S, t, ctx);
     const maxFreeByDiff = Math.max(0, openDays - minDays);
 
     if (openDays - extra < 1) {
@@ -2240,7 +2292,7 @@
     }
 
     // Kapatılacak extra gün sonrası kalan kapasite kontrolü (en az açık olan günleri kapatarak en iyi durum)
-    const op = openOf(S, t);
+    const op = (ctx && ctx.openMap && ctx.openMap.get(t.id)) || openOf(S, t);
     const openDayCaps = [];
     for (let d = 0; d < D; d++) {
       if (!closedDays.includes(d)) openDayCaps.push(op.per[d]);
@@ -2268,11 +2320,12 @@
     return { ok: true, load, closedDays, openDays, maxFreePossible, reason: '' };
   }
 
-  function teacherMaxFreeDays(S, t) {
+  function teacherMaxFreeDays(S, t, ctx) {
     const D = Math.max(1, +S.school.D || 5);
-    const cap0 = canTeacherHaveFreeDay(S, t, 1);
+    const cap0 = canTeacherHaveFreeDay(S, t, 1, ctx);
     const closedCount = cap0.closedDays.length;
-    const opTot = openOf(S, t).tot;
+    const opObj = (ctx && ctx.openMap && ctx.openMap.get(t.id)) || openOf(S, t);
+    const opTot = opObj.tot;
     if (cap0.load > opTot) {
       return { closedCount, maxExtraFree: 0, maxTotalFree: closedCount, fitsCurrent: false, cap: cap0 };
     }
@@ -2282,15 +2335,30 @@
     return { closedCount, maxExtraFree, maxTotalFree, fitsCurrent: true, cap: cap0 };
   }
 
-  function pickBestFreeDayForTeacher(S, t, options = {}) {
+  function reconcileTeacherFreeDayTarget(S, t, ctx) {
+    if (!S || !t) return { clamped: false, fitsCurrent: true, prev: 0, next: 0, mf: null };
+    const mf = teacherMaxFreeDays(S, t, ctx);
+    const prev = Math.max(0, Number(t.wantFreeDays || 0));
+    if (!mf.fitsCurrent) {
+      if (prev > 0) t.wantFreeDays = 0;
+      return { clamped: prev > 0, fitsCurrent: false, prev, next: 0, mf };
+    }
+    if (prev > mf.maxTotalFree) {
+      t.wantFreeDays = mf.maxTotalFree;
+      return { clamped: true, fitsCurrent: true, prev, next: mf.maxTotalFree, mf };
+    }
+    return { clamped: false, fitsCurrent: true, prev, next: prev, mf };
+  }
+
+  function pickBestFreeDayForTeacher(S, t, options = {}, ctx) {
     const GUN = (EP && EP.GUN) || ['Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi'];
     const D = +S.school.D || 5, P = +S.school.P || 7;
-    const capCheck = canTeacherHaveFreeDay(S, t, 1);
+    const capCheck = canTeacherHaveFreeDay(S, t, 1, ctx);
     if (!capCheck.ok) {
       return { ok: false, day: -1, dayName: '', reason: capCheck.reason, scores: [] };
     }
 
-    const op = openOf(S, t);
+    const op = (ctx && ctx.openMap && ctx.openMap.get(t.id)) || openOf(S, t);
     const load = capCheck.load;
     const av = (t && t.av) || {};
     const dutyDay = (typeof EP.dutyOf === 'function') ? EP.dutyOf(t).d : (t.dutyD !== '' && t.dutyD != null ? +t.dutyD : -1);
@@ -2386,7 +2454,8 @@
 
   function assignFreeDaysToOpenTeachers(S, mode = 'solver') {
     const GUN = (EP && EP.GUN) || ['Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi'];
-    const L = loads(S);
+    const fCtx = buildFreeDayContext(S);
+    const L = fCtx.loadsMap;
     const updated = [];
     const skipped = [];
     const closedByDay = {};
@@ -2403,13 +2472,13 @@
     }
 
     const openTeachers = (S.teachers || [])
-      .filter(t => teacherClosedDays(S, t).length === 0)
+      .filter(t => (fCtx.closedDaysMap.get(t.id) || []).length === 0)
       .sort((a, b) => (L[b.id] || 0) - (L[a.id] || 0) || String(a.branch || '').localeCompare(String(b.branch || ''), 'tr'));
 
     if (mode === 'solver_max') {
       const D = Math.max(1, +S.school.D || 5);
       for (const t of (S.teachers || [])) {
-        const mf = teacherMaxFreeDays(S, t);
+        const mf = teacherMaxFreeDays(S, t, fCtx);
         if (mf.fitsCurrent && mf.maxTotalFree > 0 && mf.maxExtraFree > 0) {
           t.wantFreeDays = Math.min(4, D - 1, mf.maxTotalFree);
           updated.push({ teacherId: t.id, name: t.name, mode: 'solver_max', wantFreeDays: t.wantFreeDays });
@@ -2422,7 +2491,7 @@
 
     for (const t of openTeachers) {
       if (mode === 'solver') {
-        const chk = canTeacherHaveFreeDay(S, t, 1);
+        const chk = canTeacherHaveFreeDay(S, t, 1, fCtx);
         if (chk.ok) {
           t.wantFreeDays = Math.max(1, Number(t.wantFreeDays || 0));
           updated.push({ teacherId: t.id, name: t.name, mode: 'solver', wantFreeDays: t.wantFreeDays });
@@ -2449,18 +2518,21 @@
     const GUN = (EP && EP.GUN) || ['Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi'];
     const D = Math.max(1, +S.school.D || 5);
     const P = Math.max(1, +S.school.P || 7);
-    const L = loads(S);
+    const fCtx = buildFreeDayContext(S);
+    const L = fCtx.loadsMap;
     const teachers = S.teachers || [];
     const classes = S.classes || [];
     const cards = S.cards || [];
     const cm = cardMap(S);
 
     // 1. Okulun gün bazlı ders talebi (Hall tek gün alt sınırı + ortalama sınıf yükü)
+    const clsHrsMap = {};
+    for (const cd of cards) clsHrsMap[cd.classId] = (clsHrsMap[cd.classId] || 0) + (+cd.hours || 0);
     const classDemandHard = new Array(D).fill(0);
     const classOpenByDay = new Array(D).fill(0);
     let totalClassHours = 0;
     for (const c of classes) {
-      const h = classHours(S, c.id);
+      const h = clsHrsMap[c.id] || 0;
       const op = classOpen(S, c);
       totalClassHours += h;
       for (let d = 0; d < D; d++) {
@@ -2473,8 +2545,8 @@
     const classDemand = Array.from({ length: D }, (_, d) => Math.max(classDemandHard[d], Math.min(classOpenByDay[d], avgClassDayLoad)));
 
     // 2. Öğretmenlerin gün bazlı arzı, kapalı günleri, branşları ve ortak sınıfları
-    const teacherOpenMap = new Map();
-    const teacherClosedMap = new Map();
+    const teacherOpenMap = fCtx.openMap;
+    const teacherClosedMap = fCtx.closedDaysMap;
     const teacherClassesMap = new Map();
     const teacherLockedDaysMap = new Map();
     const teacherSupply = new Array(D).fill(0);
@@ -2507,11 +2579,9 @@
     }
 
     for (const t of teachers) {
-      const op = openOf(S, t);
-      const clDays = teacherClosedDays(S, t);
+      const op = teacherOpenMap.get(t.id) || openOf(S, t);
+      const clDays = teacherClosedMap.get(t.id) || [];
       const ld = L[t.id] || 0;
-      teacherOpenMap.set(t.id, op);
-      teacherClosedMap.set(t.id, clDays);
       if (ld > 0) {
         for (let d = 0; d < D; d++) teacherSupply[d] += Math.min(ld, op.per[d]);
       }
@@ -2548,7 +2618,7 @@
       const op = teacherOpenMap.get(t.id);
       const clDays = teacherClosedMap.get(t.id) || [];
       const wantFree = Number(t.wantFreeDays || 0);
-      const mf = teacherMaxFreeDays(S, t);
+      const mf = teacherMaxFreeDays(S, t, fCtx);
       const maxFreeDays = mf.fitsCurrent ? mf.maxTotalFree : clDays.length;
       if (clDays.length > 0 || wantFree > 0) {
         alreadyList.push({
@@ -2576,7 +2646,7 @@
         });
         continue;
       }
-      const chk = canTeacherHaveFreeDay(S, t, 1);
+      const chk = canTeacherHaveFreeDay(S, t, 1, fCtx);
       if (!chk.ok) {
         ineligibleList.push({
           teacher: t,
@@ -2590,7 +2660,7 @@
       }
       const dmax = Math.max(1, Math.min(P, +t.dmax || P));
       const margin = Math.max(0, (D - 1) * dmax - ld);
-      candidates.push({ t, ld, op, dmax, margin, minDays: teacherMinDistinctDays(S, t), maxFreeDays });
+      candidates.push({ t, ld, op, dmax, margin, minDays: teacherMinDistinctDays(S, t, fCtx), maxFreeDays });
     }
 
     // Daha esnek (yükü hafif) öğretmenlerden başla; okul gün fazlası dengeli dağılsın
@@ -2775,7 +2845,9 @@
       return {
         totalUnplaced: 0,
         totalHours: 0,
-        summary: { teacherCount: 0, classCount: 0, dayCount: 0, otherCount: 0 },
+        summary: { directCount: 0, guaranteedCount: 0, teacherCount: 0, classCount: 0, dayCount: 0, otherCount: 0 },
+        directFixes: [],
+        byBlock: {},
         byTeacher: [],
         byClass: [],
         byDay: [],
@@ -3490,6 +3562,7 @@
         id: 'o_auto_relax',
         severity: 'info',
         priority: 70,
+        address: '7. Dağıtım ve Program → Çözüm Önerileri → Otomatik Tek-Tek Deneme',
         title: 'Otomatik Tek-Tek Deneme ile Kesin Çözüm Bul',
         detail: `Kapalı saati bulunan ${closedTeachersCnt} öğretmen tek tek test edilerek yalnızca birinin saatlerini açmanın tüm programı %100 çözüp çözmediği ölçülür.`,
         impact: 'Deneme sonunda kesin çözüm sağlayan öğretmenler tek tıkla uygulanabilir olarak listelenir.',
@@ -3499,21 +3572,689 @@
       });
     }
 
+    // --- 5) HER YERLEŞMEYEN BLOK İÇİN DOĞRUDAN ADRESLİ & DOĞRULANMIŞ KESİN ÇÖZÜM SİMÜLATÖRÜ ---
+    const fmtSpan = (d, p, len) => `${GUN[d] || ('Gün ' + (d + 1))} ${p + 1}${len > 1 ? '–' + (p + len) : ''}. ders`;
+    const wkMaxSchool = schoolWeeklyMax(S);
+    const directFixes = [];
+    const byBlock = {};
+
+    const countTeacherDayLoad = (tid, d) => {
+      const tg = o.tG[tid] || {};
+      let h = 0;
+      for (let p = 0; p < P; p++) if (tg[d + '-' + p]) h++;
+      return h;
+    };
+    const hasPartnerOnDay = (cid, subjKey, d) => {
+      const prs = pairBySubj.get(subjKey) || [];
+      if (!prs.length) return false;
+      const cg = o.cG[cid] || {};
+      const partners = new Set();
+      for (const r of prs) {
+        if (r.a === subjKey && r.b) partners.add(r.b);
+        if (r.b === subjKey && r.a) partners.add(r.a);
+      }
+      for (let p = 0; p < P; p++) {
+        const cell = cg[d + '-' + p];
+        if (cell && cell.card && partners.has(cell.card.subj)) return true;
+      }
+      return false;
+    };
+    const cardUsedDays = (cdObj, exclBid) => {
+      const used = new Set();
+      const ps = parsePat(cdObj.pattern, cdObj.hours);
+      for (let k = 0; k < ps.length; k++) {
+        const bKey = cdObj.id + ':' + k;
+        if (bKey === exclBid) continue;
+        const pl = S.place[bKey];
+        if (pl && Number.isInteger(pl.d)) used.add(pl.d);
+      }
+      return used;
+    };
+    const canSlotRespectRules = (clsObj, tObj, cdObj, exclBid, d, p, len, opts = {}) => {
+      if (p < 0 || p + len > P) return false;
+      const cg = o.cG[clsObj.id] || {};
+      const tg = tObj ? (o.tG[tObj.id] || {}) : {};
+      for (let k = 0; k < len; k++) {
+        const key = d + '-' + (p + k);
+        if (cg[key] || (tObj && tg[key])) return false;
+      }
+      if (!opts.ignoreLunch && lunchRule && lunchAfter > 0 && len > 1 && p < lunchAfter && p + len > lunchAfter) return false;
+      const fbSet = new Set((forbidBySubj.get(cdObj.subj) || []).flatMap(r => (r.periods || []).map(Number)));
+      if (!opts.ignoreForbid) {
+        for (let k = 0; k < len; k++) if (fbSet.has(p + k)) return false;
+      }
+      if (!opts.ignorePair && hasPartnerOnDay(clsObj.id, cdObj.subj, d)) return false;
+      const totalPieces = opts.totalPieces || parsePat(cdObj.pattern, cdObj.hours).length;
+      if (!opts.ignoreDiff && diffRule && !cdObj.allowMultipleSameDay && totalPieces <= D) {
+        const uDays = opts.usedDays || cardUsedDays(cdObj, exclBid);
+        if (uDays.has(d)) return false;
+      }
+      if (tObj) {
+        const dm = Math.max(1, Math.min(P, +tObj.dmax || P));
+        const extraDayLoad = (opts.extraTeacherDayLoad && opts.extraTeacherDayLoad[d]) || 0;
+        if (!opts.ignoreDmax && countTeacherDayLoad(tObj.id, d) + extraDayLoad + len > dm) return false;
+        const cmx = +tObj.cmax || 0;
+        if (!opts.ignoreCmax && cmx > 0 && cmx < P) {
+          let run = len;
+          for (let q = p - 1; q >= 0 && (tg[d + '-' + q] || (opts.extraTeacherSlots && opts.extraTeacherSlots.has(d + '-' + q))); q--) run++;
+          for (let q = p + len; q < P && (tg[d + '-' + q] || (opts.extraTeacherSlots && opts.extraTeacherSlots.has(d + '-' + q))); q++) run++;
+          if (run > cmx) return false;
+        }
+      }
+      return true;
+    };
+
+    for (const i of o.un) {
+      const bid = m.bid[i];
+      const b = m.blocks[i];
+      const cd = cm.get(bid.split(':')[0]);
+      if (!cd) continue;
+      const cls = S.classes[b.c];
+      const t = b.t >= 0 ? S.teachers[b.t] : null;
+      if (!cls) continue;
+      const subjName = SN(S, cd.subj);
+      const partsAll = parsePat(cd.pattern, cd.hours);
+      const clsClosedSet = new Set(cls.closed || []);
+      let fix = null;
+
+      // DURUM 0: Öğretmen atanmamış ders -> hem branşça uygun hem de boş saatte müsait öğretmen bul
+      if (!t) {
+        const eligibles = (S.teachers || []).filter(cand => {
+          const md = modeFor(S, cand, cd);
+          if (!['brans', 'ttkb', 'ek', 'rehber'].includes(md)) return false;
+          const cap = Math.min(+cand.wmax || wkMaxSchool, openOf(S, cand).tot);
+          if (cap - (L[cand.id] || 0) < (+cd.hours || 0)) return false;
+          if (tcViolation(S, cand, cd)) return false;
+          return true;
+        }).sort((a, b2) => (L[a.id] || 0) - (L[b2.id] || 0));
+
+        let bestPair = null;
+        for (const cand of eligibles) {
+          const cAv = cand.av || {};
+          for (let d = 0; d < D && !bestPair; d++) {
+            for (let p = 0; p + b.len <= P; p++) {
+              let openOk = true;
+              for (let k = 0; k < b.len; k++) {
+                const key = d + '-' + (p + k);
+                if (clsClosedSet.has(key) || cAv[key] === 1) { openOk = false; break; }
+              }
+              if (openOk && canSlotRespectRules(cls, cand, cd, bid, d, p, b.len)) {
+                bestPair = { cand, d, p };
+                break;
+              }
+            }
+          }
+          if (bestPair) break;
+        }
+
+        if (bestPair && partsAll.length === 1) {
+          const { cand, d, p } = bestPair;
+          fix = {
+            id: 'df_assign_place_' + bid,
+            blockId: bid,
+            guaranteed: true,
+            severity: 'ok',
+            priority: 100,
+            address: `5. Ders Görevlendirmeleri → ${cls.name} → ${subjName} (Öğretmen Seçimi)`,
+            title: `${cls.name} · ${subjName} (${b.len} sa) — Öğretmen Ata ve ${fmtSpan(d, p, b.len)}'e Yerleştir`,
+            detail: `Bu derse henüz öğretmen atanmamış. Uygun branş/TTKB öğretmeni ${cand.name} (${L[cand.id] || 0}/${openOf(S, cand).tot} sa) ${cls.name} sınıfının boş olduğu ${fmtSpan(d, p, b.len)} saatinde tamamen müsait.`,
+            impact: `KESİN ÇÖZÜM: ${cand.name} atanır ve blok anında ${fmtSpan(d, p, b.len)} saatine yerleştirilir.`,
+            actions: [
+              { act: 'exactAssignAndPlace', label: `✓ ${cand.name} Ata & ${fmtSpan(d, p, b.len)}'e Yerleştir`, pri: true, data: { cid: cd.id, bid, t: cand.id, d, p } },
+              { act: 'goCls', label: 'Adrese Git →', data: { id: cls.id } }
+            ]
+          };
+        } else if (eligibles.length > 0) {
+          const cand = bestPair ? bestPair.cand : eligibles[0];
+          fix = {
+            id: 'df_assign_' + bid,
+            blockId: bid,
+            guaranteed: Boolean(bestPair),
+            severity: 'err',
+            priority: 97,
+            address: `5. Ders Görevlendirmeleri → ${cls.name} → ${subjName}`,
+            title: `${cls.name} · ${subjName} (${b.len} sa) — Öğretmen Atanmamış`,
+            detail: `Öğretmensiz ders dağıtıma giremez. Uygun öğretmen: ${cand.name} (${cand.branch || ''}, yük ${L[cand.id] || 0}/${openOf(S, cand).tot} sa).`,
+            impact: `${cand.name} atandıktan sonra tüm bloklar doğrudan dağıtılır.`,
+            actions: [
+              ...(bestPair ? [{ act: 'exactAssignAndPlace', label: `✓ ${cand.name} Ata & ${fmtSpan(bestPair.d, bestPair.p, b.len)}'e Yerleştir`, pri: true, data: { cid: cd.id, bid, t: cand.id, d: bestPair.d, p: bestPair.p } }] : [{ act: 'assignCardTeacher', label: `${cand.name} Öğretmenini Ata`, pri: true, data: { id: cd.id, t: cand.id } }]),
+              { act: 'goCls', label: 'Adrese Git →', data: { id: cls.id } }
+            ]
+          };
+        } else {
+          fix = {
+            id: 'df_not_' + bid,
+            blockId: bid,
+            guaranteed: false,
+            severity: 'err',
+            priority: 96,
+            address: `3. Öğretmenler ve Müsaitlik → Öğretmen Ekle (${SB(S, cd.subj) || 'Branş'})`,
+            title: `${cls.name} · ${subjName} (${b.len} sa) — Uygun Branş Öğretmeni Yok / Kapasite Dolu`,
+            detail: `${SB(S, cd.subj) || subjName} alanında boş kapasitesi olan öğretmen bulunamadı.`,
+            impact: 'Yeni öğretmen ekleyin veya mevcut branş öğretmeninin haftalık/kapalı saat kapasitesini artırın.',
+            actions: [
+              { act: 'goFix', label: '3. Öğretmenler Sayfasına Git →', pri: true, data: { go: 'teachers', id: '' } },
+              { act: 'goCls', label: `${cls.name} Derslerine Git →`, data: { id: cls.id } }
+            ]
+          };
+        }
+      }
+
+      // DURUM 1: Doğrudan çakışmasız boş saat zaten hazır
+      if (!fix && t) {
+        for (const s of (c.cands[i] || [])) {
+          if (c.valid(i, s)) {
+            const d = (s / P) | 0, p = s % P;
+            fix = {
+              id: 'df_direct_' + bid,
+              blockId: bid,
+              guaranteed: true,
+              severity: 'ok',
+              priority: 100,
+              address: `7. Dağıtım ve Program → ${cls.name} Tablosu → ${fmtSpan(d, p, b.len)}`,
+              title: `${cls.name} · ${subjName} (${b.len} sa · ${t.name}) — Hazır Boş Yer Var`,
+              detail: `Hem ${cls.name} sınıfı hem ${t.name} öğretmeni ${fmtSpan(d, p, b.len)} saatinde tamamen boş ve tüm kurallara uygun.`,
+              impact: `KESİN ÇÖZÜM: Hiçbir kapalı saati veya kuralı değiştirmeden ${fmtSpan(d, p, b.len)} saatine anında yerleşir.`,
+              actions: [
+                { act: 'placeSingleDirect', label: `✓ ${fmtSpan(d, p, b.len)}'e Hemen Yerleştir`, pri: true, data: { id: bid, d, p } },
+                { act: 'pick', label: 'Tabloda Göster →', data: { id: bid } }
+              ]
+            };
+            break;
+          }
+        }
+      }
+
+      // DURUM 2: 1-Adımlı Kempe / Kaydırma ile Sıfır Kısıt Değişiklikli Kesin Çözüm
+      if (!fix && t) {
+        const cg = o.cG[cls.id] || {};
+        const tg = o.tG[t.id] || {};
+        for (const s1 of (c.cands[i] || [])) {
+          const d1 = (s1 / P) | 0, p1 = s1 % P;
+          const blockers = new Set();
+          for (let k = 0; k < b.len; k++) {
+            const key = d1 + '-' + (p1 + k);
+            if (cg[key]) blockers.add(cg[key].i);
+            if (tg[key]) blockers.add(tg[key].i);
+          }
+          if (blockers.size !== 1) continue;
+          const j = [...blockers][0];
+          const otherBid = m.bid[j];
+          const otherPl = S.place[otherBid];
+          if (!otherPl || otherPl.lock || c.pos[j] < 0) continue;
+          const prevS = c.pos[j];
+          c.unplace(j);
+          let foundS2 = -1;
+          if (c.valid(i, s1)) {
+            c.place(i, s1);
+            for (const s2 of (c.cands[j] || [])) {
+              if (s2 !== prevS && c.valid(j, s2)) { foundS2 = s2; break; }
+            }
+            c.unplace(i);
+          }
+          c.place(j, prevS);
+          if (foundS2 >= 0) {
+            const d2 = (foundS2 / P) | 0, p2 = foundS2 % P;
+            const otherB = m.blocks[j];
+            const otherCd = cm.get(otherBid.split(':')[0]);
+            const otherCls = S.classes[otherB.c];
+            const otherT = otherB.t >= 0 ? S.teachers[otherB.t] : null;
+            const otherLbl = `${otherCls ? otherCls.name : ''} ${otherCd ? SN(S, otherCd.subj) : otherBid}`;
+            fix = {
+              id: 'df_swap_' + bid,
+              blockId: bid,
+              guaranteed: true,
+              severity: 'ok',
+              priority: 99,
+              address: `7. Dağıtım ve Program → ${otherLbl} (${fmtSpan(otherPl.d, otherPl.p, otherB.len)} → ${fmtSpan(d2, p2, otherB.len)})`,
+              title: `${cls.name} · ${subjName} (${b.len} sa · ${t.name}) — 1 Ders Kaydırarak Kesin Çözüm`,
+              detail: `${fmtSpan(d1, p1, b.len)} saatinde yalnızca ${otherLbl}${otherT ? ' (' + otherT.name + ')' : ''} dersi bulunuyor ve o ders ${fmtSpan(d2, p2, otherB.len)} boş saatine hiçbir kuralı bozmadan kayabiliyor.`,
+              impact: `KESİN ÇÖZÜM (Kapalı saat açmadan): ${otherLbl} → ${fmtSpan(d2, p2, otherB.len)} kaydırılır, ${cls.name} ${subjName} → ${fmtSpan(d1, p1, b.len)} yerleşir.`,
+              actions: [
+                { act: 'exactSwapAndPlace', label: `✓ Kaydır ve ${fmtSpan(d1, p1, b.len)}'e Yerleştir`, pri: true, data: { bid, d1, p1, moveBid: otherBid, d2, p2 } },
+                { act: 'pick', label: 'Tabloda Göster →', data: { id: otherBid } }
+              ]
+            };
+            break;
+          }
+        }
+      }
+
+      // DURUM 3: Nokta Atışı Blok Bölme (2 -> 1+1 veya 3 -> 2+1) ile Mevcut Boş Saatlere Kesin Çözüm
+      if (!fix && t && b.len >= 2) {
+        const subPieces = b.len === 2 ? [1, 1] : b.len === 3 ? [2, 1] : [Math.ceil(b.len / 2), Math.floor(b.len / 2)];
+        const idxInPat = partsAll.indexOf(b.len);
+        if (idxInPat >= 0) {
+          const nextParts = [...partsAll.slice(0, idxInPat), ...subPieces, ...partsAll.slice(idxInPat + 1)].sort((a, b2) => b2 - a);
+          const nextPat = nextParts.join('+');
+          // Yalnızca bu kartın tek yerleşmeyen bloğu buysa mevcut yerleşmiş diğer parçaları koruyarak kalan parçaları boş saatlere doğrula
+          const otherUnplacedOnSameCard = o.un.some(uIdx => uIdx !== i && m.bid[uIdx].split(':')[0] === cd.id);
+          if (!otherUnplacedOnSameCard && nextPat !== cd.pattern) {
+            const tAv = t.av || {};
+            const uDays = new Set(cardUsedDays(cd, bid));
+            const extraLoad = {};
+            const extraSlots = new Set();
+            const pickedSlots = [];
+            for (const plen of subPieces) {
+              let found = null;
+              for (let d = 0; d < D && !found; d++) {
+                for (let p = 0; p + plen <= P; p++) {
+                  let openOk = true;
+                  for (let k = 0; k < plen; k++) {
+                    const key = d + '-' + (p + k);
+                    if (clsClosedSet.has(key) || tAv[key] === 1 || extraSlots.has(key)) { openOk = false; break; }
+                  }
+                  if (!openOk) continue;
+                  if (canSlotRespectRules(cls, t, cd, bid, d, p, plen, {
+                    usedDays: uDays,
+                    totalPieces: nextParts.length,
+                    extraTeacherDayLoad: extraLoad,
+                    extraTeacherSlots: extraSlots
+                  })) {
+                    found = { d, p, len: plen };
+                    break;
+                  }
+                }
+              }
+              if (!found) break;
+              pickedSlots.push(found);
+              uDays.add(found.d);
+              extraLoad[found.d] = (extraLoad[found.d] || 0) + plen;
+              for (let k = 0; k < plen; k++) extraSlots.add(found.d + '-' + (found.p + k));
+            }
+            if (pickedSlots.length === subPieces.length) {
+              const slotsDesc = pickedSlots.map(s => fmtSpan(s.d, s.p, s.len)).join(' + ');
+              const slotsCode = pickedSlots.map(s => `${s.d}:${s.p}:${s.len}`).join(',');
+              fix = {
+                id: 'df_split_' + bid,
+                blockId: bid,
+                guaranteed: true,
+                severity: 'ok',
+                priority: 98,
+                address: `5. Ders Görevlendirmeleri → ${cls.name} → ${subjName} → Blok Düzeni (${cd.pattern} → ${nextPat})`,
+                title: `${cls.name} · ${subjName} (${b.len} sa · ${t.name}) — Blok Bölme ile Kesin Çözüm`,
+                detail: `${b.len} saat üst üste boşluk yok; ancak blok ${nextPat} yapıldığında ${slotsDesc} saatleri hem sınıfta hem öğretmende boş ve kurallara tam uygun.`,
+                impact: `KESİN ÇÖZÜM (Kapalı saat açmadan): Blok ${nextPat} yapılır ve parçalar anında ${slotsDesc} saatlerine yerleştirilir.`,
+                actions: [
+                  { act: 'exactSplitAndPlace', label: `✓ Bloğu ${nextPat} Yap & Yerleştir (${slotsDesc})`, pri: true, data: { cid: cd.id, origBid: bid, pat: nextPat, slots: slotsCode } },
+                  { act: 'goCls', label: 'Adrese Git →', data: { id: cls.id } }
+                ]
+              };
+            }
+          }
+        }
+      }
+
+      // DURUM 4: Nokta Atışı Kapalı Saat Açma (Tüm günü açmadan yalnızca gereken 1–2 saati açarak %100 Kesin Çözüm)
+      if (!fix && t) {
+        const tAv = t.av || {};
+        let bestOpen = null;
+        for (let d = 0; d < D; d++) {
+          for (let p = 0; p + b.len <= P; p++) {
+            if (!canSlotRespectRules(cls, t, cd, bid, d, p, b.len)) continue;
+            const tClosed = [];
+            const cClosed = [];
+            for (let k = 0; k < b.len; k++) {
+              const key = d + '-' + (p + k);
+              if (tAv[key] === 1) tClosed.push(key);
+              if (clsClosedSet.has(key)) cClosed.push(key);
+            }
+            if (!tClosed.length && !cClosed.length) continue;
+            const cost = cClosed.length * 4 + tClosed.length;
+            if (!bestOpen || cost < bestOpen.cost) {
+              bestOpen = { d, p, tClosed, cClosed, cost };
+            }
+          }
+        }
+        if (bestOpen) {
+          const { d, p, tClosed, cClosed } = bestOpen;
+          const span = fmtSpan(d, p, b.len);
+          const addr = tClosed.length && !cClosed.length
+            ? `3. Öğretmenler ve Müsaitlik → ${t.name} → Müsaitlik Çarşafı → ${span}`
+            : (!tClosed.length && cClosed.length
+              ? `2. Okul Ayarları → Sınıflar ve Şubeler → ${cls.name} Saatleri → ${span}`
+              : `3. Öğretmenler (${t.name}) & 2. Sınıflar (${cls.name}) → ${span}`);
+          const whoTxt = [
+            tClosed.length ? `${t.name} öğretmeninin ${tClosed.length} kapalı saati` : '',
+            cClosed.length ? `${cls.name} sınıfının ${cClosed.length} kapalı saati` : ''
+          ].filter(Boolean).join(' ve ');
+          fix = {
+            id: 'df_openslot_' + bid,
+            blockId: bid,
+            guaranteed: true,
+            severity: 'warn',
+            priority: 96 - bestOpen.cost,
+            address: addr,
+            title: `${cls.name} · ${subjName} (${b.len} sa · ${t.name}) — Yalnızca ${span} Açılarak Kesin Çözüm`,
+            detail: `${span} saatinde ne ${cls.name} sınıfının ne de ${t.name} öğretmeninin başka bir dersi var; tüm kurallar uygun, yalnızca ${whoTxt} kapalı işaretlenmiş.`,
+            impact: `KESİN ÇÖZÜM: Tüm günü açmaya gerek kalmadan yalnızca ${span} açılır ve ders anında o saate yerleştirilir.`,
+            actions: [
+              { act: 'exactOpenSlotsAndPlace', label: `✓ Yalnızca ${span} Aç & Hemen Yerleştir`, pri: true, data: { bid, tid: t.id, cid: cls.id, d, p, len: b.len } },
+              { act: 'goFix', label: 'Müsaitlik Çarşafına Git →', data: { go: tClosed.length ? 'teachers' : 'classes', id: tClosed.length ? t.id : cls.id } }
+            ]
+          };
+        }
+      }
+
+      // DURUM 5: Kural / Sınır Esnetme (dmax, cmax, diff), Kilitli Ders Kaydırma veya Uygun Boş Öğretmene Devir
+      if (!fix && t) {
+        const tAv = t.av || {};
+        for (let d = 0; d < D && !fix; d++) {
+          for (let p = 0; p + b.len <= P; p++) {
+            let openOk = true;
+            for (let k = 0; k < b.len; k++) {
+              const key = d + '-' + (p + k);
+              if (clsClosedSet.has(key) || tAv[key] === 1) { openOk = false; break; }
+            }
+            if (!openOk) continue;
+            const span = fmtSpan(d, p, b.len);
+            if (canSlotRespectRules(cls, t, cd, bid, d, p, b.len, { ignoreDmax: true }) && !canSlotRespectRules(cls, t, cd, bid, d, p, b.len)) {
+              const nextDm = Math.min(P, countTeacherDayLoad(t.id, d) + b.len);
+              fix = {
+                id: 'df_dmax_' + bid,
+                blockId: bid,
+                guaranteed: true,
+                severity: 'warn',
+                priority: 91,
+                address: `3. Öğretmenler ve Müsaitlik → ${t.name} → Profil → Günlük En Fazla Ders (${t.dmax} → ${nextDm})`,
+                title: `${cls.name} · ${subjName} (${b.len} sa · ${t.name}) — Günlük Sınırı ${nextDm} Yapıp ${span}'e Yerleştir`,
+                detail: `${span} saati hem ${cls.name} sınıfında hem ${t.name} öğretmeninde açık ve boş; yalnızca öğretmenin günlük ${t.dmax} saat üst sınırı engelliyor.`,
+                impact: `KESİN ÇÖZÜM: ${t.name} günlük üst sınırı ${nextDm} yapılır ve ders anında ${span} saatine yerleştirilir.`,
+                actions: [
+                  { act: 'exactRelaxAndPlace', label: `✓ Günlük Sınırı ${nextDm} Yap & ${span}'e Yerleştir`, pri: true, data: { bid, tid: t.id, cid: cd.id, kind: 'dmax', val: nextDm, d, p } },
+                  { act: 'goFix', label: 'Profil Adresine Git →', data: { go: 'teachers', id: t.id } }
+                ]
+              };
+              break;
+            }
+            if (canSlotRespectRules(cls, t, cd, bid, d, p, b.len, { ignoreCmax: true }) && !canSlotRespectRules(cls, t, cd, bid, d, p, b.len)) {
+              fix = {
+                id: 'df_cmax_' + bid,
+                blockId: bid,
+                guaranteed: true,
+                severity: 'warn',
+                priority: 90,
+                address: `3. Öğretmenler ve Müsaitlik → ${t.name} → Profil → En Fazla Ardışık Ders (${t.cmax} → 0)`,
+                title: `${cls.name} · ${subjName} (${b.len} sa · ${t.name}) — Ardışık Sınırı Kaldırıp ${span}'e Yerleştir`,
+                detail: `${span} saati hem sınıfta hem öğretmende açık ve boş; yalnızca öğretmenin üst üste en fazla ${t.cmax} ardışık ders sınırı engelliyor.`,
+                impact: `KESİN ÇÖZÜM: ${t.name} ardışık sınırı esnetilir ve ders anında ${span} saatine yerleştirilir.`,
+                actions: [
+                  { act: 'exactRelaxAndPlace', label: `✓ Ardışık Sınırı Esnet & ${span}'e Yerleştir`, pri: true, data: { bid, tid: t.id, cid: cd.id, kind: 'cmax', val: 0, d, p } },
+                  { act: 'goFix', label: 'Profil Adresine Git →', data: { go: 'teachers', id: t.id } }
+                ]
+              };
+              break;
+            }
+            if (diffRule && canSlotRespectRules(cls, t, cd, bid, d, p, b.len, { ignoreDiff: true }) && !canSlotRespectRules(cls, t, cd, bid, d, p, b.len)) {
+              fix = {
+                id: 'df_diff_' + bid,
+                blockId: bid,
+                guaranteed: true,
+                severity: 'warn',
+                priority: 89,
+                address: `6. Kural ve Kısıt Yönetimi → Aynı Ders Farklı Günlere Kuralı (${cls.name} ${subjName} · ${span})`,
+                title: `${cls.name} · ${subjName} (${b.len} sa · ${t.name}) — Farklı Gün Kuralı Esnetilerek ${span}'e Yerleşir`,
+                detail: `${span} saati hem ${cls.name} hem ${t.name} için boş; ancak bu dersin başka bir bloğu da ${GUN[d]} gününde olduğu için “Aynı ders farklı günlere” kuralına takılıyor.`,
+                impact: `KESİN ÇÖZÜM: Farklı gün kuralı kapatılır ve ders anında ${span} saatine yerleştirilir.`,
+                actions: [
+                  { act: 'exactRelaxAndPlace', label: `✓ Kuralı Esnet & ${span}'e Yerleştir`, pri: true, data: { bid, tid: t.id, cid: cd.id, kind: 'diff', ruleId: diffRule.id, d, p } },
+                  { act: 'goFix', label: 'Kurallara Git →', data: { go: 'constraints', id: '' } }
+                ]
+              };
+              break;
+            }
+          }
+        }
+      }
+
+      // DURUM 5b: Kilitli tek bir dersi kaydırarak kesin çözüm
+      if (!fix && t) {
+        const cg = o.cG[cls.id] || {};
+        const tg = o.tG[t.id] || {};
+        for (const s1 of (c.cands[i] || [])) {
+          const d1 = (s1 / P) | 0, p1 = s1 % P;
+          const blockers = new Set();
+          for (let k = 0; k < b.len; k++) {
+            const key = d1 + '-' + (p1 + k);
+            if (cg[key]) blockers.add(cg[key].i);
+            if (tg[key]) blockers.add(tg[key].i);
+          }
+          if (blockers.size !== 1) continue;
+          const j = [...blockers][0];
+          const lockBid = m.bid[j];
+          const lockPl = S.place[lockBid];
+          if (!lockPl || !lockPl.lock || c.pos[j] < 0) continue;
+          const prevS = c.pos[j];
+          c.unplace(j);
+          let foundS2 = -1;
+          if (c.valid(i, s1)) {
+            c.place(i, s1);
+            for (const s2 of (c.cands[j] || [])) {
+              if (s2 !== prevS && c.valid(j, s2)) { foundS2 = s2; break; }
+            }
+            c.unplace(i);
+          }
+          c.place(j, prevS);
+          if (foundS2 >= 0) {
+            const d2 = (foundS2 / P) | 0, p2 = foundS2 % P;
+            const lB = m.blocks[j];
+            const lCd = cm.get(lockBid.split(':')[0]);
+            const lCls = S.classes[lB.c];
+            const lLbl = `${lCls ? lCls.name : ''} ${lCd ? SN(S, lCd.subj) : lockBid}`;
+            fix = {
+              id: 'df_unlock_swap_' + bid,
+              blockId: bid,
+              guaranteed: true,
+              severity: 'warn',
+              priority: 88,
+              address: `7. Dağıtım ve Program → Kilitli Ders: ${lLbl} (${fmtSpan(lockPl.d, lockPl.p, lB.len)})`,
+              title: `${cls.name} · ${subjName} (${b.len} sa · ${t.name}) — Kilitli ${lLbl} Kaydırılarak Kesin Çözüm`,
+              detail: `${fmtSpan(d1, p1, b.len)} saatindeki kilitli ${lLbl} dersi ${fmtSpan(d2, p2, lB.len)} boş saatine taşındığında bu ders çakışmasız yerleşiyor.`,
+              impact: `KESİN ÇÖZÜM: ${lLbl} kilidi açılıp ${fmtSpan(d2, p2, lB.len)} saatine kaydırılır, ${cls.name} ${subjName} → ${fmtSpan(d1, p1, b.len)} yerleşir.`,
+              actions: [
+                { act: 'exactUnlockSwapAndPlace', label: `✓ Kilidi Kaydır & ${fmtSpan(d1, p1, b.len)}'e Yerleştir`, pri: true, data: { bid, d1, p1, moveBid: lockBid, d2, p2 } },
+                { act: 'pick', label: 'Kilitli Dersi Göster →', data: { id: lockBid } }
+              ]
+            };
+            break;
+          }
+        }
+      }
+
+      // DURUM 5c: Sınıfın boş saatinde müsait olan başka uygun branş/TTKB öğretmenine devir
+      if (!fix && t) {
+        const alts = (S.teachers || []).filter(otherT => {
+          if (otherT.id === t.id) return false;
+          const md = modeFor(S, otherT, cd);
+          if (!['brans', 'ttkb', 'ek', 'rehber'].includes(md)) return false;
+          const cap = Math.min(+otherT.wmax || wkMaxSchool, openOf(S, otherT).tot);
+          if (cap - (L[otherT.id] || 0) < (+cd.hours || 0)) return false;
+          if (tcViolation(S, otherT, cd)) return false;
+          return true;
+        }).sort((a, b2) => (L[a.id] || 0) - (L[b2.id] || 0));
+
+        for (const altT of alts) {
+          const aAv = altT.av || {};
+          for (let d = 0; d < D && !fix; d++) {
+            for (let p = 0; p + b.len <= P; p++) {
+              let openOk = true;
+              for (let k = 0; k < b.len; k++) {
+                const key = d + '-' + (p + k);
+                if (clsClosedSet.has(key) || aAv[key] === 1) { openOk = false; break; }
+              }
+              if (openOk && canSlotRespectRules(cls, altT, cd, bid, d, p, b.len, { ignoreDiff: true })) {
+                const span = fmtSpan(d, p, b.len);
+                const singleBlk = partsAll.length === 1;
+                fix = {
+                  id: 'df_transfer_' + bid,
+                  blockId: bid,
+                  guaranteed: singleBlk,
+                  severity: 'info',
+                  priority: singleBlk ? 87 : 78,
+                  address: `5. Ders Görevlendirmeleri → ${cls.name} → ${subjName} (${t.name} → ${altT.name})`,
+                  title: `${cls.name} · ${subjName} (${b.len} sa) — Müsait Branş Öğretmeni ${altT.name}'e Devir`,
+                  detail: `Mevcut öğretmen ${t.name} (${L[t.id] || 0}/${openOf(S, t).tot} sa) ${cls.name} sınıfının boş olduğu saatlerde dolu/kapalı. Aynı branş/TTKB uygun ${altT.name} (${L[altT.id] || 0}/${openOf(S, altT).tot} sa) ise ${span} saatinde tamamen boş.`,
+                  impact: singleBlk
+                    ? `KESİN ÇÖZÜM: Ders ${altT.name} üzerine aktarılır ve anında ${span} saatine yerleştirilir.`
+                    : `Ders ${altT.name} üzerine aktarıldıktan sonra yeniden dağıtımda rahatça yerleşir.`,
+                  actions: [
+                    singleBlk
+                      ? { act: 'exactAssignAndPlace', label: `✓ ${altT.name}'e Aktar & ${span}'e Yerleştir`, pri: true, data: { cid: cd.id, bid, t: altT.id, d, p } }
+                      : { act: 'reassignCardTeacher', label: `${altT.name} Üzerine Aktar`, pri: true, data: { id: cd.id, t: altT.id } },
+                    { act: 'goCls', label: 'Adrese Git →', data: { id: cls.id } }
+                  ]
+                };
+                break;
+              }
+            }
+          }
+          if (fix) break;
+        }
+      }
+
+      // DURUM 6: Kök-Neden Kapasite Açığı / Çoklu Çakışma Tam Adres Tanısı
+      if (!fix && t) {
+        const tOp = openOf(S, t);
+        const tLoad = L[t.id] || 0;
+        const cOp = classOpen(S, cls);
+        const cHrs = classHours(S, cls.id);
+        let bestClosedDay = -1, bestClosedCnt = 0;
+        for (let d = 0; d < D; d++) {
+          let cc = 0;
+          for (let p = 0; p < P; p++) if ((t.av || {})[d + '-' + p] === 1) cc++;
+          if (cc > bestClosedCnt) { bestClosedCnt = cc; bestClosedDay = d; }
+        }
+        if (tLoad > tOp.tot && bestClosedDay >= 0) {
+          const dn = GUN[bestClosedDay] || `Gün ${bestClosedDay + 1}`;
+          fix = {
+            id: 'df_tcap_' + bid,
+            blockId: bid,
+            guaranteed: false,
+            severity: 'err',
+            priority: 95,
+            address: `3. Öğretmenler ve Müsaitlik → ${t.name} → Müsaitlik Çarşafı → ${dn} (${bestClosedCnt} kapalı saat)`,
+            title: `${cls.name} · ${subjName} (${b.len} sa · ${t.name}) — Öğretmen Kapasite Açığı (${tLoad - tOp.tot} saat eksik)`,
+            detail: `${t.name} öğretmenine ${tLoad} saat ders atanmış fakat açık müsait saati yalnızca ${tOp.tot} saat! Matematiksel olarak en az ${tLoad - tOp.tot} kapalı saati açılmalıdır.`,
+            impact: `${dn} günü açıldığında (+${bestClosedCnt} saat) kapasite açığı kapanır; ardından Baştan Dağıt ile %100 yerleşir.`,
+            actions: [
+              { act: 'openTeacherDay', label: `${t.name} · ${dn} Gününü Aç (+${bestClosedCnt} sa)`, pri: true, data: { id: t.id, d: bestClosedDay } },
+              { act: 'goFix', label: 'Müsaitlik Çarşafına Git →', data: { go: 'teachers', id: t.id } }
+            ]
+          };
+        } else if (cHrs > cOp.tot) {
+          let cDay = 0;
+          for (let d = 0; d < D; d++) if ((cls.closed || []).some(k => k.startsWith(d + '-'))) { cDay = d; break; }
+          const dn = GUN[cDay] || `Gün ${cDay + 1}`;
+          fix = {
+            id: 'df_ccap_' + bid,
+            blockId: bid,
+            guaranteed: false,
+            severity: 'err',
+            priority: 95,
+            address: `2. Okul Ayarları → Sınıflar ve Şubeler → ${cls.name} Saatleri → ${dn}`,
+            title: `${cls.name} · ${subjName} (${b.len} sa) — Sınıf Açık Saat Kapasitesi Yetersiz (${cHrs}/${cOp.tot} sa)`,
+            detail: `${cls.name} sınıfında toplam ${cHrs} saat ders tanımlı ancak yalnızca ${cOp.tot} açık ders saati var (${cHrs - cOp.tot} saat açık eksik).`,
+            impact: `${cls.name} sınıfının kapalı saatleri açıldığında tüm dersler sığar.`,
+            actions: [
+              { act: 'openClassDay', label: `${cls.name} · ${dn} Saatlerini Aç`, pri: true, data: { id: cls.id, d: cDay } },
+              { act: 'goFix', label: 'Sınıf Saatlerine Git →', data: { go: 'classes', id: cls.id } }
+            ]
+          };
+        } else if (bestClosedDay >= 0) {
+          const dn = GUN[bestClosedDay] || `Gün ${bestClosedDay + 1}`;
+          fix = {
+            id: 'df_deep_' + bid,
+            blockId: bid,
+            guaranteed: false,
+            severity: 'warn',
+            priority: 82,
+            address: `3. Öğretmenler ve Müsaitlik → ${t.name} → Müsaitlik Çarşafı → ${dn}`,
+            title: `${cls.name} · ${subjName} (${b.len} sa · ${t.name}) — Çoklu Zincir Darboğazı (${dn} Kapalı)`,
+            detail: `${cls.name} sınıfının boş kalan saatlerinde ${t.name} öğretmeni başka sınıflarda derste; diğer günlerde ise ${t.name} öğretmeninin ${dn} (${bestClosedCnt} sa) kapalılığı zincirleme kaydırmayı kilitliyor.`,
+            impact: `${t.name} için ${dn} gününü açıp Baştan Dağıt yaptığınızda veya Otomatik Deneme çalıştırdığınızda zincir çözülür.`,
+            actions: [
+              { act: 'openTeacherDay', label: `${t.name} · ${dn} Gününü Aç (+${bestClosedCnt} sa)`, pri: true, data: { id: t.id, d: bestClosedDay } },
+              { act: 'relax', label: 'Otomatik Deneme ile Kesin Öğretmeni Bul', data: {} },
+              { act: 'goFix', label: 'Müsaitlik Çarşafına Git →', data: { go: 'teachers', id: t.id } }
+            ]
+          };
+        } else {
+          fix = {
+            id: 'df_reopt_' + bid,
+            blockId: bid,
+            guaranteed: false,
+            severity: 'info',
+            priority: 75,
+            address: `7. Dağıtım ve Program → ${cls.name} (${subjName})`,
+            title: `${cls.name} · ${subjName} (${b.len} sa · ${t.name}) — Tam Yeniden Dağıtım / Kilit Kontrolü`,
+            detail: `${t.name} ve ${cls.name} üzerinde kapalı saat açığı yok; mevcut kısmi yerleşim sırası nedeniyle çok adımlı yer değişimi gerekiyor.`,
+            impact: 'Baştan Dağıt tüm motorları (OR-Tools CP-SAT + Timefold + Choco + HiGHS + SCIP + MiniZinc) çalıştırarak çoklu zinciri çözer.',
+            actions: [
+              { act: 'solve', label: 'Tüm Motorlarla Baştan Dağıt', pri: true, data: {} },
+              { act: 'pick', label: 'Bloğu Tabloda Seç →', data: { id: bid } }
+            ]
+          };
+        }
+      }
+
+      if (fix) {
+        directFixes.push(fix);
+        byBlock[bid] = fix;
+      }
+    }
+
+    // Mevcut kategori öğelerine de otomatik Tam Adres (address) bilgisi ekle
+    for (const item of byTeacher) {
+      if (!item.address) {
+        const goClsAct = (item.actions || []).find(a => a.act === 'goCls');
+        const goFixAct = (item.actions || []).find(a => a.act === 'goFix');
+        item.address = goClsAct
+          ? `5. Ders Görevlendirmeleri → ${cName(S, goClsAct.data.id)}`
+          : (goFixAct ? `3. Öğretmenler ve Müsaitlik → Müsaitlik Çarşafı` : '3. Öğretmenler ve Müsaitlik');
+      }
+    }
+    for (const item of byClass) {
+      if (!item.address) {
+        item.address = '2. Okul Ayarları → Sınıflar ve Şubeler / 7. Dağıtım Tablosu';
+      }
+    }
+    for (const item of byDay) {
+      if (!item.address) {
+        item.address = '3. Öğretmenler ve Müsaitlik → Müsaitlik Çarşafı (Gün Sütunu)';
+      }
+    }
+    for (const item of other) {
+      if (!item.address) {
+        item.address = item.id.startsWith('o_rule_')
+          ? '6. Kural ve Kısıt Yönetimi'
+          : (item.id.startsWith('o_split_') || item.id.startsWith('o_merge_')
+            ? '5. Ders Görevlendirmeleri → Blok Düzeni'
+            : '7. Dağıtım ve Program');
+      }
+    }
+
     const sortByPrio = arr => arr.sort((a, b) => (b.priority || 0) - (a.priority || 0));
+    sortByPrio(directFixes);
     sortByPrio(byTeacher);
     sortByPrio(byClass);
     sortByPrio(byDay);
     sortByPrio(other);
 
+    const guaranteedCount = directFixes.filter(f => f.guaranteed).length;
+
     return {
       totalUnplaced: o.un.length,
       totalHours,
       summary: {
+        directCount: directFixes.length,
+        guaranteedCount,
         teacherCount: byTeacher.length,
         classCount: byClass.length,
         dayCount: byDay.length,
         otherCount: other.length
       },
+      directFixes,
+      byBlock,
       byTeacher,
       byClass,
       byDay,
@@ -3534,7 +4275,7 @@
     parseBulkTeachers, parseBulkClasses,
     schoolWeeklyMax, syncTeachersWithSchoolLimits, addMissingMandatoryForClasses, autoFillElectives, autoFillAndAssignElectives, collectClassGaps,
     schoolTypeKey, schoolTypeLabel, hasWorkspaceData, createCleanSchoolState, summarizeWorkspace,
-    teacherClosedDays, teacherMinDistinctDays, canTeacherHaveFreeDay, teacherMaxFreeDays, pickBestFreeDayForTeacher, applyFreeDayClose, assignFreeDaysToOpenTeachers,
+    buildFreeDayContext, teacherClosedDays, teacherMinDistinctDays, canTeacherHaveFreeDay, teacherMaxFreeDays, reconcileTeacherFreeDayTarget, pickBestFreeDayForTeacher, applyFreeDayClose, assignFreeDaysToOpenTeachers,
     recommendFreeDaysForSchedule, applyRecommendedFreeDays,
     analyzeUnplacedSuggestions
   });

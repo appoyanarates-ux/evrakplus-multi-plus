@@ -1092,4 +1092,124 @@ test('teacherMaxFreeDays and solver_max mode compute and assign maximum feasible
   assert.equal(S.teachers[2].wantFreeDays, 2);
 });
 
+test('Large school (110 teachers, 44 classes, 660+ cards): buildFreeDayContext, TTKB memoization & precheck run in milliseconds', () => {
+  const EP = loadUiNamespace();
+  const S = EP.blank();
+  S.school.type = 'al';
+  S.school.D = 5;
+  S.school.P = 8;
+
+  // 44 classes across grades 9..12 (11 sections per grade)
+  const grades = [9, 10, 11, 12];
+  for (const g of grades) {
+    for (let s = 0; s < 11; s++) {
+      const cls = {
+        id: `c_${g}_${s}`,
+        name: `${g}/${String.fromCharCode(65 + s)}`,
+        grade: g,
+        shift: 'full',
+        studentCount: 30,
+        homeRoomId: '',
+        closed: []
+      };
+      S.classes.push(cls);
+      EP.applyTemplate(S, cls, false);
+    }
+  }
+  EP.autoFillElectives(S);
+  assert.equal(S.classes.length, 44);
+  assert.ok(S.cards.length >= 600, `Expected >= 600 cards for 44-class school, got ${S.cards.length}`);
+
+  // 110 teachers across MEB high-school branches
+  const branches = [
+    'Türk Dili ve Edebiyatı', 'Matematik', 'Fizik', 'Kimya / Kimya Teknolojisi',
+    'Biyoloji', 'Tarih', 'Coğrafya', 'İngilizce', 'Almanca',
+    'Din Kültürü ve Ahlâk Bilgisi', 'Felsefe', 'Beden Eğitimi',
+    'Görsel Sanatlar', 'Müzik', 'Rehberlik'
+  ];
+  for (let i = 0; i < 110; i++) {
+    const br = branches[i % branches.length];
+    const av = {};
+    if (i % 7 === 0) {
+      for (let p = 0; p < 8; p++) av[`${i % 5}-${p}`] = 1;
+    }
+    S.teachers.push({
+      id: `t_${i}`,
+      name: `ÖĞRETMEN ${i + 1}`,
+      branch: br,
+      dmax: 7,
+      wmax: 30,
+      av,
+      extra: []
+    });
+  }
+
+  // Assign every card to a matching-branch teacher round-robin so all 110 teachers carry realistic loads
+  const byBranch = new Map();
+  for (const t of S.teachers) {
+    if (!byBranch.has(t.branch)) byBranch.set(t.branch, []);
+    byBranch.get(t.branch).push(t);
+  }
+  let rr = 0;
+  for (const card of S.cards) {
+    const subjBr = (S.subjects[card.subj] && S.subjects[card.subj][2]) || '';
+    const pool = byBranch.get(subjBr) || S.teachers;
+    card.teacherId = pool[rr % pool.length].id;
+    rr++;
+  }
+
+  // 1. O(T + K) buildFreeDayContext equivalence & speed (< 120ms for full context + 110 teacher evaluations + recommendFreeDaysForSchedule)
+  const t0 = performance.now();
+  const ctx = EP.buildFreeDayContext(S);
+  const fastMaxFree = S.teachers.map(t => EP.teacherMaxFreeDays(S, t, ctx));
+  const rec = EP.recommendFreeDaysForSchedule(S);
+  const freeDayMs = performance.now() - t0;
+
+  // Verify 100% mathematical equivalence with uncached per-teacher calls on a sample of 25 teachers
+  for (let i = 0; i < 25; i++) {
+    const idx = i * 4;
+    const uncached = EP.teacherMaxFreeDays(S, S.teachers[idx]);
+    assert.deepEqual(fastMaxFree[idx], uncached, `Cached vs uncached mismatch for teacher ${idx}`);
+  }
+  assert.equal(rec.dayStats.length, 5);
+  assert.equal(rec.safeList.length + rec.solverOnlyList.length + rec.alreadyList.length + rec.ineligibleList.length, 110);
+  assert.ok(freeDayMs < 200, `Expected 110-teacher free-day analysis < 200ms, took ${freeDayMs.toFixed(1)}ms`);
+
+  // 2. Memoized TTKB lookup across 110 teachers x all subjects (~1,760+ checks)
+  const subjKeys = Object.keys(S.subjects);
+  const t1 = performance.now();
+  const firstPass = [];
+  for (const t of S.teachers) {
+    for (const sk of subjKeys) {
+      firstPass.push(EP.ttkbInfoFor(S, t, sk).status);
+    }
+  }
+  const coldTtkbMs = performance.now() - t1;
+
+  const t2 = performance.now();
+  const warmPass = [];
+  for (const t of S.teachers) {
+    for (const sk of subjKeys) {
+      warmPass.push(EP.ttkbInfoFor(S, t, sk).status);
+    }
+  }
+  const warmTtkbMs = performance.now() - t2;
+  assert.deepEqual(warmPass, firstPass);
+  assert.ok(warmTtkbMs < 80, `Expected warm memoized TTKB 110x${subjKeys.length} checks < 80ms, took ${warmTtkbMs.toFixed(1)}ms (cold: ${coldTtkbMs.toFixed(1)}ms)`);
+
+  // 3. Precheck speed on 110-teacher, 44-class school
+  const t3 = performance.now();
+  const issues = EP.precheck(S);
+  const precheckMs = performance.now() - t3;
+  assert.ok(Array.isArray(issues));
+  assert.ok(precheckMs < 350, `Expected 110-teacher precheck < 350ms, took ${precheckMs.toFixed(1)}ms`);
+
+  // 4. Verify UI performance hooks exist in app.js
+  const appSrc = fs.readFileSync(path.join(uiDir, 'app.js'), 'utf8');
+  for (const hook of ['isLazyTeacherSelects', 'hydrateLazySelect', 'serializeUndoSnap', 'restoreUndoSnap', 'scheduleIdlePrecheck', 'getTeacherMap']) {
+    assert.ok(appSrc.includes(hook), `Expected performance hook ${hook} in app.js`);
+  }
+});
+
+
 

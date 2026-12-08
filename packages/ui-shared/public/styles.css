@@ -297,6 +297,7 @@ td.bad{box-shadow:inset 0 0 0 3px var(--err)}
 
 /* Çarşaf tablo */
 .sh{border-collapse:collapse;font-size:11.5px}
+.sh tbody tr{contain:layout style}
 .sh th{font-weight:600;color:var(--mute);padding:3px 2px;text-align:center;border-bottom:1px solid var(--line)}
 .sh th.dh{border-left:2px solid var(--ink);color:var(--ink)}
 .sh td{width:38px;min-width:38px;height:32px;border:1px solid var(--line);text-align:center;padding:0 2px;cursor:pointer;white-space:nowrap;overflow:hidden;font-weight:600;position:relative;user-select:none}
@@ -320,7 +321,7 @@ td.bad{box-shadow:inset 0 0 0 3px var(--err)}
 
 /* Master-detail öğretmen / sınıf listesi */
 .tlist{display:flex;flex-direction:column;gap:6px;max-height:clamp(240px,62vh,660px);overflow:auto;padding-right:4px}
-.tl{flex:none;display:flex;justify-content:space-between;gap:8px;align-items:center;padding:9px 12px;border:1.5px solid light-dark(#93c5fd,#2a436e);border-radius:10px;cursor:pointer;background:var(--paper);min-height:50px;transition:border-color .12s,background .12s,box-shadow .12s}
+.tl{flex:none;display:flex;justify-content:space-between;gap:8px;align-items:center;padding:9px 12px;border:1.5px solid light-dark(#93c5fd,#2a436e);border-radius:10px;cursor:pointer;background:var(--paper);min-height:50px;transition:border-color .12s,background .12s,box-shadow .12s;content-visibility:auto;contain-intrinsic-size:auto 52px}
 .tl:hover{border-color:var(--btnBdr);background:var(--btnBg)}
 .tl.on{border-color:var(--tabOnBdr);background:var(--tabTrack);box-shadow:0 0 0 1px var(--tabOnBdr)}
 .tl.drop-over{border-color:var(--ok)!important;background:var(--okBg)!important;box-shadow:0 0 0 2px var(--ok)!important}
@@ -342,8 +343,9 @@ td.bad{box-shadow:inset 0 0 0 3px var(--err)}
 .acard-foot select{min-height:32px;font-size:12.5px;flex:1;min-width:130px;padding:0 7px}
 .load-meter{background:var(--soft);border-radius:10px;padding:10px 12px;margin:10px 0}
 .load-meter .bar{height:8px;margin-top:8px}
-.swap-item{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 12px;border:1px solid var(--line);border-radius:10px;background:var(--paper)}
+.swap-item{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 12px;border:1px solid var(--line);border-radius:10px;background:var(--paper);content-visibility:auto;contain-intrinsic-size:auto 56px}
 .swap-item:hover{border-color:var(--acc);background:var(--soft)}
+.tpool-row{content-visibility:auto;contain-intrinsic-size:auto 40px}
 
 /* Anahtar düğme (switch) */
 .sw{position:relative;width:44px;height:26px;border-radius:99px;background:var(--closed);border:0;cursor:pointer;flex:none;transition:background .15s}
@@ -485,3 +487,32 @@ td.bad{box-shadow:inset 0 0 0 3px var(--err)}
   .dcal{gap:4px}.dcal-day{min-height:62px;padding:5px}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+
+/* Çarşaf Müsaitlik & Boş Gün Matrisi */
+.avail-sheet-wrap{max-height:72vh;overflow:auto;border:1px solid var(--line);border-radius:12px;background:var(--card)}
+.avail-sheet{width:100%;border-collapse:separate;border-spacing:0;font-size:12px;user-select:none}
+.avail-sheet th,.avail-sheet td{border-right:1px solid var(--line);border-bottom:1px solid var(--line);padding:3px 4px;text-align:center;vertical-align:middle}
+.avail-sheet thead th{position:sticky;top:0;z-index:3;background:var(--soft);font-weight:700;font-size:11.5px;white-space:nowrap}
+.avail-sheet thead tr:nth-child(2) th{top:28px;z-index:3;font-size:10.5px;padding:2px 3px}
+.avail-sheet th.as-sticky,.avail-sheet td.as-sticky{position:sticky;left:0;z-index:2;background:var(--card);text-align:left;min-width:178px;max-width:215px;padding:4px 8px;box-shadow:2px 0 0 var(--line)}
+.avail-sheet thead th.as-sticky{z-index:5;background:var(--soft)}
+.avail-sheet tfoot td,.avail-sheet tfoot th{position:sticky;bottom:0;z-index:3;background:var(--soft);font-weight:700;font-size:11px;border-top:2px solid var(--line)}
+.avail-sheet tfoot th.as-sticky{z-index:5}
+.avail-sheet tbody tr:hover td.as-sticky{background:var(--soft)}
+.avail-sheet .as-tbtn{all:unset;cursor:pointer;display:block;font-size:12.5px;line-height:1.2;color:var(--ink)}
+.avail-sheet .as-tbtn:hover b{color:var(--pri);text-decoration:underline}
+.avail-sheet .as-sub{display:block;font-size:10.5px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:198px}
+.avail-sheet .as-day-hd{border-left:2px solid var(--tabBdr);background:light-dark(#eef2ff,#1e293b)}
+.avail-sheet .day-sep{border-left:2px solid var(--tabBdr)!important}
+.avail-sheet td.as-day-tog{cursor:pointer;font-weight:700;font-size:10px;min-width:34px;padding:2px 4px;border-left:2px solid var(--tabBdr)}
+.avail-sheet td.as-day-tog.open{background:light-dark(#ecfdf5,#064e3b);color:var(--ok)}
+.avail-sheet td.as-day-tog.part{background:var(--warnBg);color:var(--warn)}
+.avail-sheet td.as-day-tog.closed{background:var(--errBg);color:var(--err)}
+.avail-sheet td.as-c{cursor:pointer;width:23px;min-width:23px;height:27px;font-weight:700;font-size:11px;padding:0}
+.avail-sheet td.as-c.k0{background:light-dark(#f8fafc,#0f172a);color:light-dark(#16a34a,#4ade80)}
+.avail-sheet td.as-c.k0:hover{background:var(--okBg)}
+.avail-sheet td.as-c.k1{background:repeating-linear-gradient(135deg,var(--errBg) 0 3px,light-dark(#fee2e2,#450a0a) 3px 6px);color:var(--err)}
+.avail-sheet td.as-c.k2{background:var(--warnBg);color:var(--warn)}
+.addr-badge{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:600;padding:2px 8px;border-radius:6px;background:light-dark(#eff6ff,#1e293b);color:light-dark(#1d4ed8,#93c5fd);border:1px solid light-dark(#bfdbfe,#334155);margin-top:4px}
+.guar-badge{display:inline-flex;align-items:center;gap:3px;font-size:11px;font-weight:700;padding:2px 7px;border-radius:999px;background:var(--okBg);color:var(--ok);border:1px solid light-dark(#86efac,#059669);margin-left:6px;vertical-align:middle}
+

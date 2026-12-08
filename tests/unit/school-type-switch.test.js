@@ -495,23 +495,57 @@ test('app.js: Değişiklik Algılandı banner can be closed manually, reappears 
   assert.ok(!viewEl.innerHTML.includes('id="changeAlertBanner"'), 'Banner must close cleanly again after second dismissal');
 });
 
-test('app.js & solver-bridge: solverMode selector, dutyDay, multi-pattern candidatePatterns, and chosenPatterns sync', async () => {
+test('app.js & solver-bridge: automatic all-engine UI (no user engine selector), Çarşaf Müsaitlik, free-day reconciliation, and direct-address guaranteed fixes', async () => {
   const h = createAppHarness();
   await new Promise(r => setTimeout(r, 40));
   const EP = h.ctx.EP || h.ctx.EvrakPlus;
   const viewEl = h.elements.get('#view');
 
+  // 1. User must NOT be asked to choose engines (all engines run automatically)
   await h.dispatchClick({ tagName: 'A', dataset: { step: 'auto_schedule' } });
-  assert.ok(viewEl.innerHTML.includes('data-ui="solverMode"'), 'Dağıtım toolbar must render solverMode selector');
-  assert.ok(viewEl.innerHTML.includes('value="ortools_only"'), 'solverMode selector must expose Sadece OR-Tools option');
+  assert.ok(!viewEl.innerHTML.includes('data-ui="solverMode"'), 'Dağıtım toolbar must NOT ask user to choose solver engines');
 
-  await h.dispatchChange({ value: 'ortools_only', dataset: { ui: 'solverMode' } });
-  await new Promise(r => setTimeout(r, 320));
-  const savedUi = JSON.parse(h.storage.get('evrakplus.multiplus.ui.v3'));
-  assert.equal(savedUi.ui.solverMode, 'ortools_only', 'solverMode selection must persist in ui state');
+  // 2. Teachers -> Çarşaf Müsaitlik & Boş Gün renders master sheet across all teachers
+  await h.dispatchClick({ tagName: 'A', dataset: { step: 'teachers' } });
+  await h.dispatchClick({ tagName: 'BUTTON', dataset: { act: 'openAvailFreeDay' } });
+  assert.ok(viewEl.innerHTML.includes('class="avail-sheet"'), 'Müsaitlik & Boş Gün must render Çarşaf table (.avail-sheet)');
+  assert.ok(viewEl.innerHTML.includes('as-day-tog'), 'Çarşaf must expose whole-day toggle cells per teacher');
+  assert.ok(viewEl.innerHTML.includes('data-act="availBrush"'), 'Çarşaf must expose click brush tools');
+  assert.ok(viewEl.innerHTML.includes('Saatlik Açık Öğretmen'), 'Çarşaf must render hourly open-teacher supply footer');
 
-  // Verify stateToV3Project forwards dutyDay and candidatePatterns, and applyV3SolutionToState updates card.pattern
+  // 3. Manual day/hour closure reconciles wantFreeDays automatically without conflict
   const st = EP.demo();
+  const t0 = st.teachers[0];
+  t0.av = {};
+  t0.dmax = 7;
+  // Give t0 15h load -> initially fits in 3 days => max 2 free days; set stale wantFreeDays = 4
+  st.cards.forEach(c => { if (c.teacherId === t0.id) c.teacherId = ''; });
+  st.cards[0].teacherId = t0.id;
+  st.cards[0].hours = 15;
+  st.cards[0].pattern = '3+3+3+3+3';
+  st.rules = st.rules.map(r => r.type === 'diff' ? Object.assign({}, r, { on: false }) : r);
+  t0.wantFreeDays = 4;
+  // Manually close 2 full days (Mon + Tue => 14 slots); remaining 3 days = 21h >= 15h => maxTotalFree = 2
+  for (let d = 0; d < 2; d++) for (let p = 0; p < +st.school.P; p++) t0.av[`${d}-${p}`] = 1;
+  const recRes = EP.reconcileTeacherFreeDayTarget(st, t0);
+  assert.equal(recRes.clamped, true);
+  assert.equal(t0.wantFreeDays, 2, 'reconcileTeacherFreeDayTarget must clamp stale wantFreeDays=4 down to feasible maxTotalFree=2');
+
+  // 4. Direct-Address & Guaranteed-Fix simulation engine produces exact addresses and verified remedies
+  const stUn = EP.demo();
+  // Unplace one placed block where a direct or 1-step exact slot exists
+  const placedKeys = Object.keys(stUn.place || {});
+  if (placedKeys.length > 0) {
+    const victimBid = placedKeys[0];
+    delete stUn.place[victimBid];
+    const sug = EP.analyzeUnplacedSuggestions(stUn);
+    assert.ok(Array.isArray(sug.directFixes) && sug.directFixes.length >= 1, 'directFixes must analyze unplaced blocks');
+    const fix0 = sug.byBlock[victimBid] || sug.directFixes[0];
+    assert.ok(fix0.address && fix0.address.includes('→'), `Expected direct breadcrumb address, got: ${fix0.address}`);
+    assert.equal(fix0.guaranteed, true, 'Freed valid slot must produce a verified guaranteed=true fix');
+  }
+
+  // 5. Verify stateToV3Project forwards dutyDay and candidatePatterns, and applyV3SolutionToState updates card.pattern
   st.teachers[0].role = 'ogretmen';
   st.teachers[0].dutyExempt = false;
   st.teachers[0].dutyD = '2';
@@ -527,7 +561,6 @@ test('app.js & solver-bridge: solverMode selector, dutyDay, multi-pattern candid
   const v3Card = v3.assignments.find(a => a.id === card4h.id);
   assert.ok(Array.isArray(v3Card.candidatePatterns) && v3Card.candidatePatterns.includes('2+2'), 'Auto block card must forward candidatePatterns');
 
-  // Simulate OR-Tools returning chosenPatterns = { [card4h.id]: '2+2' }
   const fakeBest = {
     placements: {
       [`${card4h.id}:0`]: { day: 0, period: 0, roomId: null },
@@ -536,7 +569,8 @@ test('app.js & solver-bridge: solverMode selector, dutyDay, multi-pattern candid
     chosenPatterns: { [card4h.id]: '2+2' }
   };
   EP.applyV3SolutionToState(st, fakeBest, true, v3);
-  assert.equal(card4h.pattern, '2+2', 'applyV3SolutionToState must update card.pattern when OR-Tools selects an alternative pattern');
+  assert.equal(card4h.pattern, '2+2', 'applyV3SolutionToState must update card.pattern when solver selects an alternative pattern');
 });
+
 
 

@@ -50,11 +50,18 @@ export class MultiSolverEngine {
 
   async healthCheckAll() {
     const entries = [...this.adapters.entries()];
-    const results = await Promise.all(entries.map(async ([id, adapter]) => {
-      const hc = await adapter.healthCheck();
-      return [id, { ...hc, capabilities: adapter.getCapabilities() }];
-    }));
-    return Object.fromEntries(results);
+    const results = [];
+    const queue = [...entries];
+    const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
+      while (queue.length > 0) {
+        const [id, adapter] = queue.shift();
+        const hc = await adapter.healthCheck();
+        results.push([id, { ...hc, capabilities: adapter.getCapabilities() }]);
+      }
+    });
+    await Promise.all(workers);
+    const ordered = entries.map(([id]) => results.find(r => r[0] === id));
+    return Object.fromEntries(ordered);
   }
 
   /**
@@ -65,7 +72,7 @@ export class MultiSolverEngine {
     const cpus = os.cpus().length || 2;
     const freeMemGB = os.freemem() / (1024 ** 3);
     const byCpu = Math.max(1, Math.floor(cpus / 2));
-    const byRam = Math.max(1, Math.floor(freeMemGB / 1.5));
+    const byRam = Math.max(1, Math.floor(freeMemGB / 1.1));
     return Math.max(1, Math.min(requestedMax, byCpu, byRam, 4));
   }
 
@@ -275,7 +282,8 @@ export class MultiSolverEngine {
       const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
         while (queue.length > 0 && !this.cancelled && !autoStopped && remainingSec() >= 2) {
           const eid = queue.shift();
-          const r = await this._runEngine(eid, solverInput, Math.min(remainingSec(), options.perEngineSeconds || remainingSec()), callbacks);
+          const fairShare = Math.max(3, Math.ceil((remainingSec() * concurrency) / Math.max(1, queue.length + 1)));
+          const r = await this._runEngine(eid, solverInput, Math.min(remainingSec(), options.perEngineSeconds || remainingSec(), fairShare), callbacks);
           if (r) allResults.push(r);
           if (stopWhenComplete && r?.evaluation?.validation?.isValid) {
             autoStopped = true;
@@ -336,29 +344,86 @@ export class MultiSolverEngine {
         }
       }
     } else if (mode === SolverMode.ULTIMATE) {
-      const order = selectedEngines || ['ortools', 'timefold', 'choco', 'minizinc', 'highs'];
-      const perEngine = Math.max(4, totalBudgetSec / order.length);
-      for (const eid of order) {
-        if (this.cancelled || remainingSec() < 2) break;
-        if (stopWhenComplete && this.bestValid?.evaluation?.validation?.isValid) break;
-        // Eğer elde geçerli çözüm varsa ve motor hint destekliyorsa warm-start ver
-        const adapter = this.adapters.get(eid);
-        let runInput = solverInput;
-        if (this.bestValid?.evaluation?.validation?.isValid && adapter?.getCapabilities().supportsHints) {
-          runInput = {
-            ...solverInput,
-            blocks: solverInput.blocks.map(b => ({
+      const hasBuildingTransitions = (solverInput.buildings || []).some(
+        b => Object.values(b.transitionPeriods || {}).some(v => Number(v) > 0)
+      );
+      const rawOrder = (selectedEngines && selectedEngines.length ? selectedEngines : SOLVER_ORDER).filter(eid => {
+        const ad = this.adapters.get(eid);
+        if (!ad) return false;
+        if (hasBuildingTransitions && ad.getCapabilities().supportsBuildingTransitions === false) return false;
+        return true;
+      });
+      const order = rawOrder.length ? rawOrder : ['ortools'];
+      const hasTimefold = order.includes('timefold');
+      const racers = order.filter(id => id !== 'timefold');
+      // Büyük okullarda (350+ blok) MIP/FD motorlarının RAM şişirmesini önlemek için uygun ölçekli motorları yarıştır, küçük/orta okulda 6 motorun tamamını koş
+      const bCount = (solverInput.blocks || []).length;
+      const activeRacers = bCount > 420
+        ? racers.filter(id => id === 'ortools' || id === 'choco' || id === 'highs')
+        : racers;
+      const concurrency = this.computeSafeConcurrency(options.maxConcurrency || 3);
+      const queue = [...(activeRacers.length ? activeRacers : ['ortools'])];
+      let autoStopped = false;
+      const wave1Share = hasTimefold && !stopWhenComplete ? Math.max(4, totalBudgetSec * 0.74) : totalBudgetSec;
+      const perRacerSec = stopWhenComplete
+        ? totalBudgetSec
+        : Math.max(4, Math.min(wave1Share, (wave1Share * concurrency) / Math.max(1, queue.length)));
+
+      const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+        while (queue.length > 0 && !this.cancelled && !autoStopped && remainingSec() >= 2) {
+          const eid = queue.shift();
+          const adapter = this.adapters.get(eid);
+          let runInput = solverInput;
+          if (eid !== 'ortools' && this.bestValid?.evaluation?.validation?.isValid && adapter?.getCapabilities().supportsHints) {
+            runInput = {
+              ...solverInput,
+              blocks: solverInput.blocks.map(b => ({
+                ...b,
+                hintPlacement: this.bestValid.placements[b.blockId] || b.hintPlacement
+              })),
+              options: { ...(solverInput.options || {}), useHints: true }
+            };
+          }
+          const budget = eid === 'ortools' && !stopWhenComplete
+            ? Math.min(remainingSec(), Math.max(perRacerSec, totalBudgetSec * 0.5))
+            : Math.min(remainingSec(), perRacerSec);
+          const r = await this._runEngine(eid, runInput, budget, callbacks);
+          if (r) allResults.push(r);
+          if (stopWhenComplete && r?.evaluation?.validation?.isValid) {
+            autoStopped = true;
+            for (const runningAd of [...this.runningAdapters]) {
+              runningAd.cancel().catch(() => {});
+            }
+            break;
+          }
+        }
+      });
+      await Promise.all(workers);
+
+      // Faz 2: Timefold metaheuristik kalite cilası (sabit süreli modda veya henüz tam çözüm bulunamadıysa)
+      const provenOptimal = this.bestValid?.status === SolverStatus.OPTIMAL && (this.bestValid?.evaluation?.qualityScore ?? 0) >= 99.2;
+      if (hasTimefold && !this.cancelled && !autoStopped && !provenOptimal && remainingSec() >= 3) {
+        const tfAdapter = this.adapters.get('timefold');
+        let tfInput = solverInput;
+        if (this.bestValid?.placements && tfAdapter?.getCapabilities().supportsHints) {
+          const baseForTf = this.bestValid.effectiveInput || solverInput;
+          tfInput = {
+            ...baseForTf,
+            blocks: baseForTf.blocks.map(b => ({
               ...b,
               hintPlacement: this.bestValid.placements[b.blockId] || b.hintPlacement
             })),
-            options: { ...(solverInput.options || {}), useHints: true }
+            options: { ...(baseForTf.options || {}), useHints: true }
           };
         }
-        const r = await this._runEngine(eid, runInput, Math.min(perEngine, remainingSec()), callbacks);
-        if (r) allResults.push(r);
-        if (stopWhenComplete && r?.evaluation?.validation?.isValid) break;
+        const rTf = await this._runEngine('timefold', tfInput, Math.max(3, remainingSec()), callbacks);
+        if (rTf) {
+          if (this.bestValid?.chosenPatterns && !rTf.chosenPatterns) rTf.chosenPatterns = this.bestValid.chosenPatterns;
+          allResults.push(rTf);
+        }
       }
-      passLog.push({ pass: 7, name: `Ultimate (${order.join(' → ')})`, resultsCount: allResults.length });
+      strategyNote = `Tam otomatik çoklu motor portföyü (${order.join(' + ')})`;
+      passLog.push({ pass: 7, name: `Otomatik Tüm Motorlar (${order.join(' + ')})`, resultsCount: allResults.length });
     }
 
     // PASS 7: Tüm sonuçları bağımsız doğrulayıcı ve 100 puan kalite sistemiyle sırala

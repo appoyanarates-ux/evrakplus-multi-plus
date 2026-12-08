@@ -171,9 +171,12 @@ def _build_day_envelope(model, tag, occ_list):
         has_before = pref[m_left]
         has_after = suff[m_right]
         is_gap = model.NewBoolVar(f"gap_{tag}_{p}")
+        model.Add(is_gap <= has_before)
+        model.Add(is_gap <= has_after)
         if occ_list[p] is None:
             model.Add(is_gap >= has_before + has_after - 1)
         else:
+            model.Add(is_gap + occ_list[p] <= 1)
             model.Add(is_gap >= has_before + has_after - occ_list[p] - 1)
         day_gaps.append(is_gap)
 
@@ -510,7 +513,14 @@ def _stream_fast_constructive(data, start_t0):
     pg_fixed_dp = {}
 
     r_closed_map = {rid: set(r.get("closedSlots", [])) for rid, r in rooms.items()}
-    t_pref_free = {tid: set(t.get("preferredFreeSlots", [])) for tid, t in teachers.items()}
+    t_pref_free = {tid: set(t.get("preferredFreeSlots", [])) for rid_k, (tid, t) in enumerate(teachers.items())}
+    t_avoid_days = {tid: set(int(x) for x in (t.get("avoidDays") or [])) for tid, t in teachers.items()}
+    t_duty_day = {tid: (int(t["dutyDay"]) if t.get("dutyDay") is not None else -1) for tid, t in teachers.items()}
+    auto_free_seed = bool((data.get("options") or {}).get("autoFreeDayForOpenTeachers"))
+    t_wants_compact_days = {
+        tid: (int(t.get("wantFreeDays") or 0) > 0 or auto_free_seed)
+        for tid, t in teachers.items()
+    }
 
     def check_and_pick_room(bi, d, p):
         b = blocks[bi]
@@ -609,12 +619,129 @@ def _stream_fast_constructive(data, start_t0):
 
         return True, b.get("roomId")
 
+    def score_slot(bi, d, p):
+        b = blocks[bi]
+        cid = b["classId"]
+        sg = b.get("studentGroupId")
+        t_ids = block_tids[bi]
+        length = int(b["length"])
+        sf_map = forbid_soft.get(b["subjectKey"], {})
+        sc = p * 0.55
+        if sg is None:
+            if p == 0 or (cid, d, p - 1) in c_busy_full or (cid, d, p + length) in c_busy_full:
+                sc -= 6.0
+            elif c_day_load[(cid, d)] > 0:
+                sc += 5.0
+        for k in range(length):
+            if (p + k) in sf_map:
+                sc += sf_map[p + k]
+            for tid in t_ids:
+                if f"{d}-{p + k}" in t_pref_free.get(tid, ()):
+                    sc += 20
+        for tid in t_ids:
+            if d in t_avoid_days.get(tid, ()):
+                sc += 12
+            if t_day_load[(tid, d)] > 0:
+                adj = ((tid, d, p - 1) in t_busy) or ((tid, d, p + length) in t_busy)
+                sc += -14 if adj else 8
+                if t_wants_compact_days.get(tid):
+                    sc -= 5
+            else:
+                if t_duty_day.get(tid, -1) == d:
+                    sc -= 4
+                elif t_wants_compact_days.get(tid):
+                    sc += 4
+        return sc
+
+    c_owner = {}  # (cid, d, pk) -> bi
+    t_owner = {}  # (tid, d, pk) -> bi
+    aid_day_cnt = defaultdict(int)
+    c_subj_day_cnt = defaultdict(int)
+
+    def apply_place(bi, d, p, rid):
+        b = blocks[bi]
+        cid = b["classId"]
+        sg = b.get("studentGroupId")
+        t_ids = block_tids[bi]
+        length = int(b["length"])
+        sk = b["subjectKey"]
+        aid = b["assignmentId"]
+        placements[b["blockId"]] = {"day": d, "period": p, "roomId": rid}
+        if b.get("parallelGroupId"):
+            pg_fixed_dp[b["parallelGroupId"]] = (d, p)
+        aid_day_cnt[(aid, d)] += 1
+        aid_days[aid].add(d)
+        c_subj_day_cnt[(cid, sk, d)] += 1
+        c_subj_days[(cid, sk)].add(d)
+        if sg is None:
+            c_day_load[(cid, d)] += length
+        bid = rooms[rid].get("buildingId") if (rid and rid in rooms) else None
+        for k in range(length):
+            pk = p + k
+            if sg is None:
+                c_busy_full.add((cid, d, pk))
+                c_owner[(cid, d, pk)] = bi
+            else:
+                c_busy_grp[(cid, d, pk)].add(sg)
+            for tid in t_ids:
+                t_busy.add((tid, d, pk))
+                t_owner[(tid, d, pk)] = bi
+                if bid:
+                    t_day_bldg[(tid, d)][pk] = bid
+            if rid:
+                r_busy.add((rid, d, pk))
+        for tid in t_ids:
+            t_day_load[(tid, d)] += length
+
+    def remove_place(bi):
+        b = blocks[bi]
+        old = placements.pop(b["blockId"], None)
+        if not old:
+            return None
+        d, p, rid = old["day"], old["period"], old.get("roomId")
+        cid = b["classId"]
+        sg = b.get("studentGroupId")
+        t_ids = block_tids[bi]
+        length = int(b["length"])
+        sk = b["subjectKey"]
+        aid = b["assignmentId"]
+        aid_day_cnt[(aid, d)] -= 1
+        if aid_day_cnt[(aid, d)] <= 0:
+            aid_days[aid].discard(d)
+        c_subj_day_cnt[(cid, sk, d)] -= 1
+        if c_subj_day_cnt[(cid, sk, d)] <= 0:
+            c_subj_days[(cid, sk)].discard(d)
+        if sg is None:
+            c_day_load[(cid, d)] -= length
+        for k in range(length):
+            pk = p + k
+            if sg is None:
+                c_busy_full.discard((cid, d, pk))
+                c_owner.pop((cid, d, pk), None)
+            else:
+                c_busy_grp[(cid, d, pk)].discard(sg)
+            for tid in t_ids:
+                t_busy.discard((tid, d, pk))
+                t_owner.pop((tid, d, pk), None)
+                t_day_bldg[(tid, d)].pop(pk, None)
+            if rid:
+                r_busy.discard((rid, d, pk))
+        for tid in t_ids:
+            t_day_load[(tid, d)] -= length
+        return old
+
+    t_total_load = defaultdict(int)
+    for bi, b in enumerate(blocks):
+        for tid in block_tids[bi]:
+            t_total_load[tid] += int(b["length"])
+
     order = sorted(
         range(total_b),
         key=lambda i: (
             0 if blocks[i].get("locked") else (1 if blocks[i].get("parallelGroupId") else 2),
             len(static_dps[i]),
-            -int(blocks[i]["length"])
+            -int(blocks[i]["length"]),
+            -max((t_total_load[tid] for tid in block_tids[i]), default=0)
         )
     )
 
@@ -625,60 +752,74 @@ def _stream_fast_constructive(data, start_t0):
 
     for bi in order:
         b = blocks[bi]
-        cid = b["classId"]
-        sg = b.get("studentGroupId")
-        t_ids = block_tids[bi]
-        length = int(b["length"])
-        sk = b["subjectKey"]
-        sf_map = forbid_soft.get(sk, {})
-
         best_choice = None
         best_score = 1e12
         for (d, p) in static_dps[bi]:
             ok, rid = check_and_pick_room(bi, d, p)
             if not ok:
                 continue
-            sc = p * 0.4
-            for k in range(length):
-                if (p + k) in sf_map:
-                    sc += sf_map[p + k]
-                for tid in t_ids:
-                    if f"{d}-{p + k}" in t_pref_free.get(tid, ()):
-                        sc += 20
-            for tid in t_ids:
-                if t_day_load[(tid, d)] > 0:
-                    adj = ((tid, d, p - 1) in t_busy) or ((tid, d, p + length) in t_busy)
-                    sc += -12 if adj else 8
+            sc = score_slot(bi, d, p)
             if best_choice is None or sc < best_score:
                 best_score = sc
                 best_choice = (d, p, rid)
 
+        if best_choice is None and not b.get("locked") and not b.get("parallelGroupId"):
+            # 1-adimli hizli Kempe / tahliye onarimi: tek bir kilitsiz engelleyici blogu baska bos yere kaydir
+            cid = b["classId"]
+            sg = b.get("studentGroupId")
+            t_ids = block_tids[bi]
+            length = int(b["length"])
+            for (d, p) in static_dps[bi]:
+                blockers = set()
+                if sg is None:
+                    for k in range(length):
+                        ob = c_owner.get((cid, d, p + k))
+                        if ob is not None:
+                            blockers.add(ob)
+                for tid in t_ids:
+                    for k in range(length):
+                        ob = t_owner.get((tid, d, p + k))
+                        if ob is not None:
+                            blockers.add(ob)
+                if len(blockers) != 1:
+                    continue
+                bj = next(iter(blockers))
+                if blocks[bj].get("locked") or blocks[bj].get("parallelGroupId"):
+                    continue
+                saved_bj = remove_place(bj)
+                if not saved_bj:
+                    continue
+                ok_bi, rid_bi = check_and_pick_room(bi, d, p)
+                relocated = False
+                if ok_bi:
+                    apply_place(bi, d, p, rid_bi)
+                    best_bj = None
+                    best_bj_sc = 1e12
+                    for (d2, p2) in static_dps[bj]:
+                        if d2 == saved_bj["day"] and p2 == saved_bj["period"]:
+                            continue
+                        ok2, rid2 = check_and_pick_room(bj, d2, p2)
+                        if ok2:
+                            sc2 = score_slot(bj, d2, p2)
+                            if best_bj is None or sc2 < best_bj_sc:
+                                best_bj_sc = sc2
+                                best_bj = (d2, p2, rid2)
+                    if best_bj is not None:
+                        apply_place(bj, best_bj[0], best_bj[1], best_bj[2])
+                        relocated = True
+                    else:
+                        remove_place(bi)
+                if relocated:
+                    best_choice = ("__already_applied__", 0, None)
+                    break
+                apply_place(bj, saved_bj["day"], saved_bj["period"], saved_bj.get("roomId"))
+
         if best_choice is None:
             continue
 
-        d, p, rid = best_choice
-        placements[b["blockId"]] = {"day": d, "period": p, "roomId": rid}
-        if b.get("parallelGroupId"):
-            pg_fixed_dp[b["parallelGroupId"]] = (d, p)
-        aid_days[b["assignmentId"]].add(d)
-        c_subj_days[(cid, sk)].add(d)
-        if sg is None:
-            c_day_load[(cid, d)] += length
-        bid = rooms[rid].get("buildingId") if (rid and rid in rooms) else None
-        for k in range(length):
-            pk = p + k
-            if sg is None:
-                c_busy_full.add((cid, d, pk))
-            else:
-                c_busy_grp[(cid, d, pk)].add(sg)
-            for tid in t_ids:
-                t_busy.add((tid, d, pk))
-                if bid:
-                    t_day_bldg[(tid, d)][pk] = bid
-            if rid:
-                r_busy.add((rid, d, pk))
-        for tid in t_ids:
-            t_day_load[(tid, d)] += length
+        if best_choice[0] != "__already_applied__":
+            d, p, rid = best_choice
+            apply_place(bi, d, p, rid)
 
         cnt = len(placements)
         if cnt % step == 0 or cnt == total_b:
@@ -1551,7 +1692,9 @@ def solve_with_pattern_choices(data, t0, time_budget):
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = max(1.5, float(time_budget))
     num_workers = int(options.get("numWorkers") or 0)
-    solver.parameters.num_search_workers = num_workers if num_workers > 0 else max(1, min(12, os.cpu_count() or 4))
+    cpu_total = os.cpu_count() or 4
+    ui_safe_cpus = max(1, cpu_total - 1) if cpu_total >= 4 else max(1, cpu_total)
+    solver.parameters.num_search_workers = num_workers if num_workers > 0 else max(1, min(12, ui_safe_cpus))
     solver.parameters.random_seed = int(options.get("seed") or 42)
     solver.parameters.symmetry_level = 2
     solver.parameters.linearization_level = 1
@@ -1641,7 +1784,9 @@ def solve_instance(data):
     time_limit = float(options.get("timeLimitSeconds") or 120)
     num_workers_opt = int(options.get("numWorkers") or 0)
     max_auto_workers = 16 if improve_mode else 12
-    resolved_workers = num_workers_opt if num_workers_opt > 0 else max(1, min(max_auto_workers, os.cpu_count() or 4))
+    cpu_total = os.cpu_count() or 4
+    ui_safe_cpus = max(1, cpu_total - 1) if cpu_total >= 4 else max(1, cpu_total)
+    resolved_workers = num_workers_opt if num_workers_opt > 0 else max(1, min(max_auto_workers, ui_safe_cpus))
 
     emit("SOLVER_STARTED", {
         "totalBlocks": len(blocks),
@@ -1666,7 +1811,7 @@ def solve_instance(data):
             if len(climb_pl) > len(seed_placements):
                 seed_placements = climb_pl
 
-    use_seed_hints = len(seed_placements) == len(blocks) and len(blocks) > 0
+    use_seed_hints = len(blocks) > 0 and len(seed_placements) >= max(1, int(len(blocks) * 0.65))
 
     cmaps = _extract_constraint_maps(constraints, lunch_after)
     diff_day_active = cmaps["diff_hard"]
@@ -2012,20 +2157,43 @@ def solve_instance(data):
         dmin = int(t.get("dmin") or 0)
         dmax = int(t.get("dmax") or P)
         cmax = int(t.get("cmax") or 0)
-        closed_days_cnt = sum(1 for d in range(D) if all(f"{d}-{p}" in t_closed for p in range(P)))
+        eff_dmax = max(1, min(P, dmax))
         assigned_h = teacher_assigned_hours.get(tid, 0)
         min_req_days = teacher_min_days.get(tid, 1 if assigned_h > 0 else 0)
 
-        want_free = max(0, min(D - 1, int(t.get("wantFreeDays") or 0)))
-        eff_dmax = max(1, min(P, dmax))
-        min_days_cap = ((assigned_h + eff_dmax - 1) // eff_dmax) if assigned_h > 0 else 0
+        # Manuel kapatilan tam ve kismi gunlerin gercek acik saat kapasitesini hesapla
+        open_day_caps = sorted(
+            [
+                min(eff_dmax, sum(1 for p in range(P) if f"{d}-{p}" not in t_closed))
+                for d in range(D)
+                if any(f"{d}-{p}" not in t_closed for p in range(P))
+            ],
+            reverse=True
+        )
+        closed_days_cnt = D - len(open_day_caps)
+        open_days_cnt = max(1, len(open_day_caps))
+
+        min_days_cap = 0
+        if assigned_h > 0:
+            acc_cap = 0
+            for dc in open_day_caps:
+                acc_cap += dc
+                min_days_cap += 1
+                if acc_cap >= assigned_h:
+                    break
+            if acc_cap < assigned_h:
+                min_days_cap = open_days_cnt
+
         min_needed_days = max(min_days_cap, min_req_days, 1 if assigned_h > 0 else 0)
+        max_feasible_free = max(0, D - min_needed_days) if assigned_h > 0 else max(0, D - 1)
+        raw_want_free = max(0, min(D - 1, int(t.get("wantFreeDays") or 0)))
+        # Manuel kapatilan gun/saatler nedeniyle hedef asildiysa gercek kapasiteye (max_feasible_free) otomatik uyarla
+        want_free = min(raw_want_free, max_feasible_free)
         can_optimize_days = assigned_h > 0 and D > 1 and min_needed_days < D
         if want_free == 0 and closed_days_cnt == 0 and auto_free_open and can_optimize_days:
-            want_free = 1
+            want_free = min(1, max_feasible_free)
         compact_days = bool(t.get("compactDays")) or improve_mode
 
-        open_days_cnt = max(1, D - closed_days_cnt)
         if auto_free_open and can_optimize_days:
             exp_days = max(1, min(open_days_cnt, min_needed_days))
         elif want_free > 0:
@@ -2081,7 +2249,7 @@ def solve_instance(data):
                     udmin = model.NewIntVar(0, req_dmin, f"udmin_{tid}_{d}")
                     model.Add(udmin >= req_dmin * wday - sum(active_day))
                     penalties.append(udmin * (95 if improve_mode else 75))
-                elif assigned_h >= 8 and len(active_day) >= 2:
+                elif assigned_h >= 6 and len(active_day) >= 2:
                     shr = model.NewIntVar(0, 2, f"shr_{tid}_{d}")
                     model.Add(shr >= 2 * wday - sum(active_day))
                     penalties.append(shr * (35 if improve_mode else 18))
@@ -2122,18 +2290,24 @@ def solve_instance(data):
                 model.Add(empty_duty + wday_by_d[dd] >= 1)
                 penalties.append(empty_duty * (45 if improve_mode else 35))
 
+        # Cift ceza binmesini (double-penalty) onleyerek once birincil want_free hedefini, ardindan mumkunse ek bos gunleri odullendir
         if want_free > 0 and working_day_vars and D > 1:
             target_max_days = max(1, D - want_free)
             excess_days = model.NewIntVar(0, D, f"exday_{tid}")
             model.Add(excess_days >= sum(working_day_vars) - target_max_days)
             penalties.append(excess_days * free_day_weight)
-        if (auto_free_open or improve_mode) and can_optimize_days and working_day_vars:
-            max_free_weight = (180 if improve_mode else 140) if auto_free_open else 60
+            if (auto_free_open or improve_mode) and can_optimize_days and target_max_days > min_needed_days:
+                bonus_w = 55 if auto_free_open else 28
+                extra_work_days = model.NewIntVar(0, D, f"mxday_{tid}")
+                model.Add(extra_work_days >= sum(working_day_vars) - min_needed_days)
+                penalties.append(extra_work_days * bonus_w)
+        elif (auto_free_open or improve_mode) and can_optimize_days and working_day_vars:
+            max_free_weight = (195 if improve_mode else 155) if auto_free_open else 55
             extra_work_days = model.NewIntVar(0, D, f"mxday_{tid}")
             model.Add(extra_work_days >= sum(working_day_vars) - min_needed_days)
             penalties.append(extra_work_days * max_free_weight)
 
-    # Sinif gunluk maks ders (dmax) ve gun ici bosluk cezasi
+    # Sinif gunluk maks ders (dmax), sabah 1. dersten baslama (kompaktlik) ve gun ici bosluk cezasi
     for cid, cls in classes.items():
         dmax = int(cls.get("dmax") or P)
         cls_gap_lim = cls.get("maxDailyGaps")
@@ -2155,7 +2329,14 @@ def solve_instance(data):
             if improve_mode and P >= 6 and occ_c[P - 1] is not None:
                 penalties.append(occ_c[P - 1] * 2)
 
-            _, c_gaps = _build_day_envelope(model, f"c_{cid}_{d}", occ_c)
+            wday_c, c_gaps = _build_day_envelope(model, f"c_{cid}_{d}", occ_c)
+            if wday_c is not None and len(active_c) >= 2:
+                first_open_p = next((p for p in range(P) if occ_c[p] is not None), None)
+                if first_open_p is not None and occ_c[first_open_p] is not wday_c:
+                    cls_late = model.NewBoolVar(f"cls_ls_{cid}_{d}")
+                    model.Add(cls_late >= wday_c - occ_c[first_open_p])
+                    penalties.append(cls_late * (22 if improve_mode else 12))
+
             for gvar in c_gaps:
                 penalties.append(gvar * class_gap_weight)
             if c_gaps and cls_gap_lim is not None:
@@ -2165,10 +2346,26 @@ def solve_instance(data):
                     model.Add(ex_cg >= sum(c_gaps) - cgl)
                     penalties.append(ex_cg * 140)
 
+    # En kisitli bloklardan (kilitli -> paralel -> dar adayli -> uzun bloklu) baslayan arama stratejisi
+    ordered_bis = sorted(
+        range(len(blocks)),
+        key=lambda bi: (
+            0 if blocks[bi].get("locked") else (1 if blocks[bi].get("parallelGroupId") else 2),
+            len(x_vars[bi]),
+            -int(blocks[bi]["length"])
+        )
+    )
+    decision_vars = []
+    for bi in ordered_bis:
+        for dp in sorted(x_vars[bi].keys()):
+            decision_vars.append(x_vars[bi][dp])
+    if decision_vars:
+        model.AddDecisionStrategy(decision_vars, cp_model.CHOOSE_FIRST, cp_model.SELECT_MAX_VALUE)
+
     if penalties:
         model.Minimize(sum(penalties))
 
-    # 11. Cozucu yapilandirmasi (cok cekirdekli LNS + simetri kirma + lineer kesiler)
+    # 11. Cozucu yapilandirmasi (cok cekirdekli LNS + ipucu onarimi + simetri kirma + guclu kesiler)
     has_pat_cands = bool(data.get("patternCandidates"))
     spent_sec = max(0.0, time.time() - t0)
     rem_total = max(1.5, time_limit - spent_sec) if time_limit > 0 else 0.0
@@ -2182,7 +2379,11 @@ def solve_instance(data):
     solver.parameters.num_search_workers = resolved_workers
     solver.parameters.random_seed = int(options.get("seed") or 42)
     solver.parameters.symmetry_level = 2
-    solver.parameters.linearization_level = 1
+    solver.parameters.linearization_level = 2 if (improve_mode or len(blocks) <= 420) else 1
+    if hasattr(solver.parameters, "repair_hint"):
+        solver.parameters.repair_hint = True
+    if hasattr(solver.parameters, "cp_model_probing_level"):
+        solver.parameters.cp_model_probing_level = 2
 
     callback = SolutionStreamer(
         x_vars,
