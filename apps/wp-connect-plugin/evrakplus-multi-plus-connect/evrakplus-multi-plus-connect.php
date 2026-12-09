@@ -4,7 +4,7 @@
  * Plugin URI: https://www.evrakplus.com/ders-dagitim-multi-plus/
  * Description: DersMatrix Ultimate masaustu, web ve PWA uygulamalari icin guvenli PKCE uyelik dogrulama, imzali yetki belgesi ve bulut senkronizasyon REST API eklentisi.
  * Version: 2.9.8
- * Requires PHP: 8.1
+ * Requires PHP: 7.4
  * Author: EvrakPlus
  * Author URI: https://www.evrakplus.com/
  * License: GPLv2 or later
@@ -116,7 +116,7 @@ function ep_mp_ensure_telemetry_tables(): void {
     dbDelta($sql_daily);
 }
 
-add_action('plugins_loaded', function (): void {
+add_action('admin_init', function (): void {
     if (get_option('ep_mp_schema_ver') !== EP_MP_VERSION) {
         ep_mp_ensure_telemetry_tables();
         update_option('ep_mp_schema_ver', EP_MP_VERSION, false);
@@ -157,13 +157,13 @@ function ep_mp_issue_access_token(int $user_id, string $device_id): string {
     return "$header.$payload.$sig";
 }
 
-function ep_mp_verify_access_token(WP_REST_Request $req): array|WP_Error {
+function ep_mp_verify_access_token(WP_REST_Request $req) {
     $https = ep_mp_require_https();
     if (is_wp_error($https)) {
         return $https;
     }
     $auth = (string)$req->get_header('authorization');
-    if (!str_starts_with($auth, 'Bearer ')) {
+    if (substr($auth, 0, 7) !== 'Bearer ') {
         return new WP_Error('unauthorized', 'Erisim belirteci eksik.', ['status' => 401]);
     }
     $jwt = trim(substr($auth, 7));
