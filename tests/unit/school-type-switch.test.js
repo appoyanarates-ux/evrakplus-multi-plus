@@ -572,5 +572,54 @@ test('app.js & solver-bridge: automatic all-engine UI (no user engine selector),
   assert.equal(card4h.pattern, '2+2', 'applyV3SolutionToState must update card.pattern when solver selects an alternative pattern');
 });
 
+test('app.js & reports-doc.js: custom teacher ordering in Ogretmenler reflects in Ogretmen Carsaf export', async () => {
+  const h = createAppHarness();
+  await new Promise(r => setTimeout(r, 40));
+  const viewEl = h.elements.get('#view');
+
+  await h.dispatchClick({ tagName: 'A', dataset: { step: 'teachers' } });
+  await h.dispatchClick({ tagName: 'BUTTON', dataset: { act: 'tViewMode', v: 'sort' } });
+  assert.ok(viewEl.innerHTML.includes('tsort-row'), 'Teacher sort view must render sortable rows');
+  assert.ok(viewEl.innerHTML.includes('data-act="sortTeachers"'), 'Teacher sort view must expose quick sort buttons');
+
+  await new Promise(r => setTimeout(r, 320));
+  let st = JSON.parse(h.storage.get('evrakplus.multiplus.ui.v3'));
+  assert.ok(st.teachers.length >= 3, 'Demo must have at least 3 teachers');
+  const firstId = st.teachers[0].id;
+  const thirdId = st.teachers[2].id;
+
+  // Move 1st teacher down via button, and move 3rd teacher to #1 via rank input
+  await h.dispatchClick({ tagName: 'BUTTON', dataset: { act: 'moveTDown', id: firstId } });
+  await h.dispatchChange({ dataset: { tsortPos: thirdId }, value: '1' });
+  await new Promise(r => setTimeout(r, 320));
+
+  st = JSON.parse(h.storage.get('evrakplus.multiplus.ui.v3'));
+  assert.equal(st.teachers[0].id, thirdId, 'Teacher moved to position 1 via rank input must become first');
+  assert.equal(st.teachers[2].id, firstId, 'Original first teacher moved down must shift accordingly');
+
+  // Switch to Raporlar -> Öğretmen Çarşaf and verify rendered order matches S.teachers exactly
+  await h.dispatchClick({ tagName: 'BUTTON', dataset: { act: 'openTeacherSheetReport' } });
+  assert.ok(viewEl.innerHTML.includes('data-act="goTeacherSort"'), 'Öğretmen Çarşaf tab must expose edit-order shortcut');
+
+  const EP = h.ctx.EP || h.ctx.EvrakPlus;
+  const sheetHtml = EP.docsFor(st, 'ts', '');
+  const expectedNames = st.teachers.map(t => t.name.toLocaleUpperCase('tr'));
+  let lastPos = -1;
+  for (const nm of expectedNames) {
+    const idx = sheetHtml.indexOf(`>${nm}<`);
+    assert.ok(idx > lastPos, `Öğretmen Çarşaf row order mismatch for ${nm}`);
+    lastPos = idx;
+  }
+
+  // Test A->Z quick sort
+  await h.dispatchClick({ tagName: 'BUTTON', dataset: { act: 'goTeacherSort' } });
+  await h.dispatchClick({ tagName: 'BUTTON', dataset: { act: 'sortTeachers', v: 'name_asc' } });
+  await new Promise(r => setTimeout(r, 320));
+  const stSorted = JSON.parse(h.storage.get('evrakplus.multiplus.ui.v3'));
+  const namesAfter = stSorted.teachers.map(t => t.name);
+  const expectedAlpha = namesAfter.slice().sort((a, b) => a.localeCompare(b, 'tr', { sensitivity: 'base' }));
+  assert.deepEqual(namesAfter, expectedAlpha, 'sortTeachers name_asc must sort teachers in Turkish A->Z order');
+});
+
 
 

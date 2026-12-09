@@ -4,12 +4,18 @@ const { execFileSync } = require('node:child_process');
 
 function findRcedit() {
   const candidates = [];
-  const ebCache = process.env.ELECTRON_BUILDER_CACHE || 'D:\\evrakplus-build\\eb-cache';
-  const winCodeSign = path.join(ebCache, 'winCodeSign');
-  if (fs.existsSync(winCodeSign)) {
-    for (const d of fs.readdirSync(winCodeSign)) {
-      const p = path.join(winCodeSign, d, 'rcedit-x64.exe');
-      if (fs.existsSync(p)) candidates.push(p);
+  const cacheDirs = [
+    process.env.ELECTRON_BUILDER_CACHE,
+    'D:\\evrakplus-build\\eb-cache',
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'electron-builder', 'Cache') : ''
+  ].filter(Boolean);
+  for (const ebCache of cacheDirs) {
+    const winCodeSign = path.join(ebCache, 'winCodeSign');
+    if (fs.existsSync(winCodeSign)) {
+      for (const d of fs.readdirSync(winCodeSign)) {
+        const p = path.join(winCodeSign, d, 'rcedit-x64.exe');
+        if (fs.existsSync(p)) candidates.push(p);
+      }
     }
   }
   return candidates[0] || null;

@@ -515,4 +515,13 @@ td.bad{box-shadow:inset 0 0 0 3px var(--err)}
 .avail-sheet td.as-c.k2{background:var(--warnBg);color:var(--warn)}
 .addr-badge{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:600;padding:2px 8px;border-radius:6px;background:light-dark(#eff6ff,#1e293b);color:light-dark(#1d4ed8,#93c5fd);border:1px solid light-dark(#bfdbfe,#334155);margin-top:4px}
 .guar-badge{display:inline-flex;align-items:center;gap:3px;font-size:11px;font-weight:700;padding:2px 7px;border-radius:999px;background:var(--okBg);color:var(--ok);border:1px solid light-dark(#86efac,#059669);margin-left:6px;vertical-align:middle}
-
+.ord-mini{display:inline-flex;align-items:center;gap:2px;flex:none}
+.ord-mini button{min-height:20px;min-width:20px;padding:0 4px;font-size:10px;line-height:1;border:1px solid var(--line);border-radius:5px;background:var(--paper);color:var(--mute);cursor:pointer}
+.ord-mini button:hover:not(:disabled){border-color:var(--tabOnBdr);color:var(--pri);background:var(--btnBg)}
+.ord-mini button:disabled{opacity:.32;cursor:default}
+.as-ord{display:inline-block;font-size:10.5px;font-weight:700;color:var(--mute);min-width:20px}
+.tsort-row{transition:background .12s,box-shadow .12s}
+.tsort-row.dragging{opacity:.48}
+.tsort-row.drop-over td{border-top:2px solid var(--pri)!important;background:light-dark(#eff6ff,#1e293b)!important}
+.drag-hdl{cursor:grab;user-select:none;font-size:15px;color:var(--mute);padding:0 6px;display:inline-flex;align-items:center}
+.drag-hdl:active{cursor:grabbing}

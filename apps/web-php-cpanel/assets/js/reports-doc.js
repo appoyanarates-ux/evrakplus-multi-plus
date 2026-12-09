@@ -1005,12 +1005,12 @@ body{margin:0;background:#fff}.doc{width:auto!important;min-height:0!important;p
       ctl = `<select data-ui="${k}" aria-label="Seçim"><option value="">Tümü (${ents.length})</option>${ents.map(e => `<option value="${e.id}" ${sel === e.id ? 'selected' : ''}>${EP.esc(e.name)}</option>`).join('')}</select>
         <button class="btn pri" data-act="exPdf">PDF İndir (.pdf)</button>
         <button class="btn" data-act="exPrint">Yazdır</button>
-        <button class="btn" data-act="exWord">Word (.doc)</button>`;
+        <button class="btn" data-act="exWord">Word (.doc)</button>${tab === 'tp' ? '\n        <button class="btn" data-act="goTeacherSort" title="Öğretmenler menüsünde çıktı sırasını düzenle">⇅ Sıralamayı Düzenle</button>' : ''}`;
     } else if (tab === 'cs' || tab === 'ts') {
       ctl = `<button class="btn pri" data-act="exPdf">PDF İndir (.pdf)</button>
         <button class="btn" data-act="exPrint">Yazdır</button>
         <button class="btn" data-act="exWord">Word (.doc)</button>
-        <button class="btn" data-act="exCsv">Çarşaf tablosu (.csv)</button>`;
+        <button class="btn" data-act="exCsv">Çarşaf tablosu (.csv)</button>${tab === 'ts' ? '\n        <button class="btn" data-act="goTeacherSort" title="Öğretmenler menüsünde Öğretmen Çarşaf sırasını düzenle">⇅ Öğretmen Sırasını Düzenle</button>' : ''}`;
     } else if (tab === 'ek') {
       ctl = `<button class="btn pri" data-act="exPdf">Ek Ders PDF İndir (.pdf)</button>
         <button class="btn" data-act="exPrint">Yazdır</button>

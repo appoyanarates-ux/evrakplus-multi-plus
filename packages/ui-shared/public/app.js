@@ -35,6 +35,7 @@
   let wk = null;
   let pop = null;
   let drag = null;
+  let dragTeacherSortId = null;
   let runCtx = null;
   let deferredInstall = null;
   let engineHealth = [];
@@ -676,7 +677,7 @@
     $('#mX').addEventListener('click', () => { M.innerHTML = ''; });
   }
 
-  const APP_VER = (bridge && bridge.appVersion) || '2.9.6';
+  const APP_VER = (bridge && bridge.appVersion) || '2.9.7';
   let updateInfo = null;
   let updateProgress = null;
   const isMember = () => Boolean(authUser && (authUser.loggedIn || authUser.entitlementValid));
@@ -1721,7 +1722,8 @@
     const openAtSlot = Array.from({ length: D }, () => new Array(P).fill(0));
     let activeTeachersWithLoad = 0;
 
-    const rowsData = (S.teachers || []).map(x => {
+    const tCount = (S.teachers || []).length;
+    const rowsData = (S.teachers || []).map((x, tIdx) => {
       const opObj = (fCtx && fCtx.openMap && fCtx.openMap.get(x.id)) || EP.openOf(S, x);
       const opTot = opObj.tot;
       const load = L[x.id] || 0;
@@ -1744,7 +1746,7 @@
       const hasCapWarn = load > opTot || (wantFree > 0 && (!mf.fitsCurrent || wantFree > mf.maxTotalFree));
       if (hasCapWarn) warnCapCnt++;
       const pick = cDays.length < maxFreeChoice ? EP.pickBestFreeDayForTeacher(S, x, {}, fCtx) : { ok: false, dayName: '', reason: '' };
-      return { x, opTot, load, cDays, mf, wantFree, av, closedSlots, hasCapWarn, pick };
+      return { x, tIdx, opTot, load, cDays, mf, wantFree, av, closedSlots, hasCapWarn, pick };
     });
 
     const filteredRows = rowsData.filter(r => {
@@ -1775,7 +1777,7 @@
     ).join('');
 
     const bodyHtml = filteredRows.map(r => {
-      const { x, opTot, load, cDays, mf, wantFree, av, closedSlots, hasCapWarn, pick } = r;
+      const { x, tIdx, opTot, load, cDays, mf, wantFree, av, closedSlots, hasCapWarn, pick } = r;
       const ak = EP.staffAdminKind(S, x);
       const roleTag = ak === 'mudur' ? ' · Müdür' : ak === 'mudur_yardimcisi' ? ' · Md.Yrd.' : ak === 'rehber' ? ' · PDR' : '';
       const dutyObj = !EP.isDutyExempt(S, x) ? EP.dutyOf(x) : { d: -1 };
@@ -1814,7 +1816,13 @@
 
       return `<tr class="as-row" data-q="${esc(q)}" ${tq && !q.includes(tq) ? 'style="display:none"' : ''}>
         <td class="as-sticky">
-          <button type="button" class="as-tbtn" data-act="goTeacherCard" data-id="${x.id}" title="Öğretmen kartını ve profilini aç"><b>${esc(x.name)}</b></button>
+          <div class="row" style="justify-content:space-between;align-items:center;gap:4px;flex-wrap:nowrap">
+            <button type="button" class="as-tbtn" data-act="goTeacherCard" data-id="${x.id}" title="Öğretmen kartını ve profilini aç" style="min-width:0;overflow:hidden;text-overflow:ellipsis"><span class="as-ord">#${tIdx + 1}</span><b>${esc(x.name)}</b></button>
+            <span class="ord-mini">
+              <button type="button" data-act="moveTUp" data-id="${x.id}" ${tIdx === 0 ? 'disabled' : ''} title="Çıktı sırasında yukarı taşı">▲</button>
+              <button type="button" data-act="moveTDown" data-id="${x.id}" ${tIdx === tCount - 1 ? 'disabled' : ''} title="Çıktı sırasında aşağı taşı">▼</button>
+            </span>
+          </div>
           <span class="as-sub">${esc(x.branch || 'Branş yok')}${esc(roleTag)}${esc(dutyTag)}</span>
         </td>
         <td><span class="pill ${loadCls}" style="font-size:11px;padding:2px 7px">${load}/${opTot}</span></td>
@@ -1903,6 +1911,124 @@
     </div>`;
   }
 
+  function moveTeacherToIndex(tid, newIdx) {
+    if (!S || !Array.isArray(S.teachers) || S.teachers.length < 2) return false;
+    const curIdx = S.teachers.findIndex(x => x.id === tid);
+    if (curIdx < 0) return false;
+    const clamped = Math.max(0, Math.min(S.teachers.length - 1, Number(newIdx) || 0));
+    if (clamped === curIdx) return false;
+    snap();
+    const [item] = S.teachers.splice(curIdx, 1);
+    S.teachers.splice(clamped, 0, item);
+    commit();
+    return true;
+  }
+
+  function moveTeacherByOffset(tid, delta) {
+    if (!S || !Array.isArray(S.teachers)) return false;
+    const curIdx = S.teachers.findIndex(x => x.id === tid);
+    if (curIdx < 0) return false;
+    return moveTeacherToIndex(tid, curIdx + delta);
+  }
+
+  function sortTeachersBy(mode) {
+    if (!S || !Array.isArray(S.teachers) || S.teachers.length < 2) return;
+    snap();
+    const L = getLoads();
+    const cmpName = (a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'tr', { sensitivity: 'base' });
+    const roleRank = x => {
+      const ak = EP.staffAdminKind(S, x);
+      if (ak === 'mudur') return 0;
+      if (ak === 'mudur_yardimcisi') return 1;
+      if (ak === 'rehber') return 2;
+      return 3;
+    };
+    const arr = S.teachers.slice();
+    if (mode === 'name_asc') arr.sort(cmpName);
+    else if (mode === 'name_desc') arr.sort((a, b) => cmpName(b, a));
+    else if (mode === 'branch') arr.sort((a, b) => String(a.branch || '~~~').localeCompare(String(b.branch || '~~~'), 'tr', { sensitivity: 'base' }) || cmpName(a, b));
+    else if (mode === 'load_desc') arr.sort((a, b) => (L[b.id] || 0) - (L[a.id] || 0) || cmpName(a, b));
+    else if (mode === 'role') arr.sort((a, b) => roleRank(a) - roleRank(b) || cmpName(a, b));
+    S.teachers = arr;
+    commit();
+    const labels = {
+      name_asc: 'A → Z (ada göre)',
+      name_desc: 'Z → A (ada göre)',
+      branch: 'Branşa göre',
+      load_desc: 'Ders yüküne göre (çoktan aza)',
+      role: 'İdareciler üstte olacak şekilde'
+    };
+    toast(`Öğretmenler ${labels[mode] || ''} sıralandı; Raporlar ve Çarşaf çıktısı bu sırayı kullanacak.`);
+  }
+
+  function teacherSortSheetHtml() {
+    const fCtx = getFreeDayCtx();
+    const L = getLoads();
+    const tq = (S.ui.tSearchQ || '').toLocaleLowerCase('tr').trim();
+    const cnt = S.teachers.length;
+    const rows = S.teachers.map((x, idx) => {
+      const o = getOpenTot(x), l = L[x.id] || 0, cls = l > o ? 'err' : l === o && l ? 'warn' : 'ok';
+      const ak = EP.staffAdminKind(S, x);
+      const roleLabel = ak === 'mudur' ? 'Okul Müdürü' : ak === 'mudur_yardimcisi' ? 'Müdür Yardımcısı' : ak === 'rehber' ? 'Rehber Öğretmen (PDR)' : 'Öğretmen';
+      const cDays = (fCtx && fCtx.closedDaysMap && fCtx.closedDaysMap.get(x.id)) || (typeof EP.teacherClosedDays === 'function' ? EP.teacherClosedDays(S, x) : []);
+      const freeTxt = cDays.length ? `${cDays.length} kapalı gün` : (Number(x.wantFreeDays || 0) > 0 ? `Hedef: ${x.wantFreeDays} gün` : 'Açık');
+      const q = (x.name + ' ' + (x.branch || '') + ' ' + roleLabel).toLocaleLowerCase('tr');
+      return `<tr class="tsort-row" draggable="true" data-tsort-id="${x.id}" data-q="${esc(q)}" ${tq && !q.includes(tq) ? 'style="display:none"' : ''}>
+        <td style="width:36px;text-align:center"><span class="drag-hdl" title="Sürükleyip bırakarak sırasını değiştir">⠿</span></td>
+        <td style="width:76px;text-align:center"><input type="number" min="1" max="${cnt}" data-tsort-pos="${x.id}" value="${idx + 1}" aria-label="${esc(x.name)} sıra numarası" title="Sıra numarasını yazıp Enter veya dışarı tıklayın" style="width:62px;min-height:30px;text-align:center;padding:2px 4px;font-weight:700"></td>
+        <td><button type="button" class="tlink" data-act="goTeacherCard" data-id="${x.id}" title="Öğretmen kartını aç"><b>${esc(x.name)}</b></button></td>
+        <td>${esc(x.branch || 'Branş yok')}</td>
+        <td class="small muted">${esc(roleLabel)}</td>
+        <td class="n"><span class="pill ${cls}" style="font-size:11.5px;padding:2px 8px">${l}/${o} sa</span></td>
+        <td class="small muted">${esc(freeTxt)}</td>
+        <td style="text-align:right;white-space:nowrap">
+          <button class="btn sm ghost" data-act="moveTTop" data-id="${x.id}" ${idx === 0 ? 'disabled' : ''} title="En üste taşı (1. sıra)">⤒</button>
+          <button class="btn sm ghost" data-act="moveTUp" data-id="${x.id}" ${idx === 0 ? 'disabled' : ''} title="Bir sıra yukarı taşı">▲</button>
+          <button class="btn sm ghost" data-act="moveTDown" data-id="${x.id}" ${idx === cnt - 1 ? 'disabled' : ''} title="Bir sıra aşağı taşı">▼</button>
+          <button class="btn sm ghost" data-act="moveTBottom" data-id="${x.id}" ${idx === cnt - 1 ? 'disabled' : ''} title="En alta taşı (${cnt}. sıra)">⤓</button>
+        </td>
+      </tr>`;
+    }).join('');
+
+    return `<div class="card" style="background:var(--soft);border:1.5px solid var(--tabBdr);padding:12px 14px;margin-bottom:12px">
+      <div class="row" style="justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap">
+        <div>
+          <b style="font-size:14px">Öğretmen Çarşaf &amp; Rapor Çıktı Sıralaması (${cnt} Öğretmen)</b>
+          <div class="small muted" style="margin-top:3px">Burada belirlediğiniz sıra; <b>Raporlar ve Çıktılar → Öğretmen Çarşaf, Öğretmen Programı, Okul Nöbeti ve Ek Ders</b> çıktılarında aynen kullanılır. Satırları <b>⠿ sürükleyip bırakabilir</b>, doğrudan <b>Sıra No</b> yazabilir veya oklarla taşıyabilirsiniz.</div>
+        </div>
+        <button class="btn sm pri" data-act="openTeacherSheetReport" title="Raporlar ve Çıktılar > Öğretmen Çarşaf önizlemesine git">Öğretmen Çarşaf Çıktısını Gör →</button>
+      </div>
+      <div class="row" style="justify-content:space-between;align-items:center;margin-top:10px;padding-top:9px;border-top:1px dashed var(--line);gap:8px;flex-wrap:wrap">
+        <div class="row" style="gap:6px;flex-wrap:wrap;align-items:center">
+          <span class="small muted" style="font-weight:700">Hızlı Sırala:</span>
+          <button class="btn sm" data-act="sortTeachers" data-v="name_asc">A → Z (Ada Göre)</button>
+          <button class="btn sm" data-act="sortTeachers" data-v="name_desc">Z → A (Ada Göre)</button>
+          <button class="btn sm" data-act="sortTeachers" data-v="branch">Branşa Göre</button>
+          <button class="btn sm" data-act="sortTeachers" data-v="load_desc">Ders Yüküne Göre</button>
+          <button class="btn sm" data-act="sortTeachers" data-v="role">İdareciler Üste</button>
+        </div>
+        <input id="tSearchQ" value="${esc(S.ui.tSearchQ || '')}" placeholder="Listede öğretmen veya branş ara…" style="min-height:31px;width:230px;font-size:12.5px">
+      </div>
+    </div>
+    <div class="card scroll" style="padding:0">
+      <table class="tbl tbl-compact">
+        <thead>
+          <tr>
+            <th style="width:36px"></th>
+            <th style="width:76px;text-align:center">Sıra No</th>
+            <th>Öğretmen</th>
+            <th>Branş</th>
+            <th>Görev / Unvan</th>
+            <th class="n">Yük / Açık</th>
+            <th>Boş Gün Durumu</th>
+            <th style="text-align:right">Taşı</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+  }
+
   function vOgretmen() {
     const fCtx = getFreeDayCtx();
     const L = getLoads();
@@ -1915,27 +2041,34 @@
       if (cd.length === 0) openTeachersCnt++;
     }
     const ttab = S.ui.ttab || 'profile';
-    const isSheetMode = S.teachers.length > 0 && (S.ui.tViewMode === 'sheet' || (ttab === 'avail' && S.ui.availView !== 'single'));
+    const isSortMode = S.teachers.length > 0 && S.ui.tViewMode === 'sort';
+    const isSheetMode = !isSortMode && S.teachers.length > 0 && (S.ui.tViewMode === 'sheet' || (ttab === 'avail' && S.ui.availView !== 'single'));
+    const activeMode = isSortMode ? 'sort' : isSheetMode ? 'sheet' : 'card';
 
     const modeSwitchBar = S.teachers.length ? `<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px;gap:8px;flex-wrap:wrap">
-      <div class="tabs" style="display:inline-flex">
-        <button data-act="tViewMode" data-v="sheet" class="${isSheetMode ? 'on' : ''}">▦ Çarşaf Müsaitlik &amp; Boş Gün (${S.teachers.length})</button>
-        <button data-act="tViewMode" data-v="card" class="${!isSheetMode ? 'on' : ''}">Öğretmen Kartı · Profil &amp; Dersler</button>
+      <div class="tabs" style="display:inline-flex;flex-wrap:wrap">
+        <button data-act="tViewMode" data-v="sheet" class="${activeMode === 'sheet' ? 'on' : ''}">▦ Çarşaf Müsaitlik &amp; Boş Gün (${S.teachers.length})</button>
+        <button data-act="tViewMode" data-v="card" class="${activeMode === 'card' ? 'on' : ''}">Öğretmen Kartı · Profil &amp; Dersler</button>
+        <button data-act="tViewMode" data-v="sort" class="${activeMode === 'sort' ? 'on' : ''}">⇅ Sıralama (Çarşaf Çıktı Sırası)</button>
       </div>
-      <span class="small muted">${isSheetMode ? 'Tüm öğretmenlerin müsaitlik ve boş gün hedeflerini tek çarşafta yönetiyorsunuz. Öğretmen adına tıklayarak profiline geçebilirsiniz.' : 'Tek öğretmen kartı görünümü. Tüm öğretmenleri tek tabloda görmek için “Çarşaf Müsaitlik & Boş Gün” sekmesine tıklayın.'}</span>
+      <span class="small muted">${activeMode === 'sort' ? 'Buradaki sıra, Raporlar ve Çıktılar → Öğretmen Çarşaf çıktısının sırasıdır.' : activeMode === 'sheet' ? 'Tüm öğretmenlerin müsaitlik ve boş gün hedeflerini tek çarşafta yönetiyorsunuz. Öğretmen adına tıklayarak profiline geçebilirsiniz.' : 'Tek öğretmen kartı görünümü. Tüm öğretmenleri tek tabloda görmek için “Çarşaf Müsaitlik & Boş Gün” sekmesine tıklayın.'}</span>
     </div>` : '';
 
-    const headHtml = H('Öğretmenler ve müsaitlik', 'Branşı, unvan/nöbet muafiyetini, sosyal kulübü, çarşaf müsaitlik matrisini, açık öğretmenlere boş gün oluşturmayı ve atanan dersleri buradan yönetin.',
-      `<button class="btn pri" data-act="addT">Öğretmen ekle</button><button class="btn ${isSheetMode ? 'pri' : ''}" data-act="openAvailFreeDay" ${S.teachers.length ? '' : 'disabled'} title="Çarşaf Müsaitlik Matrisi ve Boş Gün Oluşturma panelini açar">▦ Çarşaf Müsaitlik &amp; Boş Gün${openTeachersCnt ? ` (${openTeachersCnt} açık)` : ''}</button><button class="btn" data-act="importTeachers">Excel / e-Okul'dan Aktar</button><button class="btn" data-act="bulkT">Branşa göre eksikleri ekle</button>`);
+    const headHtml = H('Öğretmenler ve müsaitlik', 'Branşı, unvan/nöbet muafiyetini, sosyal kulübü, çarşaf müsaitlik matrisini, açık öğretmenlere boş gün oluşturmayı, çıktı sıralamasını ve atanan dersleri buradan yönetin.',
+      `<button class="btn pri" data-act="addT">Öğretmen ekle</button><button class="btn ${activeMode === 'sheet' ? 'pri' : ''}" data-act="openAvailFreeDay" ${S.teachers.length ? '' : 'disabled'} title="Çarşaf Müsaitlik Matrisi ve Boş Gün Oluşturma panelini açar">▦ Çarşaf Müsaitlik &amp; Boş Gün${openTeachersCnt ? ` (${openTeachersCnt} açık)` : ''}</button><button class="btn ${activeMode === 'sort' ? 'pri' : ''}" data-act="tViewMode" data-v="sort" ${S.teachers.length < 2 ? 'disabled' : ''} title="Öğretmen Çarşaf ve rapor çıktısındaki sıralamayı düzenle">⇅ Sırala</button><button class="btn" data-act="importTeachers">Excel / e-Okul'dan Aktar</button><button class="btn" data-act="bulkT">Branşa göre eksikleri ekle</button>`);
 
     if (!S.teachers.length) {
       return headHtml + '<div class="empty">Henüz öğretmen yok.</div>';
+    }
+    if (isSortMode) {
+      return headHtml + modeSwitchBar + teacherSortSheetHtml();
     }
     if (isSheetMode) {
       return headHtml + modeSwitchBar + availSheetHtml();
     }
 
-    const list = S.teachers.map(x => {
+    const tCnt = S.teachers.length;
+    const list = S.teachers.map((x, idx) => {
       const o = getOpenTot(x), l = L[x.id] || 0, cls = l > o ? 'err' : l === o && l ? 'warn' : 'ok';
       const ak = EP.staffAdminKind(S, x);
       const roleTag = ak === 'mudur' ? ' · Okul Müdürü' : ak === 'mudur_yardimcisi' ? ' · Müdür Yrd.' : ak === 'rehber' ? ' · PDR' : '';
@@ -1949,7 +2082,7 @@
           ? ` · Hedef: ${x.wantFreeDays} boş gün`
           : (mf > 0 ? ` · Maks. ${mf} boş gün` : ' · Boş günü yok'));
       const q = (x.name + ' ' + (x.branch || '') + roleTag).toLocaleLowerCase('tr');
-      return `<div class="tl tmain-item ${t && t.id === x.id ? 'on' : ''}" data-act="tsel" data-id="${x.id}" data-drop-t="${x.id}" data-q="${esc(q)}" ${tq && !q.includes(tq) ? 'style="display:none"' : ''}><div><b>${esc(x.name)}</b><small>${esc(x.branch || 'Branş yok')}${roleTag}${freeTag}${(x.extra || []).length ? ' · +' + x.extra.length + ' branş dışı' : ''}</small></div><span class="pill ${cls}">${l}/${o} sa</span></div>`;
+      return `<div class="tl tmain-item ${t && t.id === x.id ? 'on' : ''}" data-act="tsel" data-id="${x.id}" data-drop-t="${x.id}" data-q="${esc(q)}" ${tq && !q.includes(tq) ? 'style="display:none"' : ''}><div><b><span class="as-ord">#${idx + 1}</span> ${esc(x.name)}</b><small>${esc(x.branch || 'Branş yok')}${roleTag}${freeTag}${(x.extra || []).length ? ' · +' + x.extra.length + ' branş dışı' : ''}</small></div><div class="row" style="gap:5px;flex-wrap:nowrap;align-items:center"><span class="ord-mini"><button type="button" data-act="moveTUp" data-id="${x.id}" ${idx === 0 ? 'disabled' : ''} title="Yukarı taşı">▲</button><button type="button" data-act="moveTDown" data-id="${x.id}" ${idx === tCnt - 1 ? 'disabled' : ''} title="Aşağı taşı">▼</button></span><span class="pill ${cls}">${l}/${o} sa</span></div></div>`;
     }).join('');
     const pl = EP.dutyPlaces(S);
     const tAdmin = t ? EP.staffAdminKind(S, t) : '';
@@ -4666,11 +4799,39 @@
       case 'goDutyTab': go('duty'); break;
       case 'unTab': S.ui.unTab = a.dataset.v; saveUi(); render(); break;
       case 'sugTab': S.ui.sugTab = a.dataset.v; saveUi(); render(); break;
-      case 'tViewMode':
-        S.ui.tViewMode = a.dataset.v === 'sheet' ? 'sheet' : 'card';
+      case 'tViewMode': {
+        const m = a.dataset.v;
+        S.ui.tViewMode = (m === 'sheet' || m === 'sort') ? m : 'card';
         if (S.ui.tViewMode === 'card' && S.ui.ttab === 'avail') S.ui.availView = 'single';
         if (S.ui.tViewMode === 'sheet') S.ui.availView = 'sheet';
         saveUi(); render();
+      } break;
+      case 'goTeacherSort':
+        S.ui.tViewMode = 'sort';
+        go('teachers');
+        break;
+      case 'openTeacherSheetReport':
+        S.ui.rtab = 'ts';
+        go('reports');
+        break;
+      case 'moveTUp':
+        if (e && e.stopPropagation) e.stopPropagation();
+        moveTeacherByOffset(id, -1);
+        break;
+      case 'moveTDown':
+        if (e && e.stopPropagation) e.stopPropagation();
+        moveTeacherByOffset(id, 1);
+        break;
+      case 'moveTTop':
+        if (e && e.stopPropagation) e.stopPropagation();
+        moveTeacherToIndex(id, 0);
+        break;
+      case 'moveTBottom':
+        if (e && e.stopPropagation) e.stopPropagation();
+        moveTeacherToIndex(id, (S.teachers || []).length - 1);
+        break;
+      case 'sortTeachers':
+        sortTeachersBy(a.dataset.v);
         break;
       case 'availSingleMode':
         S.ui.tViewMode = 'card';
@@ -6445,6 +6606,12 @@
       save(); render(); return;
     }
     if (el.dataset.my) { snap(); const m = EP.myList(S).find(x => x.id === el.dataset.my); if (m) m[el.dataset.f] = el.value; commit(); return; }
+    if (el.dataset.tsortPos) {
+      const tid = el.dataset.tsortPos;
+      const pos = Math.max(1, Math.min((S.teachers || []).length, parseInt(el.value, 10) || 1));
+      if (!moveTeacherToIndex(tid, pos - 1)) render();
+      return;
+    }
     if (el.dataset.altname) {
       const p = (S.altPlans || []).find(x => x.id === el.dataset.altname);
       if (p) { p.name = el.value.trim() || p.name; save(); render(); }
@@ -6501,7 +6668,7 @@
     if (e.target.id === 'tSearchQ') {
       S.ui.tSearchQ = e.target.value;
       const q = e.target.value.toLocaleLowerCase('tr').trim();
-      document.querySelectorAll('.tmain-item, .as-row').forEach(r => { r.style.display = !q || r.dataset.q.includes(q) ? '' : 'none'; });
+      document.querySelectorAll('.tmain-item, .as-row, .tsort-row').forEach(r => { r.style.display = !q || r.dataset.q.includes(q) ? '' : 'none'; });
       return;
     }
     if (e.target.id === 'tAssignQ') {
@@ -6530,8 +6697,16 @@
     }
   });
 
-  /* Sürükle-Bırak (Program Panosu + Öğretmenler Arası Ders Aktarma) & Sağ Tık */
+  /* Sürükle-Bırak (Program Panosu + Öğretmenler Arası Ders Aktarma + Öğretmen Sıralama) & Sağ Tık */
   document.addEventListener('dragstart', e => {
+    const tsr = e.target.closest && e.target.closest('tr.tsort-row[data-tsort-id]');
+    if (tsr && !e.target.closest('input,select,button')) {
+      dragTeacherSortId = tsr.dataset.tsortId;
+      tsr.classList.add('dragging');
+      e.dataTransfer.effectAllowed = 'move';
+      try { e.dataTransfer.setData('text/plain', dragTeacherSortId); } catch (_) {}
+      return;
+    }
     const ac = e.target.closest && e.target.closest('[data-drag-card]');
     if (ac && !e.target.closest('input,select,button')) {
       dragCardId = ac.dataset.dragCard;
@@ -6556,6 +6731,15 @@
     }), 0);
   });
   document.addEventListener('dragover', e => {
+    if (dragTeacherSortId) {
+      const tsr = e.target.closest && e.target.closest('tr.tsort-row[data-tsort-id]');
+      if (tsr && tsr.dataset.tsortId !== dragTeacherSortId) {
+        e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+        document.querySelectorAll('tr.tsort-row.drop-over').forEach(r => { if (r !== tsr) r.classList.remove('drop-over'); });
+        tsr.classList.add('drop-over');
+        return;
+      }
+    }
     if (dragCardId) {
       const tl = e.target.closest && e.target.closest('.tl[data-drop-t]');
       if (tl) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; tl.classList.add('drop-over'); return; }
@@ -6563,10 +6747,22 @@
     if (drag && e.target.closest('td.dtgt,td.dswp')) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }
   });
   document.addEventListener('dragleave', e => {
-    const tl = e.target.closest && e.target.closest('.tl.drop-over');
+    const tl = e.target.closest && e.target.closest('.tl.drop-over, tr.tsort-row.drop-over');
     if (tl && !tl.contains(e.relatedTarget)) tl.classList.remove('drop-over');
   });
   document.addEventListener('drop', e => {
+    if (dragTeacherSortId) {
+      const tsr = e.target.closest && e.target.closest('tr.tsort-row[data-tsort-id]');
+      const srcId = dragTeacherSortId;
+      dragTeacherSortId = null;
+      document.querySelectorAll('.drop-over,.dragging').forEach(x => x.classList.remove('drop-over', 'dragging'));
+      if (tsr && tsr.dataset.tsortId !== srcId) {
+        e.preventDefault();
+        const tgtIdx = (S.teachers || []).findIndex(x => x.id === tsr.dataset.tsortId);
+        if (tgtIdx >= 0) moveTeacherToIndex(srcId, tgtIdx);
+        return;
+      }
+    }
     if (dragCardId) {
       const tl = e.target.closest && e.target.closest('.tl[data-drop-t]');
       if (tl) {
@@ -6594,7 +6790,7 @@
     drag = null; sel = ''; if (ok) { commit(); toast('Ders taşındı.'); } else render();
   });
   document.addEventListener('dragend', () => {
-    drag = null; dragCardId = null;
+    drag = null; dragCardId = null; dragTeacherSortId = null;
     document.querySelectorAll('.dtgt,.dswp,.drop-over,.dragging').forEach(x => x.classList.remove('dtgt', 'dswp', 'drop-over', 'dragging'));
   });
 
