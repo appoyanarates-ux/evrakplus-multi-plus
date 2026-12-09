@@ -11,7 +11,7 @@ import { extractZipSafe } from './updater.js';
 import { computeAdaptiveWindowBounds } from './window-bounds.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const APP_VERSION = '2.9.7';
+export const APP_VERSION = '2.9.8';
 export const APP_NAME = 'DersMatrix Ultimate';
 
 async function loadMultiSolver() {
@@ -24,6 +24,7 @@ const { MultiSolverEngine } = await loadMultiSolver();
 const ALLOWED_EXTERNAL_HOSTS = new Set(['www.evrakplus.com', 'evrakplus.com']);
 const AUTH_PARTITION = 'persist:evrakplus-auth';
 const EVRAKPLUS_LOGIN_URL = 'https://www.evrakplus.com/giris/';
+const TELEMETRY_PING_URL = 'https://www.evrakplus.com/wp-json/evrakplus/v1/telemetry/ping';
 const RELEASE_API_URL = 'https://api.github.com/repos/appoyanarates-ux/evrakplus-multi-plus/releases/latest';
 
 export const SECURITY_CONFIG = Object.freeze({
@@ -40,6 +41,69 @@ let store = null;
 let engine = null;
 let isQuitting = false;
 let latestUpdateCache = null;
+let telemetryInstallIdCache = '';
+let telemetryLastEventAt = Object.create(null);
+
+function getOrCreateTelemetryId() {
+  if (telemetryInstallIdCache) return telemetryInstallIdCache;
+  try {
+    const telPath = path.join(app.getPath('userData'), 'telemetry.json');
+    if (fs.existsSync(telPath)) {
+      const parsed = JSON.parse(fs.readFileSync(telPath, 'utf8'));
+      if (parsed && typeof parsed.installId === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(parsed.installId)) {
+        telemetryInstallIdCache = parsed.installId;
+        return telemetryInstallIdCache;
+      }
+    }
+    const id = crypto.randomUUID();
+    fs.writeFileSync(telPath, JSON.stringify({ installId: id, createdAt: new Date().toISOString() }), 'utf8');
+    telemetryInstallIdCache = id;
+    return id;
+  } catch {
+    telemetryInstallIdCache = crypto.randomUUID();
+    return telemetryInstallIdCache;
+  }
+}
+
+async function sendTelemetryPing(eventName, meta = {}) {
+  const allowed = new Set(['app_open', 'solve_done', 'export_done', 'heartbeat']);
+  if (!allowed.has(eventName)) return { ok: false };
+  const now = Date.now();
+  if (eventName === 'app_open' && telemetryLastEventAt.app_open) return { ok: true, skipped: true };
+  if (now - (telemetryLastEventAt[eventName] || 0) < 3000) return { ok: true, throttled: true };
+  telemetryLastEventAt[eventName] = now;
+
+  try {
+    const payload = {
+      install_id: getOrCreateTelemetryId(),
+      event: eventName,
+      version: APP_VERSION,
+      platform: `desktop-${process.platform}`,
+      arch: process.arch,
+      school_type: typeof meta.schoolType === 'string' ? meta.schoolType.slice(0, 48) : '',
+      teacher_bucket: typeof meta.teacherBucket === 'string' ? meta.teacherBucket.slice(0, 16) : ''
+    };
+    const runner = (net && typeof net.fetch === 'function') ? net.fetch.bind(net) : fetch;
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 4500) : null;
+    try {
+      const res = await runner(TELEMETRY_PING_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': `DersMatrix-Ultimate/${APP_VERSION}`
+        },
+        body: JSON.stringify(payload),
+        ...(ctrl ? { signal: ctrl.signal } : {})
+      });
+      return { ok: Boolean(res && res.ok) };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  } catch {
+    return { ok: false };
+  }
+}
 
 function isSafeExternalUrl(rawUrl) {
   try {
@@ -1047,6 +1111,10 @@ function registerIpcHandlers() {
     if (typeof planId !== 'string' || planId.length > 120) return false;
     return store.deleteSavedPlan(planId);
   });
+  ipcMain.handle('telemetry:event', (_ev, payload) => {
+    if (!payload || typeof payload.event !== 'string') return { ok: false };
+    return sendTelemetryPing(payload.event, payload.meta || {});
+  });
 }
 
 async function cleanShutdownAndExit() {
@@ -1102,6 +1170,7 @@ if (app && typeof app.whenReady === 'function') {
       });
       registerIpcHandlers();
       createWindow();
+      setTimeout(() => { sendTelemetryPing('app_open'); }, 3000);
     });
 
     app.on('before-quit', ev => {

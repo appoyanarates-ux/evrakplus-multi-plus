@@ -624,6 +624,65 @@
     render();
   }
 
+  /* ---------- Anonim Kullanım Sayacı (Kişisel/Okul verisi içermez) ---------- */
+  function getWebTelemetryId() {
+    try {
+      const key = 'evrakplus.telemetry.id';
+      let id = localStorage.getItem(key);
+      if (id && /^[a-zA-Z0-9_-]{8,64}$/.test(id)) return id;
+      id = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+        ? crypto.randomUUID()
+        : ('w_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10));
+      localStorage.setItem(key, id);
+      return id;
+    } catch (_) {
+      return '';
+    }
+  }
+  function teacherScaleBucket() {
+    const n = (S && Array.isArray(S.teachers)) ? S.teachers.length : 0;
+    if (n <= 0) return '0';
+    if (n <= 15) return '1-15';
+    if (n <= 35) return '16-35';
+    if (n <= 60) return '36-60';
+    return '61+';
+  }
+  function trackUsageEvent(eventName) {
+    try {
+      if (webApi && webApi.disabled) return;
+      const meta = {
+        schoolType: (S && S.school && S.school.type) ? String(S.school.type).slice(0, 48) : '',
+        teacherBucket: teacherScaleBucket()
+      };
+      if (bridge && typeof bridge.trackEvent === 'function') {
+        bridge.trackEvent(eventName, meta).catch(() => {});
+        return;
+      }
+      if (typeof fetch !== 'function' || typeof window === 'undefined' || !window.location || !/^https?:$/i.test(window.location.protocol)) {
+        return;
+      }
+      const installId = getWebTelemetryId();
+      if (!installId) return;
+      const baseSite = String(EP.EVRAKPLUS_SITE_URL || 'https://www.evrakplus.com/').replace(/\/+$/, '');
+      const endpoint = baseSite + '/wp-json/evrakplus/v1/telemetry/ping';
+      const payload = {
+        install_id: installId,
+        event: eventName,
+        version: APP_VER,
+        platform: webApi ? 'web-php' : 'web-pwa',
+        arch: '',
+        school_type: meta.schoolType,
+        teacher_bucket: meta.teacherBucket
+      };
+      fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive: true
+      }).catch(() => {});
+    } catch (_) {}
+  }
+
   /* ---------- Bildirim, Modal & EvrakPlus Üyelik Kapısı ---------- */
   function toast(t, ms) {
     const d = document.createElement('div');
@@ -677,7 +736,7 @@
     $('#mX').addEventListener('click', () => { M.innerHTML = ''; });
   }
 
-  const APP_VER = (bridge && bridge.appVersion) || '2.9.7';
+  const APP_VER = (bridge && bridge.appVersion) || '2.9.8';
   let updateInfo = null;
   let updateProgress = null;
   const isMember = () => Boolean(authUser && (authUser.loggedIn || authUser.entitlementValid));
@@ -4043,6 +4102,7 @@
         if (count < finalTot) S.ui.dtool = 'sug';
         hist('Dağıtım tamamlandı');
         commit();
+        if (count > 0) trackUsageEvent('solve_done');
         toast(`Program ${fmtMs(S.last.ms)} içinde hazırlandı: ${count}/${finalTot} blok, kalite ${score}/100.` + (stopWhenComplete && count >= finalTot && hardV === 0 ? ' (Otomatik bitirildi)' : ''));
       } else {
         // Tam çözüm bulunamadıysa OR-Tools'un bulduğu en yüksek geçerli kısmi yerleşimi (yoksa ara çözüm/yerel yedek) işle
@@ -4123,10 +4183,12 @@
           wk.postMessage({ cmd: 'solve', m, o: { time: limitMs, prio: S.ui.prio || 'gaps_max', autoFreeDays: Boolean(S.ui.autoFreeDays), fixedId: fh2.fixedId, hintId: fh2.hintId } });
           return;
         }
+        const wasBoot = bootSolveRunning;
         applyBrowserResult(m, r.pos, lockOf, {
           status: r.status, ms: r.ms, nodes: r.nodes, restarts: r.restarts,
           note: r.status === 'ok' ? (isAutoTime ? 'Tamamlandı (otomatik bitirildi)' : 'Tamamlandı') : `${r.total - r.best} blok yerleşemedi`
         }, r.bid, r.choice);
+        if (!wasBoot && r.best > 0) trackUsageEvent('solve_done');
         hist(r.status === 'ok' ? 'Dağıtım tamamlandı' : 'Kısmi dağıtım');
         toast(r.status === 'ok' ? `Program ${fmtMs(r.ms)} içinde tam yerleşti.` + (isAutoTime ? ' (Otomatik bitirildi)' : '') : `${r.total - r.best} blok yerleşemedi.`);
       }
@@ -6116,6 +6178,7 @@
           isLandscape = tab === 'cs' || tab === 'ts';
         }
         await exportReportPdf(EP.docFile(S, body, title), title, isLandscape);
+        trackUsageEvent('export_done');
       } break;
       case 'exPrint': {
         const mode = await resolveExportMode('Doğrudan yazdırma');
@@ -6126,23 +6189,27 @@
         const title = S.school.name + ' ' + ((EP.RTABS.find(x => x[0] === tab) || [])[1] || 'program');
         const isLandscape = tab === 'cs' || tab === 'ts';
         await printPdfReport(EP.docFile(S, body, title), isLandscape, title);
+        trackUsageEvent('export_done');
       } break;
       case 'exExcel': {
         const mode = await resolveExportMode('Excel (.xls) dışa aktarma');
         if (!mode) break;
         const tab = S.ui.rtab || 'cp', selId = tab === 'cp' ? S.ui.rselc : tab === 'tp' ? S.ui.rselt : '';
         downloadBlob(fileName('xls'), EP.excelExport(S, tab, selId || '', { watermark: mode !== 'clean' }), 'application/vnd.ms-excel;charset=utf-8');
+        trackUsageEvent('export_done');
       } break;
       case 'exWord': {
         const mode = await resolveExportMode('Word (.doc) dışa aktarma');
         if (!mode) break;
         const tab = S.ui.rtab || 'cp', selId = tab === 'cp' ? S.ui.rselc : tab === 'tp' ? S.ui.rselt : '';
         downloadBlob(fileName('doc'), EP.wordExport(S, tab, selId || '', { watermark: mode !== 'clean' }), 'application/msword;charset=utf-8');
+        trackUsageEvent('export_done');
       } break;
       case 'exCsv': {
         const mode = await resolveExportMode('Çarşaf CSV dışa aktarma');
         if (!mode) break;
         downloadBlob(fileName('csv').replace('.csv', ' carsaf.csv'), EP.csvExport(S, { watermark: mode !== 'clean' }), 'text/csv;charset=utf-8');
+        trackUsageEvent('export_done');
       } break;
       case 'quickSavePlan': {
         const entry = saveCurrentPlanSnapshot('', S.last && S.last.note ? S.last.note : '');
@@ -6232,6 +6299,7 @@
         if (!cv) break;
         const nm = (list.find(x => x.id === targetId) || {}).name || 'program';
         showImg(cv, `${kind === 't' ? 'Ogretmen' : 'Sinif'}-${nm}`);
+        trackUsageEvent('export_done');
       } break;
       case 'waBatch': {
         const kind = a.dataset.kind === 't' ? 't' : 'c';
@@ -6261,8 +6329,12 @@
         if (bridge && typeof bridge.savePngBatch === 'function') {
           try {
             const res = await bridge.savePngBatch({ folderName: subName, files: prepared });
-            if (res && res.ok) toast(`${res.count} adet WhatsApp görseli klasöre kaydedildi: ${res.dir}`);
-            else if (res && !res.canceled) toast('Görseller klasöre kaydedilemedi.');
+            if (res && res.ok) {
+              toast(`${res.count} adet WhatsApp görseli klasöre kaydedildi: ${res.dir}`);
+              trackUsageEvent('export_done');
+            } else if (res && !res.canceled) {
+              toast('Görseller klasöre kaydedilemedi.');
+            }
           } catch (err) {
             toast('Klasöre kaydetme hatası: ' + (err && err.message ? err.message : String(err)));
           }
@@ -6278,6 +6350,7 @@
         });
         const zipBytes = EP.buildZipBytes(zipEntries);
         downloadBlob(`${subName}.zip`, zipBytes, 'application/zip');
+        trackUsageEvent('export_done');
         toast(`${prepared.length} adet ${kind === 't' ? 'öğretmen' : 'sınıf'} WhatsApp görseli tek ZIP arşivi olarak indirildi.`);
       } break;
       case 'exPng2': {
@@ -7004,6 +7077,15 @@
       bridge.getSystemInfo().then(info => { sysInfo = info; if (step === 'system') render(); }).catch(() => {});
     }
     refreshEvrakPlusAuth(true);
+    if (!bridge && !(webApi && webApi.disabled)) {
+      try {
+        const sent = typeof sessionStorage !== 'undefined' && sessionStorage.getItem('evrakplus.tel.open');
+        if (!sent) {
+          if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('evrakplus.tel.open', '1');
+          setTimeout(() => trackUsageEvent('app_open'), 2500);
+        }
+      } catch (_) {}
+    }
   }
 
   init();

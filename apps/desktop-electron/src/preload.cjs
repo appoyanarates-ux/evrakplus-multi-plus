@@ -7,7 +7,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('evrakplusBridge', Object.freeze({
   platform: 'windows-electron',
   appName: 'DersMatrix Ultimate',
-  appVersion: '2.9.7',
+  appVersion: '2.9.8',
   listProjects: () => ipcRenderer.invoke('project:list'),
   loadProject: id => ipcRenderer.invoke('project:load', id),
   saveProject: project => ipcRenderer.invoke('project:save', project),
@@ -43,5 +43,6 @@ contextBridge.exposeInMainWorld('evrakplusBridge', Object.freeze({
     const listener = (_event, payload) => handler(payload);
     ipcRenderer.on('solver:progress', listener);
     return () => ipcRenderer.removeListener('solver:progress', listener);
-  }
+  },
+  trackEvent: (event, meta) => ipcRenderer.invoke('telemetry:event', { event, meta })
 }));

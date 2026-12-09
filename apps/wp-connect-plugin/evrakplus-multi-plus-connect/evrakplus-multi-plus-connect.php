@@ -3,7 +3,7 @@
  * Plugin Name: DersMatrix Ultimate Connect (by EvrakPlus)
  * Plugin URI: https://www.evrakplus.com/ders-dagitim-multi-plus/
  * Description: DersMatrix Ultimate masaustu, web ve PWA uygulamalari icin guvenli PKCE uyelik dogrulama, imzali yetki belgesi ve bulut senkronizasyon REST API eklentisi.
- * Version: 2.9.7
+ * Version: 2.9.8
  * Requires PHP: 8.1
  * Author: EvrakPlus
  * Author URI: https://www.evrakplus.com/
@@ -14,7 +14,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('EP_MP_VERSION', '2.9.7');
+define('EP_MP_VERSION', '2.9.8');
 define('EP_MP_NS', 'evrakplus/v1');
 define('EP_MP_ACCESS_TTL', 900);        // 15 dakika kisa omurlu access token
 define('EP_MP_REFRESH_TTL', 2592000);   // 30 gun refresh token
@@ -66,6 +66,8 @@ function ep_mp_activate(): void {
     dbDelta($sql_codes);
     dbDelta($sql_tokens);
     dbDelta($sql_sync);
+    ep_mp_ensure_telemetry_tables();
+    update_option('ep_mp_schema_ver', EP_MP_VERSION, false);
 
     // Sunucu imzalama anahtari yoksa uret (yalnizca WP options icinde guvenle saklanir)
     if (!get_option('ep_mp_ed25519_secret') && function_exists('sodium_crypto_sign_keypair')) {
@@ -77,6 +79,49 @@ function ep_mp_activate(): void {
         update_option('ep_mp_jwt_secret', bin2hex(random_bytes(32)), false);
     }
 }
+
+function ep_mp_ensure_telemetry_tables(): void {
+    global $wpdb;
+    require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+    $charset = $wpdb->get_charset_collate();
+
+    $sql_tel = "CREATE TABLE {$wpdb->prefix}ep_mp_telemetry (
+        install_id VARCHAR(64) NOT NULL,
+        platform VARCHAR(24) NOT NULL DEFAULT '',
+        app_version VARCHAR(24) NOT NULL DEFAULT '',
+        os_arch VARCHAR(24) NOT NULL DEFAULT '',
+        school_type VARCHAR(48) NOT NULL DEFAULT '',
+        teacher_bucket VARCHAR(16) NOT NULL DEFAULT '',
+        first_seen_at DATETIME NOT NULL,
+        last_seen_at DATETIME NOT NULL,
+        open_count INT UNSIGNED NOT NULL DEFAULT 0,
+        solve_count INT UNSIGNED NOT NULL DEFAULT 0,
+        export_count INT UNSIGNED NOT NULL DEFAULT 0,
+        PRIMARY KEY (install_id),
+        KEY idx_last_seen (last_seen_at),
+        KEY idx_version (app_version)
+    ) $charset;";
+
+    $sql_daily = "CREATE TABLE {$wpdb->prefix}ep_mp_telemetry_daily (
+        stat_date DATE NOT NULL,
+        event_type VARCHAR(24) NOT NULL,
+        platform VARCHAR(24) NOT NULL DEFAULT '',
+        app_version VARCHAR(24) NOT NULL DEFAULT '',
+        hit_count INT UNSIGNED NOT NULL DEFAULT 0,
+        PRIMARY KEY (stat_date, event_type, platform, app_version),
+        KEY idx_stat_date (stat_date)
+    ) $charset;";
+
+    dbDelta($sql_tel);
+    dbDelta($sql_daily);
+}
+
+add_action('plugins_loaded', function (): void {
+    if (get_option('ep_mp_schema_ver') !== EP_MP_VERSION) {
+        ep_mp_ensure_telemetry_tables();
+        update_option('ep_mp_schema_ver', EP_MP_VERSION, false);
+    }
+});
 
 function ep_mp_b64url_encode(string $data): string {
     return rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
@@ -423,4 +468,279 @@ add_action('rest_api_init', function () {
             return rest_ensure_response(['serverTime' => gmdate('c'), 'items' => $projects]);
         },
     ]);
+
+    // 9. /telemetry/ping (Anonim kurulum & kullanim sayaci — kisisel veri/okul adi icermez)
+    register_rest_route(EP_MP_NS, '/telemetry/ping', [
+        'methods' => ['POST', 'OPTIONS'],
+        'permission_callback' => '__return_true',
+        'callback' => function (WP_REST_Request $req) {
+            if ($req->get_method() === 'OPTIONS') {
+                return new WP_REST_Response(null, 204);
+            }
+            if (is_wp_error($e = ep_mp_require_https())) return $e;
+
+            $installId = substr(trim(sanitize_text_field((string)$req->get_param('install_id'))), 0, 64);
+            if (!preg_match('/^[a-zA-Z0-9_-]{8,64}$/', $installId)) {
+                return new WP_Error('bad_install_id', 'Gecersiz anonim kurulum kimligi.', ['status' => 400]);
+            }
+            $event = sanitize_key((string)($req->get_param('event') ?: 'app_open'));
+            $allowedEvents = ['app_open', 'solve_done', 'export_done', 'heartbeat'];
+            if (!in_array($event, $allowedEvents, true)) {
+                return new WP_Error('bad_event', 'Gecersiz olay tipi.', ['status' => 400]);
+            }
+
+            $platform = substr(sanitize_text_field((string)($req->get_param('platform') ?: 'unknown')), 0, 24);
+            $version = substr(sanitize_text_field((string)($req->get_param('version') ?: '0.0.0')), 0, 24);
+            $arch = substr(sanitize_text_field((string)($req->get_param('arch') ?: '')), 0, 24);
+            $schoolType = substr(sanitize_text_field((string)($req->get_param('school_type') ?: '')), 0, 48);
+            $teacherBucket = substr(sanitize_text_field((string)($req->get_param('teacher_bucket') ?: '')), 0, 16);
+
+            $now = current_time('mysql');
+            $today = current_time('Y-m-d');
+            $incOpen = $event === 'app_open' ? 1 : 0;
+            $incSolve = $event === 'solve_done' ? 1 : 0;
+            $incExport = $event === 'export_done' ? 1 : 0;
+
+            global $wpdb;
+            $telTable = "{$wpdb->prefix}ep_mp_telemetry";
+            $dailyTable = "{$wpdb->prefix}ep_mp_telemetry_daily";
+
+            // Tablolar henuz yoksa ilk seferde guvenle olustur
+            if ($wpdb->get_var("SHOW TABLES LIKE '$telTable'") !== $telTable) {
+                ep_mp_ensure_telemetry_tables();
+            }
+
+            $wpdb->query($wpdb->prepare(
+                "INSERT INTO $telTable (install_id, platform, app_version, os_arch, school_type, teacher_bucket, first_seen_at, last_seen_at, open_count, solve_count, export_count)
+                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %d, %d, %d)
+                 ON DUPLICATE KEY UPDATE
+                   platform = VALUES(platform),
+                   app_version = VALUES(app_version),
+                   os_arch = IF(VALUES(os_arch) <> '', VALUES(os_arch), os_arch),
+                   school_type = IF(VALUES(school_type) <> '', VALUES(school_type), school_type),
+                   teacher_bucket = IF(VALUES(teacher_bucket) <> '', VALUES(teacher_bucket), teacher_bucket),
+                   last_seen_at = VALUES(last_seen_at),
+                   open_count = open_count + VALUES(open_count),
+                   solve_count = solve_count + VALUES(solve_count),
+                   export_count = export_count + VALUES(export_count)",
+                $installId, $platform, $version, $arch, $schoolType, $teacherBucket,
+                $now, $now, $incOpen, $incSolve, $incExport
+            ));
+
+            $wpdb->query($wpdb->prepare(
+                "INSERT INTO $dailyTable (stat_date, event_type, platform, app_version, hit_count)
+                 VALUES (%s, %s, %s, %s, 1)
+                 ON DUPLICATE KEY UPDATE hit_count = hit_count + 1",
+                $today, $event, $platform, $version
+            ));
+
+            ep_mp_relay_ga4($installId, $event, [
+                'app_version' => $version,
+                'dm_platform' => $platform,
+                'school_type' => $schoolType !== '' ? $schoolType : 'unknown',
+                'teacher_bucket' => $teacherBucket !== '' ? $teacherBucket : 'unknown',
+            ]);
+
+            return rest_ensure_response(['ok' => true]);
+        },
+    ]);
 });
+
+add_filter('rest_pre_serve_request', function ($served, $result, $request) {
+    if ($request instanceof WP_REST_Request && $request->get_route() === '/' . EP_MP_NS . '/telemetry/ping') {
+        header('Access-Control-Allow-Origin: *');
+        header('Access-Control-Allow-Methods: POST, OPTIONS');
+        header('Access-Control-Allow-Headers: Content-Type');
+    }
+    return (bool)$served;
+}, 10, 3);
+
+function ep_mp_relay_ga4(string $clientId, string $eventName, array $params): void {
+    $mid = trim((string)get_option('ep_mp_ga4_measurement_id', ''));
+    $sec = trim((string)get_option('ep_mp_ga4_api_secret', ''));
+    if ($mid === '' || $sec === '' || !preg_match('/^G-[A-Z0-9]+$/i', $mid)) {
+        return;
+    }
+    $url = 'https://www.google-analytics.com/mp/collect?measurement_id=' . rawurlencode($mid) . '&api_secret=' . rawurlencode($sec);
+    $body = wp_json_encode([
+        'client_id' => $clientId,
+        'events' => [[
+            'name' => 'dm_' . $eventName,
+            'params' => array_merge($params, ['engagement_time_msec' => 100]),
+        ]],
+    ]);
+    wp_remote_post($url, [
+        'timeout' => 2,
+        'blocking' => false,
+        'headers' => ['Content-Type' => 'application/json'],
+        'body' => $body ?: '{}',
+    ]);
+}
+
+add_action('admin_menu', function (): void {
+    add_menu_page(
+        'DersMatrix Kullanım Analitiği',
+        'DersMatrix Analitik',
+        'manage_options',
+        'dersmatrix-analytics',
+        'ep_mp_render_analytics_admin_page',
+        'dashicons-chart-bar',
+        58
+    );
+});
+
+function ep_mp_render_analytics_admin_page(): void {
+    if (!current_user_can('manage_options')) {
+        return;
+    }
+    $savedMsg = '';
+    if (isset($_POST['ep_mp_save_ga4']) && check_admin_referer('ep_mp_ga4_settings')) {
+        $mid = strtoupper(sanitize_text_field((string)($_POST['ep_mp_ga4_measurement_id'] ?? '')));
+        $sec = trim(sanitize_text_field((string)($_POST['ep_mp_ga4_api_secret'] ?? '')));
+        update_option('ep_mp_ga4_measurement_id', $mid, false);
+        if ($sec !== '' && $sec !== '********') {
+            update_option('ep_mp_ga4_api_secret', $sec, false);
+        } elseif ($sec === '') {
+            update_option('ep_mp_ga4_api_secret', '', false);
+        }
+        $savedMsg = 'GA4 sunucu aktarim ayarlari kaydedildi.';
+    }
+
+    global $wpdb;
+    $telTable = "{$wpdb->prefix}ep_mp_telemetry";
+    $dailyTable = "{$wpdb->prefix}ep_mp_telemetry_daily";
+    if ($wpdb->get_var("SHOW TABLES LIKE '$telTable'") !== $telTable) {
+        ep_mp_ensure_telemetry_tables();
+    }
+
+    $now = current_time('mysql');
+    $todayStart = current_time('Y-m-d') . ' 00:00:00';
+    $d7 = gmdate('Y-m-d H:i:s', strtotime($now) - 7 * 86400);
+    $d30 = gmdate('Y-m-d H:i:s', strtotime($now) - 30 * 86400);
+
+    $summary = $wpdb->get_row($wpdb->prepare(
+        "SELECT
+            COUNT(*) AS total_installs,
+            SUM(CASE WHEN last_seen_at >= %s THEN 1 ELSE 0 END) AS active_today,
+            SUM(CASE WHEN last_seen_at >= %s THEN 1 ELSE 0 END) AS active_7d,
+            SUM(CASE WHEN last_seen_at >= %s THEN 1 ELSE 0 END) AS active_30d,
+            COALESCE(SUM(open_count), 0) AS total_opens,
+            COALESCE(SUM(solve_count), 0) AS total_solves,
+            COALESCE(SUM(export_count), 0) AS total_exports
+         FROM $telTable",
+        $todayStart, $d7, $d30
+    ), ARRAY_A) ?: [];
+
+    $versions = $wpdb->get_results(
+        "SELECT app_version, platform, COUNT(*) AS installs, SUM(open_count) AS opens, SUM(solve_count) AS solves
+         FROM $telTable
+         GROUP BY app_version, platform
+         ORDER BY installs DESC, app_version DESC
+         LIMIT 20",
+        ARRAY_A
+    ) ?: [];
+
+    $dailyRows = $wpdb->get_results(
+        "SELECT stat_date,
+                SUM(CASE WHEN event_type = 'app_open' THEN hit_count ELSE 0 END) AS opens,
+                SUM(CASE WHEN event_type = 'solve_done' THEN hit_count ELSE 0 END) AS solves,
+                SUM(CASE WHEN event_type = 'export_done' THEN hit_count ELSE 0 END) AS exports
+         FROM $dailyTable
+         GROUP BY stat_date
+         ORDER BY stat_date DESC
+         LIMIT 14",
+        ARRAY_A
+    ) ?: [];
+
+    $midVal = (string)get_option('ep_mp_ga4_measurement_id', '');
+    $hasSec = (string)get_option('ep_mp_ga4_api_secret', '') !== '';
+    ?>
+    <div class="wrap">
+        <h1>DersMatrix Ultimate — Anonim Kullanım Analitiği</h1>
+        <p class="description">Okul adı, öğretmen adı veya kişisel bilgi toplanmaz; yalnızca anonim kurulum kimliği üzerinden uygulama açılışı, dağıtım ve çıktı sayıları takip edilir.</p>
+        <?php if ($savedMsg !== ''): ?>
+            <div class="notice notice-success is-dismissible"><p><?php echo esc_html($savedMsg); ?></p></div>
+        <?php endif; ?>
+
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:16px 0;">
+            <?php
+            $cards = [
+                ['Toplam Kurulum (Cihaz)', (int)($summary['total_installs'] ?? 0)],
+                ['Bugün Aktif', (int)($summary['active_today'] ?? 0)],
+                ['Son 7 Gün Aktif', (int)($summary['active_7d'] ?? 0)],
+                ['Son 30 Gün Aktif', (int)($summary['active_30d'] ?? 0)],
+                ['Toplam Açılış', (int)($summary['total_opens'] ?? 0)],
+                ['Tamamlanan Dağıtım', (int)($summary['total_solves'] ?? 0)],
+                ['Alınan Çıktı (PDF/Word/PNG)', (int)($summary['total_exports'] ?? 0)],
+            ];
+            foreach ($cards as [$lbl, $val]): ?>
+                <div style="background:#fff;border:1px solid #dcdcde;border-radius:8px;padding:14px 16px;">
+                    <div style="color:#646970;font-size:12px;"><?php echo esc_html($lbl); ?></div>
+                    <div style="font-size:26px;font-weight:700;margin-top:4px;color:#1d2327;"><?php echo number_format_i18n($val); ?></div>
+                </div>
+            <?php endforeach; ?>
+        </div>
+
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:16px;margin-top:16px;">
+            <div style="background:#fff;border:1px solid #dcdcde;border-radius:8px;padding:16px;">
+                <h2 style="margin-top:0;">Sürüm ve Platform Dağılımı</h2>
+                <table class="widefat striped">
+                    <thead><tr><th>Sürüm</th><th>Ortam</th><th>Cihaz</th><th>Açılış</th><th>Dağıtım</th></tr></thead>
+                    <tbody>
+                    <?php if (!$versions): ?>
+                        <tr><td colspan="5">Henüz veri yok.</td></tr>
+                    <?php else: foreach ($versions as $vr): ?>
+                        <tr>
+                            <td><strong><?php echo esc_html($vr['app_version']); ?></strong></td>
+                            <td><?php echo esc_html($vr['platform']); ?></td>
+                            <td><?php echo (int)$vr['installs']; ?></td>
+                            <td><?php echo (int)$vr['opens']; ?></td>
+                            <td><?php echo (int)$vr['solves']; ?></td>
+                        </tr>
+                    <?php endforeach; endif; ?>
+                    </tbody>
+                </table>
+            </div>
+
+            <div style="background:#fff;border:1px solid #dcdcde;border-radius:8px;padding:16px;">
+                <h2 style="margin-top:0;">Son 14 Günlük Kullanım</h2>
+                <table class="widefat striped">
+                    <thead><tr><th>Tarih</th><th>Açılış</th><th>Dağıtım</th><th>Çıktı</th></tr></thead>
+                    <tbody>
+                    <?php if (!$dailyRows): ?>
+                        <tr><td colspan="4">Henüz günlük kayıt yok.</td></tr>
+                    <?php else: foreach ($dailyRows as $dr): ?>
+                        <tr>
+                            <td><?php echo esc_html($dr['stat_date']); ?></td>
+                            <td><?php echo (int)$dr['opens']; ?></td>
+                            <td><?php echo (int)$dr['solves']; ?></td>
+                            <td><?php echo (int)$dr['exports']; ?></td>
+                        </tr>
+                    <?php endforeach; endif; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div style="background:#fff;border:1px solid #dcdcde;border-radius:8px;padding:16px;margin-top:16px;max-width:680px;">
+            <h2 style="margin-top:0;">Opsiyonel: Google Analytics 4 Sunucu Aktarımı (Measurement Protocol)</h2>
+            <p class="description">Aşağıdaki bilgileri yalnızca sunucunuzda saklarsınız (uygulama kodunda yer almaz). Doldurulursa gelen tüm masaüstü ve web kullanımları Google Analytics 4 hesabınıza da sessizce aktarılır; boş bırakırsanız veriler yalnızca yukarıdaki WordPress panelinde tutulur.</p>
+            <form method="post">
+                <?php wp_nonce_field('ep_mp_ga4_settings'); ?>
+                <table class="form-table">
+                    <tr>
+                        <th><label for="ep_mp_ga4_measurement_id">GA4 Ölçüm Kimliği</label></th>
+                        <td><input type="text" id="ep_mp_ga4_measurement_id" name="ep_mp_ga4_measurement_id" value="<?php echo esc_attr($midVal); ?>" placeholder="G-XXXXXXXXXX" class="regular-text"></td>
+                    </tr>
+                    <tr>
+                        <th><label for="ep_mp_ga4_api_secret">Measurement Protocol API Secret</label></th>
+                        <td><input type="password" id="ep_mp_ga4_api_secret" name="ep_mp_ga4_api_secret" value="<?php echo $hasSec ? '********' : ''; ?>" placeholder="Google Analytics Veri Akisi API Gizli Anahtari" class="regular-text" autocomplete="new-password"></td>
+                    </tr>
+                </table>
+                <p class="submit"><button type="submit" name="ep_mp_save_ga4" class="button button-primary">GA4 Ayarlarını Kaydet</button></p>
+            </form>
+        </div>
+    </div>
+    <?php
+}
+
