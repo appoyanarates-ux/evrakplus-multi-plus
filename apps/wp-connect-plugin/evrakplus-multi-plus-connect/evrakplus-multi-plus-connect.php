@@ -555,27 +555,44 @@ add_filter('rest_pre_serve_request', function ($served, $result, $request) {
     return (bool)$served;
 }, 10, 3);
 
-function ep_mp_relay_ga4(string $clientId, string $eventName, array $params): void {
+function ep_mp_relay_ga4(string $clientId, string $eventName, array $params, bool $blocking = false): array {
     $mid = trim((string)get_option('ep_mp_ga4_measurement_id', ''));
     $sec = trim((string)get_option('ep_mp_ga4_api_secret', ''));
     if ($mid === '' || $sec === '' || !preg_match('/^G-[A-Z0-9]+$/i', $mid)) {
-        return;
+        return ['sent' => false, 'reason' => 'GA4 Olcum Kimligi veya API Secret tanimli degil.'];
     }
     $url = 'https://www.google-analytics.com/mp/collect?measurement_id=' . rawurlencode($mid) . '&api_secret=' . rawurlencode($sec);
+    $sessionId = (string)(time() - (time() % 1800));
     $body = wp_json_encode([
         'client_id' => $clientId,
         'events' => [[
             'name' => 'dm_' . $eventName,
-            'params' => array_merge($params, ['engagement_time_msec' => 100]),
+            'params' => array_merge($params, [
+                'session_id' => $sessionId,
+                'engagement_time_msec' => 100,
+            ]),
         ]],
     ]);
-    wp_remote_post($url, [
-        'timeout' => 2,
-        'blocking' => false,
+    $res = wp_remote_post($url, [
+        'timeout' => $blocking ? 6 : 2,
+        'blocking' => $blocking,
         'headers' => ['Content-Type' => 'application/json'],
         'body' => $body ?: '{}',
     ]);
+    if (!$blocking) {
+        return ['sent' => true];
+    }
+    if (is_wp_error($res)) {
+        return ['sent' => false, 'reason' => $res->get_error_message()];
+    }
+    $code = (int)wp_remote_retrieve_response_code($res);
+    return ['sent' => $code >= 200 && $code < 300, 'code' => $code];
 }
+
+add_filter('plugin_action_links_' . plugin_basename(__FILE__), function (array $links): array {
+    array_unshift($links, '<a href="' . esc_url(admin_url('admin.php?page=dersmatrix-analytics')) . '">Analitik &amp; GA4</a>');
+    return $links;
+});
 
 add_action('admin_menu', function (): void {
     add_menu_page(
@@ -594,6 +611,7 @@ function ep_mp_render_analytics_admin_page(): void {
         return;
     }
     $savedMsg = '';
+    $errMsg = '';
     if (isset($_POST['ep_mp_save_ga4']) && check_admin_referer('ep_mp_ga4_settings')) {
         $mid = strtoupper(sanitize_text_field((string)($_POST['ep_mp_ga4_measurement_id'] ?? '')));
         $sec = trim(sanitize_text_field((string)($_POST['ep_mp_ga4_api_secret'] ?? '')));
@@ -604,6 +622,17 @@ function ep_mp_render_analytics_admin_page(): void {
             update_option('ep_mp_ga4_api_secret', '', false);
         }
         $savedMsg = 'GA4 sunucu aktarim ayarlari kaydedildi.';
+    }
+    if (isset($_POST['ep_mp_test_ga4']) && check_admin_referer('ep_mp_ga4_settings')) {
+        $testRes = ep_mp_relay_ga4('wp_admin_test_' . substr(md5(home_url()), 0, 12), 'app_open', [
+            'app_version' => EP_MP_VERSION,
+            'dm_platform' => 'wp-admin-test',
+        ], true);
+        if (!empty($testRes['sent'])) {
+            $savedMsg = 'GA4 test sinyali gonderildi (HTTP ' . (int)($testRes['code'] ?? 204) . '). 15–30 saniye icinde Google Analytics > Raporlar > Gercek Zamanli ekraninda dm_app_open olayi olarak gorunmelidir.';
+        } else {
+            $errMsg = 'GA4 test sinyali gonderilemedi: ' . (string)($testRes['reason'] ?? ('HTTP ' . (int)($testRes['code'] ?? 0)));
+        }
     }
 
     global $wpdb;
@@ -660,6 +689,9 @@ function ep_mp_render_analytics_admin_page(): void {
         <p class="description">Okul adı, öğretmen adı veya kişisel bilgi toplanmaz; yalnızca anonim kurulum kimliği üzerinden uygulama açılışı, dağıtım ve çıktı sayıları takip edilir.</p>
         <?php if ($savedMsg !== ''): ?>
             <div class="notice notice-success is-dismissible"><p><?php echo esc_html($savedMsg); ?></p></div>
+        <?php endif; ?>
+        <?php if ($errMsg !== ''): ?>
+            <div class="notice notice-error is-dismissible"><p><?php echo esc_html($errMsg); ?></p></div>
         <?php endif; ?>
 
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:16px 0;">
@@ -737,7 +769,12 @@ function ep_mp_render_analytics_admin_page(): void {
                         <td><input type="password" id="ep_mp_ga4_api_secret" name="ep_mp_ga4_api_secret" value="<?php echo $hasSec ? '********' : ''; ?>" placeholder="Google Analytics Veri Akisi API Gizli Anahtari" class="regular-text" autocomplete="new-password"></td>
                     </tr>
                 </table>
-                <p class="submit"><button type="submit" name="ep_mp_save_ga4" class="button button-primary">GA4 Ayarlarını Kaydet</button></p>
+                <p class="submit">
+                    <button type="submit" name="ep_mp_save_ga4" class="button button-primary">GA4 Ayarlarını Kaydet</button>
+                    <?php if ($midVal !== '' && $hasSec): ?>
+                        <button type="submit" name="ep_mp_test_ga4" class="button" style="margin-left:8px;">GA4 Test Sinyali Gönder</button>
+                    <?php endif; ?>
+                </p>
             </form>
         </div>
     </div>
