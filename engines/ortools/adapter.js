@@ -273,6 +273,7 @@ export class OrToolsAdapter extends BaseSolverAdapter {
           const bestPl = this.bestSolution?.placements || {};
           const cancelIn = this.bestSolution?.effectiveInput || solverInput;
           const ev = evaluateSolution(cancelIn, bestPl, SolverStatus.CANCELLED);
+          const partialPl = Object.keys(bestPl).length > 0 ? bestPl : (this.progress?.bestPlacements || null);
           this.progress.state = 'cancelled';
           finish({
             engine: this.id,
@@ -280,6 +281,7 @@ export class OrToolsAdapter extends BaseSolverAdapter {
             rawStatus: 'CANCELLED',
             elapsedMs,
             placements: bestPl,
+            partialPlacements: partialPl,
             chosenPatterns: this.bestSolution?.chosenPatterns || null,
             evaluation: ev
           });
@@ -291,6 +293,7 @@ export class OrToolsAdapter extends BaseSolverAdapter {
           const toIn = this.bestSolution?.effectiveInput || solverInput;
           const st = Object.keys(bestPl).length > 0 ? SolverStatus.FEASIBLE : SolverStatus.TIME_LIMIT;
           const ev = evaluateSolution(toIn, bestPl, st);
+          const partialPl = Object.keys(bestPl).length > 0 ? bestPl : (this.progress?.bestPlacements || null);
           this.progress.state = 'finished';
           finish({
             engine: this.id,
@@ -299,6 +302,7 @@ export class OrToolsAdapter extends BaseSolverAdapter {
             rawStatus: 'WATCHDOG_TIMEOUT',
             elapsedMs,
             placements: bestPl,
+            partialPlacements: partialPl,
             chosenPatterns: this.bestSolution?.chosenPatterns || null,
             evaluation: ev
           });
@@ -309,6 +313,7 @@ export class OrToolsAdapter extends BaseSolverAdapter {
           this.progress.state = 'error';
           const fallbackPl = this.bestSolution?.placements || {};
           const fbIn = this.bestSolution?.effectiveInput || solverInput;
+          const partialPl = Object.keys(fallbackPl).length > 0 ? fallbackPl : (this.progress?.bestPlacements || null);
           finish({
             engine: this.id,
             status: SolverStatus.ERROR,
@@ -316,6 +321,7 @@ export class OrToolsAdapter extends BaseSolverAdapter {
             elapsedMs,
             error: stderr.trim() || `OR-Tools beklenmedik şekilde sonlandı (kod ${code})`,
             placements: fallbackPl,
+            partialPlacements: partialPl,
             chosenPatterns: this.bestSolution?.chosenPatterns || null,
             evaluation: evaluateSolution(fbIn, fallbackPl, SolverStatus.ERROR)
           });
@@ -363,7 +369,7 @@ export class OrToolsAdapter extends BaseSolverAdapter {
           placements,
           chosenPatterns,
           effectiveInput: chosenPatterns ? effectiveInput : undefined,
-          partialPlacements: finalPayload.partialPlacements || null,
+          partialPlacements: finalPayload.partialPlacements || (Object.keys(placements).length === 0 ? (this.progress?.bestPlacements || null) : null),
           infeasibleDiagnostics: finalPayload.infeasibleDiagnostics || null,
           evaluation
         });

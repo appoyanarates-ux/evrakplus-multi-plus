@@ -141,6 +141,143 @@ export function runPrecheck(solverInput) {
     }
   }
 
+  // Blok Paritesi / Bitişik Paketleme Kapasite Kontrolü (sabit uzun blokların açık bitişik aralıklara sığıp sığmadığı)
+  const lunchAfter = Number(solverInput.school.lunchAfterPeriod || 0);
+  const lunchHard = (solverInput.constraints || []).some(
+    c => c.type === 'block_no_across_lunch' && String(c.level || 'HARD').toUpperCase() === 'HARD'
+  );
+  const patCandMap = new Map();
+  if (Array.isArray(solverInput.patternCandidates)) {
+    for (const pc of solverInput.patternCandidates) {
+      if (pc?.assignmentId && Array.isArray(pc.candidatePatterns)) {
+        patCandMap.set(pc.assignmentId, pc.candidatePatterns);
+      }
+    }
+  } else if (solverInput.patternCandidates && typeof solverInput.patternCandidates === 'object') {
+    for (const [aid, cands] of Object.entries(solverInput.patternCandidates)) {
+      if (Array.isArray(cands)) patCandMap.set(aid, cands);
+    }
+  }
+
+  function parsePatternParts(pat) {
+    if (Array.isArray(pat)) return pat.map(Number).filter(n => n > 0);
+    return String(pat).split('+').map(Number).filter(n => n > 0);
+  }
+
+  function openSegmentsForDay(closedSet, d, splitLunch) {
+    const segs = [];
+    let run = 0;
+    for (let p = 0; p < P; p++) {
+      if (splitLunch && lunchAfter > 0 && p === lunchAfter && run > 0) {
+        segs.push(run);
+        run = 0;
+      }
+      if (!closedSet.has(`${d}-${p}`)) {
+        run++;
+      } else if (run > 0) {
+        segs.push(run);
+        run = 0;
+      }
+    }
+    if (run > 0) segs.push(run);
+    return segs;
+  }
+
+  function maxBlocksOfMinLen(closedArr, dmaxVal, minLen, splitLunch) {
+    const closedSet = new Set(closedArr || []);
+    const effDmax = Number(dmaxVal) > 0 ? Math.min(P, Number(dmaxVal)) : P;
+    let total = 0;
+    for (let d = 0; d < D; d++) {
+      const segs = openSegmentsForDay(closedSet, d, splitLunch);
+      let dayCap = 0;
+      for (const s of segs) dayCap += Math.floor(s / minLen);
+      total += Math.min(Math.floor(effDmax / minLen), dayCap);
+    }
+    return total;
+  }
+
+  // Atamaya göre minimum L+ blok ihtiyacı (auto blok adayları varsa en esnek adayın minimumu)
+  const blocksByClassAid = new Map();
+  const blocksByTeacherAid = new Map();
+  for (const b of solverInput.blocks) {
+    if (!b.studentGroupId) {
+      if (!blocksByClassAid.has(b.classId)) blocksByClassAid.set(b.classId, new Map());
+      const cm = blocksByClassAid.get(b.classId);
+      if (!cm.has(b.assignmentId)) cm.set(b.assignmentId, []);
+      cm.get(b.assignmentId).push(b);
+    }
+    const tids = [b.teacherId, ...(b.coTeacherIds || [])].filter(Boolean);
+    for (const tid of tids) {
+      if (!blocksByTeacherAid.has(tid)) blocksByTeacherAid.set(tid, new Map());
+      const tm = blocksByTeacherAid.get(tid);
+      if (!tm.has(b.assignmentId)) tm.set(b.assignmentId, []);
+      tm.get(b.assignmentId).push(b);
+    }
+  }
+
+  function minBlocksNeedGe(aidMap, minLen) {
+    let need = 0;
+    for (const [aid, blist] of aidMap.entries()) {
+      const cands = patCandMap.get(aid);
+      if (Array.isArray(cands) && cands.length > 1) {
+        let bestMin = Infinity;
+        for (const pat of cands) {
+          const cnt = parsePatternParts(pat).filter(len => len >= minLen).length;
+          if (cnt < bestMin) bestMin = cnt;
+        }
+        need += Number.isFinite(bestMin) ? bestMin : 0;
+      } else {
+        for (const b of blist) {
+          if (Array.isArray(b.patternCandidates) && b.patternCandidates.length > 1) {
+            const minBlk = Math.min(...b.patternCandidates.map(pat => parsePatternParts(pat).filter(len => len >= minLen).length));
+            need += Number.isFinite(minBlk) ? minBlk : 0;
+          } else if (Number(b.length) >= minLen) {
+            need++;
+          }
+        }
+      }
+    }
+    return need;
+  }
+
+  for (const c of solverInput.classes) {
+    const aidMap = blocksByClassAid.get(c.id);
+    if (!aidMap) continue;
+    for (let minLen = 2; minLen <= P; minLen++) {
+      const need = minBlocksNeedGe(aidMap, minLen);
+      if (need <= 0) continue;
+      const cap = maxBlocksOfMinLen(c.closedSlots, c.dmax, minLen, lunchHard);
+      if (need > cap) {
+        issues.push({
+          level: 'error',
+          code: 'CLASS_BLOCK_PARITY_OVERFLOW',
+          message: `${c.name}: En az ${need} adet ${minLen}+ saatlik blok var, ancak açık bitişik saatlere en fazla ${cap} adet sığabilir (${need - cap} fazla). Bazı blokları 1+1'e bölün.`,
+          classId: c.id
+        });
+        break;
+      }
+    }
+  }
+
+  for (const t of solverInput.teachers) {
+    const aidMap = blocksByTeacherAid.get(t.id);
+    if (!aidMap) continue;
+    for (let minLen = 2; minLen <= P; minLen++) {
+      const need = minBlocksNeedGe(aidMap, minLen);
+      if (need <= 0) continue;
+      const cap = maxBlocksOfMinLen(t.closedSlots, t.dmax, minLen, lunchHard);
+      if (need > cap) {
+        issues.push({
+          level: 'error',
+          code: 'TEACHER_BLOCK_PARITY_OVERFLOW',
+          message: `${t.name}: En az ${need} adet ${minLen}+ saatlik blok atanmış, ancak öğretmenin açık bitişik saatlerine en fazla ${cap} adet sığabilir (${need - cap} fazla).`,
+          teacherId: t.id
+        });
+        break;
+      }
+    }
+  }
+
   return {
     passed: !issues.some(i => i.level === 'error'),
     errorCount: issues.filter(i => i.level === 'error').length,

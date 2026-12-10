@@ -445,7 +445,15 @@ export class MultiSolverEngine {
       finalStatus = SolverStatus.CANCELLED;
     }
 
-    const partialHolder = allResults.find(r => r?.partialPlacements && Object.keys(r.partialPlacements).length > 0) || null;
+    let bestPartial = null;
+    let bestPartialCount = 0;
+    for (const r of allResults) {
+      const cnt = r?.partialPlacements ? Object.keys(r.partialPlacements).length : 0;
+      if (cnt > bestPartialCount) {
+        bestPartial = r.partialPlacements;
+        bestPartialCount = cnt;
+      }
+    }
     const diagHolder = allResults.find(r => r?.infeasibleDiagnostics) || null;
 
     return {
@@ -459,7 +467,7 @@ export class MultiSolverEngine {
       improved,
       baselineQualityScore: baselineEval?.qualityScore ?? null,
       baselineTeacherGaps: baselineEval?.validation?.metrics?.totalTeacherGaps ?? null,
-      partialPlacements: partialHolder?.partialPlacements || null,
+      partialPlacements: bestPartial,
       infeasibleDiagnostics: diagHolder?.infeasibleDiagnostics || null,
       comparison: ranked.map(r => ({
         engine: r.engine,

@@ -1211,5 +1211,28 @@ test('Large school (110 teachers, 44 classes, 660+ cards): buildFreeDayContext, 
   }
 });
 
+test('UI EP.precheck catches impossible 16x2h block parity in 5x7 school', () => {
+  const EP = loadUiNamespace();
+  const S = EP.blank();
+  S.school.D = 5;
+  S.school.P = 7;
+  for (let i = 0; i < 4; i++) {
+    S.teachers.push({ id: `ut${i}`, name: `Öğr ${i}`, branch: 'Matematik', dmax: 7, wmax: 35, av: {} });
+  }
+  S.classes.push({ id: 'uc1', name: '9/A', grade: 9, closed: [] });
+  for (let i = 0; i < 16; i++) {
+    const sk = `D${i}`;
+    S.subjects[sk] = { k: sk, name: `Ders ${i}` };
+    S.cards.push({
+      id: `uk${i}`, classId: 'uc1', subj: sk, hours: 2, pattern: '2', teacherId: `ut${i % 4}`, kind: 'zorunlu'
+    });
+  }
+  const issues = EP.precheck(S);
+  assert.ok(
+    issues.some(i => i.lvl === 'err' && i.msg.includes('16 adet 2+ saatlik blok') && i.msg.includes('en fazla 15 adet')),
+    `Expected EP.precheck block parity capacity error, got: ${JSON.stringify(issues)}`
+  );
+});
+
 
 

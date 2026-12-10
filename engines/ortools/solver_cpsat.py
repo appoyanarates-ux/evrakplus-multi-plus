@@ -423,7 +423,7 @@ class PartialProgressCallback(cp_model.CpSolverSolutionCallback):
             self.StopSearch()
 
 
-def _stream_fast_constructive(data, start_t0):
+def _stream_fast_constructive(data, start_t0, emit_live=True):
     """
     Dagitim basladigi anda tum zorunlu kurallari (kapali saat, ogretmen/sinif/derslik cakismasi,
     bina gecisi, farkli gun, cift ders, dmax, cmax, kilitli ders, paralel grup) koruyarak
@@ -822,7 +822,7 @@ def _stream_fast_constructive(data, start_t0):
             apply_place(bi, d, p, rid)
 
         cnt = len(placements)
-        if cnt % step == 0 or cnt == total_b:
+        if emit_live and (cnt % step == 0 or cnt == total_b):
             step_emit_idx += 1
             inc_pl = (cnt == total_b) or (step_emit_idx % 4 == 0)
             emit("PROGRESS_PLACEMENT", {
@@ -835,7 +835,7 @@ def _stream_fast_constructive(data, start_t0):
             if pace_sec > 0 and cnt < total_b:
                 time.sleep(pace_sec)
 
-    if placements and (len(placements) % step != 0 and len(placements) != total_b):
+    if emit_live and placements and (len(placements) % step != 0 and len(placements) != total_b):
         emit("PROGRESS_PLACEMENT", {
             "assignedBlocks": len(placements),
             "totalBlocks": total_b,
@@ -845,6 +845,130 @@ def _stream_fast_constructive(data, start_t0):
         })
 
     return placements
+
+
+def _detect_block_parity_conflicts(data):
+    """
+    Sabit uzunluklu bloklarin (orn. 7 saatlik 5 gunde 16x2 saatlik blok) acik bitisik saat
+    duzenine matematiksel olarak sigip sigmadigini 1 ms icinde denetler.
+    """
+    school = data["school"]
+    D = int(school["daysPerWeek"])
+    P = int(school["periodsPerDay"])
+    lunch_after = int(school.get("lunchAfterPeriod") or 0)
+    constraints = data.get("constraints", [])
+    lunch_hard = any(
+        c.get("type") == "block_no_across_lunch" and str(c.get("level") or "HARD").upper() == "HARD"
+        for c in constraints
+    )
+    teachers = {t["id"]: t for t in data.get("teachers", [])}
+    classes = {c["id"]: c for c in data.get("classes", [])}
+    blocks = data.get("blocks", [])
+    raw_pat_cands = data.get("patternCandidates")
+    pat_cands = {}
+    if isinstance(raw_pat_cands, list):
+        for pc in raw_pat_cands:
+            if isinstance(pc, dict) and pc.get("assignmentId") and isinstance(pc.get("candidatePatterns"), list):
+                pat_cands[pc["assignmentId"]] = pc["candidatePatterns"]
+    elif isinstance(raw_pat_cands, dict):
+        pat_cands = raw_pat_cands
+
+    def _pat_parts(pat):
+        if isinstance(pat, (list, tuple)):
+            return [int(x) for x in pat if int(x) > 0]
+        return [int(x) for x in str(pat).split("+") if x.strip().isdigit() and int(x) > 0]
+
+    def max_blocks_ge(closed_arr, dmax_val, min_len):
+        closed_set = set(closed_arr or [])
+        eff_dmax = min(P, int(dmax_val)) if int(dmax_val or 0) > 0 else P
+        cap = 0
+        for d in range(D):
+            run = 0
+            day_cap = 0
+            for p in range(P):
+                if lunch_hard and lunch_after > 0 and p == lunch_after and run > 0:
+                    day_cap += run // min_len
+                    run = 0
+                if f"{d}-{p}" not in closed_set:
+                    run += 1
+                elif run > 0:
+                    day_cap += run // min_len
+                    run = 0
+            if run > 0:
+                day_cap += run // min_len
+            cap += min(eff_dmax // min_len, day_cap)
+        return cap
+
+    by_cls_aid = defaultdict(lambda: defaultdict(list))
+    by_t_aid = defaultdict(lambda: defaultdict(list))
+    for b in blocks:
+        if not b.get("studentGroupId"):
+            by_cls_aid[b["classId"]][b["assignmentId"]].append(b)
+        for tid in [t for t in ([b.get("teacherId")] + list(b.get("coTeacherIds", []))) if t]:
+            by_t_aid[tid][b["assignmentId"]].append(b)
+
+    def min_need_ge(aid_map, min_len):
+        need = 0
+        for aid, blist in aid_map.items():
+            cands = pat_cands.get(aid)
+            if isinstance(cands, list) and len(cands) > 1:
+                best = None
+                for ps in cands:
+                    parts = _pat_parts(ps)
+                    cnt = sum(1 for ln in parts if ln >= min_len)
+                    if best is None or cnt < best:
+                        best = cnt
+                need += int(best or 0)
+            else:
+                for b in blist:
+                    bcands = b.get("patternCandidates")
+                    if isinstance(bcands, list) and len(bcands) > 1:
+                        need += min(sum(1 for ln in _pat_parts(ps) if ln >= min_len) for ps in bcands)
+                    elif int(b["length"]) >= min_len:
+                        need += 1
+        return need
+
+    conflicts = []
+    for cid, cls in classes.items():
+        aid_map = by_cls_aid.get(cid)
+        if not aid_map:
+            continue
+        for min_len in range(2, P + 1):
+            need = min_need_ge(aid_map, min_len)
+            if need <= 0:
+                continue
+            cap = max_blocks_ge(cls.get("closedSlots", []), P, min_len)
+            if need > cap:
+                conflicts.append({
+                    "kind": "class",
+                    "entityId": cid,
+                    "name": cls.get("name", cid),
+                    "minLength": min_len,
+                    "neededBlocks": need,
+                    "maxCapacity": cap
+                })
+                break
+
+    for tid, t in teachers.items():
+        aid_map = by_t_aid.get(tid)
+        if not aid_map:
+            continue
+        for min_len in range(2, P + 1):
+            need = min_need_ge(aid_map, min_len)
+            if need <= 0:
+                continue
+            cap = max_blocks_ge(t.get("closedSlots", []), t.get("dmax") or P, min_len)
+            if need > cap:
+                conflicts.append({
+                    "kind": "teacher",
+                    "entityId": tid,
+                    "name": t.get("name", tid),
+                    "minLength": min_len,
+                    "neededBlocks": need,
+                    "maxCapacity": cap
+                })
+                break
+    return conflicts
 
 
 def build_infeasible_diagnostics(data, zero_candidate_blocks=None):
@@ -1001,7 +1125,8 @@ def build_infeasible_diagnostics(data, zero_candidate_blocks=None):
         "overloadedClasses": overloaded_classes,
         "dayBottlenecks": day_bottlenecks,
         "diffDayConflicts": diff_day_conflicts,
-        "parallelGroupConflicts": parallel_conflicts
+        "parallelGroupConflicts": parallel_conflicts,
+        "blockParityConflicts": _detect_block_parity_conflicts(data)
     }
 
 
@@ -1795,21 +1920,44 @@ def solve_instance(data):
         "improveMode": improve_mode
     })
 
-    # Canli blok yerlestirme akisi: 0/N -> ... -> N/N anlik sayac degisimi + CP-SAT warm-start tohumu
+    # Canli blok yerlestirme akisi: 0/N -> ... -> N/N anlik sayac degisimi + CP-SAT warm-start / kismi yedek tohumu
     seed_placements = {}
-    if not improve_mode and stream_progress and len(blocks) > 0:
-        seed_placements = _stream_fast_constructive(data, t0)
+    if not improve_mode and len(blocks) > 0:
+        seed_placements = _stream_fast_constructive(data, t0, emit_live=stream_progress)
         if len(seed_placements) < len(blocks) and len(blocks) >= 10 and time_limit >= 3.0:
             climb_budget = min(1.6, max(0.6, time_limit * 0.15))
             climb_pl, _ = solve_max_partial(
                 data,
                 partial_time_limit=climb_budget,
-                emit_live=True,
+                emit_live=stream_progress,
                 seed_placements=seed_placements,
                 start_t0=t0
             )
             if len(climb_pl) > len(seed_placements):
                 seed_placements = climb_pl
+
+    # Sabit blok paritesi matematiksel olarak sigmiyorsa (ornegin 7 saatlik 5 gunde 16x2 sa) bosa bekleme
+    if not improve_mode and not data.get("patternCandidates") and len(blocks) > 0:
+        parity_errs = _detect_block_parity_conflicts(data)
+        if parity_errs:
+            first_p = parity_errs[0]
+            diag = build_infeasible_diagnostics(data)
+            return {
+                "status": "INFEASIBLE",
+                "rawStatus": "PRECHECK_BLOCK_PARITY",
+                "message": (
+                    f"{first_p['name']}: En az {first_p['neededBlocks']} adet {first_p['minLength']}+ saatlik blok "
+                    f"acik bitisik saatlere (en fazla {first_p['maxCapacity']}) sigmiyor; bazi bloklari 1+1 bolun."
+                ),
+                "elapsedMs": int((time.time() - t0) * 1000),
+                "solutionsFound": 0,
+                "objectiveValue": None,
+                "bestBound": None,
+                "statistics": {"branches": 0, "conflicts": 0, "wallTimeSec": round(time.time() - t0, 3), "numWorkers": resolved_workers},
+                "placements": {},
+                "partialPlacements": dict(seed_placements) if seed_placements else None,
+                "infeasibleDiagnostics": diag
+            }
 
     use_seed_hints = len(blocks) > 0 and len(seed_placements) >= max(1, int(len(blocks) * 0.65))
 
@@ -2379,11 +2527,11 @@ def solve_instance(data):
     solver.parameters.num_search_workers = resolved_workers
     solver.parameters.random_seed = int(options.get("seed") or 42)
     solver.parameters.symmetry_level = 2
-    solver.parameters.linearization_level = 2 if (improve_mode or len(blocks) <= 420) else 1
+    solver.parameters.linearization_level = 2 if (improve_mode or len(blocks) <= 240) else 1
     if hasattr(solver.parameters, "repair_hint"):
         solver.parameters.repair_hint = True
     if hasattr(solver.parameters, "cp_model_probing_level"):
-        solver.parameters.cp_model_probing_level = 2
+        solver.parameters.cp_model_probing_level = 2 if (improve_mode or len(blocks) <= 240) else 0
 
     callback = SolutionStreamer(
         x_vars,
@@ -2455,11 +2603,17 @@ def solve_instance(data):
         "placements": placements
     }
 
-    if status_code == cp_model.INFEASIBLE and want_partial:
-        partial_limit = min(3.0, max(1.5, time_limit * 0.25 if time_limit > 0 else 2.5))
-        partial_pl, zc = solve_max_partial(data, partial_time_limit=partial_limit, seed_placements=seed_placements)
-        result["partialPlacements"] = partial_pl
-        result["infeasibleDiagnostics"] = build_infeasible_diagnostics(data, zc)
+    if status_code not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        zc_list = None
+        if want_partial or seed_placements:
+            if seed_placements and len(seed_placements) > 0:
+                partial_pl = dict(seed_placements)
+            else:
+                partial_limit = min(2.5, max(1.0, time_limit * 0.2 if time_limit > 0 else 2.0))
+                partial_pl, zc_list = solve_max_partial(data, partial_time_limit=partial_limit, seed_placements=seed_placements)
+            if partial_pl:
+                result["partialPlacements"] = partial_pl
+        result["infeasibleDiagnostics"] = build_infeasible_diagnostics(data, zc_list)
         result["elapsedMs"] = int((time.time() - t0) * 1000)
 
     return result

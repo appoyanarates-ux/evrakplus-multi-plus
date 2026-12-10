@@ -163,3 +163,55 @@ test('PASS 0 ön kontrolü öğretmen kapasite aşımını ve Hall gün grubu a�
   assert.ok(pre.issues.some(i => i.code === 'TEACHER_OVERLOAD'));
   assert.ok(pre.issues.some(i => i.code === 'HALL_DAY_GROUP_SHORTAGE'));
 });
+
+test('Blok paritesi ön kontrolü sığmayan sabit 2+2 bloklarını yakalamalı, auto esnek blokta yalancı alarm vermemeli', () => {
+  // 5 gün x 7 saat = 35 saat/hafta, ancak gün başına en fazla floor(7/2)=3 adet 2 saatlik blok sığar (5x3 = 15 < 16).
+  const p = createBlankProject({ school: { daysPerWeek: 5, periodsPerDay: 7 } });
+  for (let i = 0; i < 4; i++) {
+    p.teachers.push({ id: `t${i}`, revision: 1, updatedAt: '', deletedAt: null, name: `Öğr ${i}`, dmax: 7, av: {} });
+  }
+  p.classes.push({ id: 'c1', revision: 1, updatedAt: '', deletedAt: null, name: '9/A', grade: 9, dmax: 7, closed: [] });
+  // 16 adet 2 saatlik sabit blok (32 saat + 3 tek = 35 saat) -> sınıf 2'li blok paritesi taşması
+  for (let i = 0; i < 16; i++) {
+    p.assignments.push({
+      id: `a${i}`, revision: 1, updatedAt: '', deletedAt: null,
+      classId: 'c1', subjectKey: `D${i}`, hours: 2, pattern: '2', teacherId: `t${i % 4}`, kind: 'zorunlu'
+    });
+  }
+  p.assignments.push({
+    id: 'a_tail', revision: 1, updatedAt: '', deletedAt: null,
+    classId: 'c1', subjectKey: 'REH', hours: 3, pattern: '1+1+1', teacherId: 't0', kind: 'zorunlu'
+  });
+
+  const input = buildSolverInput(p);
+  const pre = runPrecheck(input);
+  assert.equal(pre.passed, false);
+  assert.ok(pre.issues.some(i => i.code === 'CLASS_BLOCK_PARITY_OVERFLOW'), 'Sınıf 2+2 blok paritesi taşması yakalanmalı');
+
+  // Aynı atamalarda candidatePatterns 1+1 alternatifi sunuyorsa (v3 şema) yalancı hata vermemeli
+  const relaxedInput = {
+    ...input,
+    patternCandidates: input.blocks
+      .filter(b => b.length === 2)
+      .map(b => ({ assignmentId: b.assignmentId, candidatePatterns: ['2', '1+1'] }))
+  };
+  const preRelaxed = runPrecheck(relaxedInput);
+  assert.ok(!preRelaxed.issues.some(i => i.code === 'CLASS_BLOCK_PARITY_OVERFLOW'), 'Esnek patternCandidates varsa sınıf parite hatası vermemeli');
+
+  // Öğretmen paritesi taşması: 2 gün x 5 saat (gün başı max 2 adet 2'lik -> toplam 4 adet 2'lik sığar), 5 adet sabit 2'lik atanmış
+  const pT = createBlankProject({ school: { daysPerWeek: 2, periodsPerDay: 5 } });
+  pT.teachers.push({ id: 't_only', revision: 1, updatedAt: '', deletedAt: null, name: 'Tek Öğrt', dmax: 5, av: {} });
+  pT.classes.push(
+    { id: 'cA', revision: 1, updatedAt: '', deletedAt: null, name: '5/A', grade: 5, dmax: 5, closed: [] },
+    { id: 'cB', revision: 1, updatedAt: '', deletedAt: null, name: '5/B', grade: 5, dmax: 5, closed: [] }
+  );
+  for (let i = 0; i < 5; i++) {
+    pT.assignments.push({
+      id: `ta${i}`, revision: 1, updatedAt: '', deletedAt: null,
+      classId: i < 3 ? 'cA' : 'cB', subjectKey: `D${i}`, hours: 2, pattern: '2', teacherId: 't_only', kind: 'zorunlu'
+    });
+  }
+  const preT = runPrecheck(buildSolverInput(pT));
+  assert.equal(preT.passed, false);
+  assert.ok(preT.issues.some(i => i.code === 'TEACHER_BLOCK_PARITY_OVERFLOW'), 'Öğretmen blok paritesi taşması yakalanmalı');
+});

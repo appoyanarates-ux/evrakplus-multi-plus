@@ -357,3 +357,73 @@ test('OR-Tools CP-SAT: Anlık yerleşen blok sayacı (PROGRESS_PLACEMENT) monoto
   assert.equal(impRes.evaluation.validation.isValid, true);
   assert.equal(impRes.evaluation.validation.metrics.totalTeacherGaps, 0, 'improveMode 3 pencereli programı 0 pencereye indirmeli');
 });
+
+test('OR-Tools CP-SAT: İmkansız blok paritesinde anında INFEASIBLE + PRECHECK_BLOCK_PARITY ve partialPlacements döner', async () => {
+  const adapter = new OrToolsAdapter();
+  const p = createBlankProject({ school: { name: 'Parite İmkansız Okul', daysPerWeek: 5, periodsPerDay: 7 } });
+  for (let i = 0; i < 6; i++) {
+    p.teachers.push({ id: `pt${i}`, revision: 1, updatedAt: '', deletedAt: null, name: `Öğr ${i}`, dmax: 7, wmax: 35, av: {} });
+  }
+  p.classes.push({ id: 'pc1', revision: 1, updatedAt: '', deletedAt: null, name: '9/A', grade: 9, dmax: 7, closed: [] });
+  for (let i = 0; i < 16; i++) {
+    p.assignments.push({
+      id: `pa${i}`, revision: 1, updatedAt: '', deletedAt: null,
+      classId: 'pc1', subjectKey: `D${i}`, hours: 2, pattern: '2', teacherId: `pt${i % 6}`, kind: 'zorunlu'
+    });
+  }
+  const input = buildSolverInput(p, { timeLimitSeconds: 20, numWorkers: 4 });
+
+  const t0 = Date.now();
+  const res = await adapter.solve(input);
+  const elapsedMs = Date.now() - t0;
+
+  assert.equal(res.status, SolverStatus.INFEASIBLE);
+  assert.equal(res.rawStatus, 'PRECHECK_BLOCK_PARITY');
+  assert.ok(elapsedMs < 8000, `Parite ön kontrolü süreyi boşa harcamadan hızlı dönmeliydi (${elapsedMs}ms)`);
+  assert.ok(res.partialPlacements && Object.keys(res.partialPlacements).length >= 15, `En az 15/16 kısmi blok korunmalıydı, gelen: ${Object.keys(res.partialPlacements || {}).length}`);
+  assert.ok(res.infeasibleDiagnostics?.blockParityConflicts?.length >= 1, 'blockParityConflicts tanısı doldurulmalı');
+});
+
+test('OR-Tools CP-SAT: Genel INFEASIBLE durumda yapılandırıcı kısmi yerleşim (partialPlacements) sıfırlanmaz', async () => {
+  const adapter = new OrToolsAdapter();
+  // Parite hatası olmayan ancak öğretmen kapalı saat çakışması yüzünden tamamen çözülemeyen örnek:
+  // Öğretmen t1 sadece gün 0-2 (3x2=6 saat) açık, fakat 8 saatlik (4x2) sabit ders atanmış
+  const p = createBlankProject({ school: { name: 'Kısmi Koruma Okulu', daysPerWeek: 5, periodsPerDay: 4 } });
+  const av = {};
+  for (let d = 3; d < 5; d++) {
+    for (let per = 0; per < 4; per++) av[`${d}-${per}`] = 1;
+  }
+  // Gün 0,1,2'de 3 sınıf için 1'er öğretmen: t1 sadece gün 0..2'de 1+1+1=3 gün açık, ama 4 farklı sınıfa aynı değil farklı günde?
+  // Öğretmen t1 günde max 2 saat girebilir (dmax: 2), 3 açık gün => max 6 saat ama 8 saat dersi var. Parite sağlam (6 >= 4? hayır öğretmen 3 günde max 3x1=3 blok -> parite yakalar!).
+  // Pariteye yakalanmamak için: dmax: 4, 3 gün açık (3*4=12h açık), her sınıfa 1+1 değil ama 2 sınıf 1'er güne kapalı?
+  // En temiz yol: sınıf c1 0,1 günleri kapalı (12 açık slot, 6 adet 2'lik = 12h), sınıf c2 tüm 5 gün açık ama t_share sadece 1 gün açık ve c1 ile c2'de 1'er saat dersi varsa t_share çakışmaz ama
+  // c1 ve c2'nin her ikisi de sadece 0. günün 0. saatinde açık bir öğretmenle 1+1=2h derse sahip olursa (dmax=1) Hall/çakışma imkansız!
+  // Daha basiti: Hall eşleşme açığı — 2 öğretmen (tA, tB) ikisi de gün 2,3,4 kapalı, sadece gün 0-1 (2 gün, günde 2 saat) açık -> 2 öğretmende toplam 4+4=8 saat var, ama 3 sınıfın her biri 2'lik ders istiyor (her sınıfta farklı saatler: 6h toplam, ok).
+  // 3 farklı öğretmen, her biri günde 4 saat, 5 gün. 3 sınıf. tA ve tB sadece gün 0 açık (4'er saat, 2x2h), 3 sınıf (c1,c2,c3) her biri gün 0'da tA'dan 2h ve tB'den 2h istiyor (6 saat talep, 2 saat gün 0 slotu -> her sınıfa gün 0'da max 4 saat var ama 3 sınıf aynı anda gün 0'a sığamaz: c1=2+2, c2=2+2, c3=2+2 toplam 12h ama tA+tB gün 0 kapasitesi 8h!).
+  // Hayır tA=6h (c1:2, c2:2, c3:2), tB=6h sadece gün 0'da açık olmasın (yoksa teacher capacity yakalar).
+  // Çözüm: tA 5 gün açık (gün 0-4, 4h), tB 5 gün açık, ama c1, c2, c3 gün 1..4 kapalı, sadece gün 0 açık!
+  // Sınıf kapasitesi: c1(4h)=2+2 (parite ok), c2(4h)=2+2, c3(4h)=2+2. tA hepsinden 2h istiyor -> toplam 6h ama tA gün 0'da max 4 saat çalışabilir (Teacher overload da değil eğer av açık günleri 5 günse: 20h açık, 6h talep!).
+  // Sınıf c1,c2,c3 gün 1..4 kapalı -> tA sadece gün 0'da c1,c2,c3'e girebilir (4 saat max) ama 6 saat istiyor -> imkansız! Ve parite overflow olmaz çünkü c1 kapasitesi 2x2h, talep 2x2h; tA kapasitesi 5x2=10 blok, talep 3 blok!
+  const clsClosed = [];
+  for (let d = 1; d < 5; d++) {
+    for (let per = 0; per < 4; per++) clsClosed.push(`${d}-${per}`);
+  }
+  p.teachers.push({ id: 'tk1', revision: 1, updatedAt: '', deletedAt: null, name: 'Ortak Öğrt', dmax: 4, wmax: 20, av: {} });
+  p.classes.push(
+    { id: 'kc1', revision: 1, updatedAt: '', deletedAt: null, name: '5/A', grade: 5, dmax: 4, closed: clsClosed },
+    { id: 'kc2', revision: 1, updatedAt: '', deletedAt: null, name: '5/B', grade: 5, dmax: 4, closed: clsClosed },
+    { id: 'kc3', revision: 1, updatedAt: '', deletedAt: null, name: '5/C', grade: 5, dmax: 4, closed: clsClosed }
+  );
+  p.assignments.push(
+    { id: 'ka1', revision: 1, updatedAt: '', deletedAt: null, classId: 'kc1', subjectKey: 'MAT', hours: 2, pattern: '2', teacherId: 'tk1', kind: 'zorunlu' },
+    { id: 'ka2', revision: 1, updatedAt: '', deletedAt: null, classId: 'kc2', subjectKey: 'MAT', hours: 2, pattern: '2', teacherId: 'tk1', kind: 'zorunlu' },
+    { id: 'ka3', revision: 1, updatedAt: '', deletedAt: null, classId: 'kc3', subjectKey: 'MAT', hours: 2, pattern: '2', teacherId: 'tk1', kind: 'zorunlu' }
+  );
+
+  const input = buildSolverInput(p, { timeLimitSeconds: 5, numWorkers: 2 });
+  const res = await adapter.solve(input);
+
+  assert.equal(res.status, SolverStatus.INFEASIBLE);
+  assert.notEqual(res.rawStatus, 'PRECHECK_BLOCK_PARITY');
+  assert.ok(res.partialPlacements && Object.keys(res.partialPlacements).length >= 2, `CP-SAT INFEASIBLE olsa bile en az 2/3 blok kısmi yerleşim dönmeliydi, gelen: ${Object.keys(res.partialPlacements || {}).length}`);
+});

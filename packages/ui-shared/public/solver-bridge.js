@@ -75,7 +75,7 @@
     return {
       v: 3,
       schemaVersion: 3,
-      appVersion: '2.9.8',
+      appVersion: '2.9.9',
       id: uid(),
       revision: 1,
       updatedAt: new Date().toISOString(),
@@ -409,7 +409,7 @@
     const cleanUiState = sanitizeExportProject(S);
     return {
       schemaVersion: 3,
-      appVersion: '2.9.8',
+      appVersion: '2.9.9',
       id: S.id || uid(),
       revision: Number(S.revision || 1),
       updatedAt: new Date().toISOString(),
@@ -1506,6 +1506,77 @@
         const n = Math.min(...effPats(S, cd).map(p => p.split('+').length)); if (n > D) continue;
         const days = openOf(S, t).per.filter(v => v > 0).length;
         if (n > days) out.push({ lvl: 'err', msg: `${esc(cName(S, cd.classId))} ${esc(SN(S, cd.subj))} ${n} bloğa bölünmüş ve her blok ayrı güne gitmeli, ama ${esc(t.name)} yalnızca ${days} gün açık.`, sug: 'Blok düzenini azaltın (örneğin 3+2) veya öğretmene bir gün açın.', go: 'teachers', id: t.id });
+      }
+    }
+
+    // İmkânsız Blok Paritesi / Bitişik Saat Kapasitesi Ön-Kontrolü (örn. 7 saatlik 5 günde 16×2 sa sığmaz)
+    const lunchAfter = Number(S.school.lunchAfter || 0);
+    const lunchHard = S.rules.some(r => r.type === 'lunch' && r.on);
+    const maxSegCap = (avObj, dmaxVal, minLen) => {
+      const av = avObj || {};
+      const effDmax = Number(dmaxVal) > 0 ? Math.min(P, Number(dmaxVal)) : P;
+      let cap = 0;
+      for (let d = 0; d < D; d++) {
+        let run = 0, dayCap = 0;
+        for (let p = 0; p < P; p++) {
+          if (lunchHard && lunchAfter > 0 && p === lunchAfter && run > 0) {
+            dayCap += Math.floor(run / minLen);
+            run = 0;
+          }
+          if ((av[d + '-' + p] || 0) !== 1) run++;
+          else if (run > 0) { dayCap += Math.floor(run / minLen); run = 0; }
+        }
+        if (run > 0) dayCap += Math.floor(run / minLen);
+        cap += Math.min(Math.floor(effDmax / minLen), dayCap);
+      }
+      return cap;
+    };
+    const cardMinBlocksGe = (cd, minLen) => {
+      const pats = effPats(S, cd);
+      let best = Infinity;
+      for (const pat of pats) {
+        const cnt = pat.split('+').map(Number).filter(h => h >= minLen).length;
+        if (cnt < best) best = cnt;
+      }
+      return Number.isFinite(best) ? best : 0;
+    };
+    for (const c of S.classes) {
+      const clsCards = S.cards.filter(cd => cd.classId === c.id && !cd.studentGroupId);
+      if (!clsCards.length) continue;
+      for (let minLen = 2; minLen <= P; minLen++) {
+        let need = 0;
+        for (const cd of clsCards) need += cardMinBlocksGe(cd, minLen);
+        if (!need) continue;
+        const cap = maxSegCap(c.av, P, minLen);
+        if (need > cap) {
+          out.push({
+            lvl: 'err',
+            msg: `${esc(c.name)}: En az ${need} adet ${minLen}+ saatlik blok var, ancak açık bitişik ders saatlerine en fazla ${cap} adet sığabiliyor (ör. ${P} saatlik günde en fazla ${Math.floor(P / minLen)} adet ${minLen} saatlik blok yer alır).`,
+            sug: `Ders Görevlendirmeleri veya Dersler ve Bloklar menüsünde bazı ${minLen} saatlik blokları 1+1 olarak bölün (ya da Otomatik Blok modunu açın).`,
+            go: 'assignments'
+          });
+          break;
+        }
+      }
+    }
+    for (const x of T) {
+      if (!x.load) continue;
+      const tCards = S.cards.filter(cd => cd.teacherId === x.t.id || cd.coTeacherId === x.t.id);
+      for (let minLen = 2; minLen <= P; minLen++) {
+        let need = 0;
+        for (const cd of tCards) need += cardMinBlocksGe(cd, minLen);
+        if (!need) continue;
+        const cap = maxSegCap(x.t.av, x.t.dmax || P, minLen);
+        if (need > cap) {
+          out.push({
+            lvl: 'err',
+            msg: `${esc(x.t.name)}: En az ${need} adet ${minLen}+ saatlik blok atanmış, ancak öğretmenin açık bitişik saatlerine en fazla ${cap} adet sığabiliyor.`,
+            sug: `Öğretmenin kapalı saatlerini açın veya bazı ${minLen} saatlik blokları 1+1 olarak bölün.`,
+            go: 'teachers',
+            id: x.t.id
+          });
+          break;
+        }
       }
     }
 
