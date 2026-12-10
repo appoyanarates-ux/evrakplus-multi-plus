@@ -562,16 +562,37 @@ function ep_mp_relay_ga4(string $clientId, string $eventName, array $params, boo
         return ['sent' => false, 'reason' => 'GA4 Olcum Kimligi veya API Secret tanimli degil.'];
     }
     $url = 'https://www.google-analytics.com/mp/collect?measurement_id=' . rawurlencode($mid) . '&api_secret=' . rawurlencode($sec);
-    $sessionId = (string)(time() - (time() % 1800));
+    $sessionId = (int)(time() - (time() % 1800));
+    $plat = trim((string)($params['dm_platform'] ?? 'app'));
+    $ver = trim((string)($params['app_version'] ?? EP_MP_VERSION));
+    $platMap = [
+        'desktop-win32' => 'Masaustu (Windows)',
+        'desktop-darwin' => 'Masaustu (macOS)',
+        'desktop-linux' => 'Masaustu (Linux)',
+        'web' => 'Web',
+        'wp-admin-test' => 'WP Admin Test',
+    ];
+    $platLabel = $platMap[$plat] ?? ($plat !== '' ? $plat : 'Uygulama');
+    $baseParams = array_merge([
+        'page_title' => 'DersMatrix Ultimate v' . $ver . ' - ' . $platLabel,
+        'page_location' => 'https://www.evrakplus.com/dersmatrix-app/' . rawurlencode($plat !== '' ? $plat : 'app') . '/' . rawurlencode($eventName),
+        'session_id' => $sessionId,
+        'engagement_time_msec' => 100,
+    ], $params);
+    $events = [];
+    if ($eventName === 'app_open') {
+        $events[] = [
+            'name' => 'page_view',
+            'params' => $baseParams,
+        ];
+    }
+    $events[] = [
+        'name' => 'dm_' . $eventName,
+        'params' => $baseParams,
+    ];
     $body = wp_json_encode([
         'client_id' => $clientId,
-        'events' => [[
-            'name' => 'dm_' . $eventName,
-            'params' => array_merge($params, [
-                'session_id' => $sessionId,
-                'engagement_time_msec' => 100,
-            ]),
-        ]],
+        'events' => $events,
     ]);
     $res = wp_remote_post($url, [
         'timeout' => $blocking ? 6 : 2,
