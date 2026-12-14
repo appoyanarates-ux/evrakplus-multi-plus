@@ -3,6 +3,23 @@ import crypto from 'node:crypto';
 export const EVRAKPLUS_LOGIN_URL = 'https://www.evrakplus.com/giris';
 export const EVRAKPLUS_API_BASE = 'https://www.evrakplus.com/wp-json/evrakplus/v1';
 
+const GOOGLE_OAUTH_HOSTS = new Set([
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'myaccount.google.com',
+  'oauth2.googleapis.com'
+]);
+
+export function isGoogleOAuthUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    return GOOGLE_OAUTH_HOSTS.has(u.hostname) || u.hostname.endsWith('.google.com');
+  } catch {
+    return false;
+  }
+}
+
 export function b64urlEncode(buf) {
   return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }

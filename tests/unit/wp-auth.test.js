@@ -9,7 +9,8 @@ import {
   verifyPkce,
   signOfflineEntitlement,
   verifyOfflineEntitlement,
-  getMembershipPromptSpec
+  getMembershipPromptSpec,
+  isGoogleOAuthUrl
 } from '../../packages/auth-client/src/index.js';
 
 test('PKCE S256 üretimi, doğru verifier kabulü ve yanlış verifier reddi', () => {
@@ -74,4 +75,29 @@ test('EvrakPlus Multi Plus Connect WP eklentisi 8 zorunlu uç noktayı ve güven
   assert.equal(prompt.title, 'Ücretsiz üyelik gerekli');
   assert.equal(prompt.buttons[0].url, EVRAKPLUS_LOGIN_URL);
   assert.equal(prompt.buttons[1].url, EVRAKPLUS_LOGIN_URL);
+});
+
+test('Google OAuth URL doğrulaması ve RFC 8252 masaüstü sistem tarayıcısı PKCE loopback entegrasyonu', () => {
+  assert.equal(isGoogleOAuthUrl('https://accounts.google.com/gsi/select?client_id=123'), true);
+  assert.equal(isGoogleOAuthUrl('https://accounts.google.com/o/oauth2/v2/auth'), true);
+  assert.equal(isGoogleOAuthUrl('https://myaccount.google.com/'), true);
+  assert.equal(isGoogleOAuthUrl('http://accounts.google.com/gsi/select'), false, 'HTTP kesinlikle reddedilmeli');
+  assert.equal(isGoogleOAuthUrl('https://accounts.google.com.evil.example/gsi'), false, 'Sahte alt alan adı reddedilmeli');
+
+  const wpSrc = fs.readFileSync(
+    path.resolve('apps/wp-connect-plugin/evrakplus-multi-plus-connect/evrakplus-multi-plus-connect.php'),
+    'utf8'
+  );
+  assert.ok(wpSrc.includes('/auth/desktop-ping'), 'WP desktop-ping uç noktası mevcut olmalı');
+  assert.ok(wpSrc.includes('admin_post_ep_mp_desktop_auth'), 'WP admin_post masaüstü giriş kancası mevcut olmalı');
+  assert.ok(wpSrc.includes('http://127.0.0.1:'), 'Yalnızca 127.0.0.1 loopback yönlendirmesine izin verilmeli');
+  assert.ok(wpSrc.includes('ep_mp_desktop_pending'), 'İmzalı geçici masaüstü giriş çerezi mevcut olmalı');
+
+  const mainSrc = fs.readFileSync(path.resolve('apps/desktop-electron/src/main.js'), 'utf8');
+  assert.ok(mainSrc.includes('startSystemBrowserLogin'), 'Electron sistem tarayıcısı PKCE girişi mevcut olmalı');
+  assert.ok(mainSrc.includes('isGoogleOAuthUrl(url)'), 'authWindow setWindowOpenHandler Google girişini yakalamalı');
+  assert.ok(mainSrc.includes("srv.listen(0, '127.0.0.1'"), 'Loopback sunucusu yalnızca 127.0.0.1 dinlemeli');
+
+  const preloadSrc = fs.readFileSync(path.resolve('apps/desktop-electron/src/preload.cjs'), 'utf8');
+  assert.ok(preloadSrc.includes('startBrowserAuth'), 'preload.cjs startBrowserAuth köprüsünü sunmalı');
 });

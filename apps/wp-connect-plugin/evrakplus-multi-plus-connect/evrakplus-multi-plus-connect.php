@@ -3,7 +3,7 @@
  * Plugin Name: DersMatrix Ultimate Connect (by EvrakPlus)
  * Plugin URI: https://www.evrakplus.com/ders-dagitim-multi-plus/
  * Description: DersMatrix Ultimate masaustu, web ve PWA uygulamalari icin guvenli PKCE uyelik dogrulama, imzali yetki belgesi ve bulut senkronizasyon REST API eklentisi.
- * Version: 2.9.9
+ * Version: 2.9.10
  * Requires PHP: 7.4
  * Author: EvrakPlus
  * Author URI: https://www.evrakplus.com/
@@ -14,7 +14,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('EP_MP_VERSION', '2.9.9');
+define('EP_MP_VERSION', '2.9.10');
 define('EP_MP_NS', 'evrakplus/v1');
 define('EP_MP_ACCESS_TTL', 900);        // 15 dakika kisa omurlu access token
 define('EP_MP_REFRESH_TTL', 2592000);   // 30 gun refresh token
@@ -118,10 +118,40 @@ function ep_mp_ensure_telemetry_tables(): void {
 
 add_action('admin_init', function (): void {
     if (get_option('ep_mp_schema_ver') !== EP_MP_VERSION) {
-        ep_mp_ensure_telemetry_tables();
-        update_option('ep_mp_schema_ver', EP_MP_VERSION, false);
+        ep_mp_activate();
     }
 });
+
+function ep_mp_ensure_auth_ready(): void {
+    global $wpdb;
+    $codesTable = "{$wpdb->prefix}ep_mp_auth_codes";
+    if ($wpdb->get_var("SHOW TABLES LIKE '$codesTable'") !== $codesTable || !get_option('ep_mp_jwt_secret')) {
+        ep_mp_activate();
+    }
+}
+
+function ep_mp_resolve_user_profile(int $user_id): array {
+    $user = get_userdata($user_id);
+    if (!$user) {
+        return ['username' => '', 'email' => '', 'displayName' => 'EvrakPlus Uyesi'];
+    }
+    $login = (string)$user->user_login;
+    $email = (string)$user->user_email;
+    $disp = trim((string)$user->display_name);
+    $full = trim(((string)$user->first_name) . ' ' . ((string)$user->last_name));
+    if ($disp === '' || preg_match('/^uye_[a-f0-9]{6,}$/i', $disp)) {
+        if ($full !== '' && !preg_match('/^uye_[a-f0-9]{6,}$/i', $full)) {
+            $disp = $full;
+        } elseif ($email !== '') {
+            $disp = explode('@', $email)[0];
+        }
+    }
+    return [
+        'username' => $login !== '' ? $login : $email,
+        'email' => $email,
+        'displayName' => $disp !== '' ? $disp : ($login !== '' ? $login : 'EvrakPlus Uyesi'),
+    ];
+}
 
 function ep_mp_b64url_encode(string $data): string {
     return rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
@@ -187,14 +217,15 @@ function ep_mp_verify_access_token(WP_REST_Request $req) {
  * Cevrimdisi cikti yetkisi icin sunucu tarafindan Ed25519 imzali, sureli yetki belgesi uretir.
  */
 function ep_mp_sign_offline_entitlement(int $user_id, string $device_id): array {
-    $user = get_userdata($user_id);
+    $prof = ep_mp_resolve_user_profile($user_id);
     $now = time();
     $payload = [
         'ver' => '1.0.0',
         'iss' => 'https://www.evrakplus.com',
         'sub' => $user_id,
-        'email' => $user ? $user->user_email : '',
-        'displayName' => $user ? $user->display_name : '',
+        'username' => $prof['username'],
+        'email' => $prof['email'],
+        'displayName' => $prof['displayName'],
         'deviceId' => $device_id,
         'canExport' => true,
         'canExportPdf' => true,
@@ -250,12 +281,27 @@ add_action('rest_api_init', function () {
         },
     ]);
 
+    // 1b. /auth/desktop-ping (RFC 8252 sistem tarayicisi PKCE loopback yetenek kontrolu)
+    register_rest_route(EP_MP_NS, '/auth/desktop-ping', [
+        'methods' => 'GET',
+        'permission_callback' => '__return_true',
+        'callback' => function () {
+            return rest_ensure_response([
+                'ok' => true,
+                'desktopPkce' => true,
+                'version' => EP_MP_VERSION,
+                'startUrl' => admin_url('admin-post.php?action=ep_mp_desktop_auth'),
+            ]);
+        },
+    ]);
+
     // 2. /auth/exchange (PKCE tek kullanimlik kod -> access + refresh + imzali yetki)
     register_rest_route(EP_MP_NS, '/auth/exchange', [
         'methods' => 'POST',
         'permission_callback' => '__return_true',
         'callback' => function (WP_REST_Request $req) {
             if (is_wp_error($e = ep_mp_require_https())) return $e;
+            ep_mp_ensure_auth_ready();
             global $wpdb;
             $code = (string)$req->get_param('auth_code');
             $verifier = (string)$req->get_param('code_verifier');
@@ -288,10 +334,17 @@ add_action('rest_api_init', function () {
                 'last_used_at' => current_time('mysql', true),
             ]);
 
+            $prof = ep_mp_resolve_user_profile($userId);
             return rest_ensure_response([
                 'accessToken' => ep_mp_issue_access_token($userId, $deviceId),
                 'expiresIn' => EP_MP_ACCESS_TTL,
                 'refreshToken' => $refresh,
+                'user' => [
+                    'id' => $userId,
+                    'username' => $prof['username'],
+                    'email' => $prof['email'],
+                    'displayName' => $prof['displayName'],
+                ],
                 'entitlement' => ep_mp_sign_offline_entitlement($userId, $deviceId),
             ]);
         },
@@ -801,4 +854,178 @@ function ep_mp_render_analytics_admin_page(): void {
     </div>
     <?php
 }
+
+/* ---------- RFC 8252 Sistem Tarayicisi (Chrome/Edge + Google Giris) PKCE Loopback Koprusu ---------- */
+function ep_mp_clear_desktop_pending_cookie(): void {
+    if (headers_sent()) {
+        return;
+    }
+    setcookie('ep_mp_desktop_pending', '', [
+        'expires' => time() - 3600,
+        'path' => '/',
+        'secure' => is_ssl(),
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
+    unset($_COOKIE['ep_mp_desktop_pending']);
+}
+
+function ep_mp_set_desktop_pending_cookie(array $payload): void {
+    if (headers_sent()) {
+        return;
+    }
+    $b64 = ep_mp_b64url_encode((string)wp_json_encode($payload));
+    $sig = ep_mp_b64url_encode(hash_hmac('sha256', $b64, wp_salt('auth'), true));
+    setcookie('ep_mp_desktop_pending', $b64 . '.' . $sig, [
+        'expires' => time() + 600,
+        'path' => '/',
+        'secure' => is_ssl(),
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
+}
+
+function ep_mp_read_desktop_pending_cookie(): ?array {
+    if (empty($_COOKIE['ep_mp_desktop_pending'])) {
+        return null;
+    }
+    $raw = trim((string)wp_unslash($_COOKIE['ep_mp_desktop_pending']));
+    $parts = explode('.', $raw);
+    if (count($parts) !== 2 || $parts[0] === '' || $parts[1] === '') {
+        return null;
+    }
+    $expected = ep_mp_b64url_encode(hash_hmac('sha256', $parts[0], wp_salt('auth'), true));
+    if (!hash_equals($expected, $parts[1])) {
+        return null;
+    }
+    $data = json_decode(ep_mp_b64url_decode($parts[0]), true);
+    if (!is_array($data)) {
+        return null;
+    }
+    $exp = (int)($data['exp'] ?? 0);
+    $port = (int)($data['port'] ?? 0);
+    $challenge = (string)($data['challenge'] ?? '');
+    $deviceId = (string)($data['deviceId'] ?? '');
+    $state = (string)($data['state'] ?? '');
+    if (
+        $exp < time() ||
+        $port < 1024 || $port > 65535 ||
+        !preg_match('/^[A-Za-z0-9_-]{40,128}$/', $challenge) ||
+        !preg_match('/^[A-Za-z0-9_-]{8,64}$/', $deviceId) ||
+        !preg_match('/^[A-Za-z0-9_-]{16,64}$/', $state)
+    ) {
+        return null;
+    }
+    return [
+        'challenge' => $challenge,
+        'deviceId' => $deviceId,
+        'port' => $port,
+        'state' => $state,
+    ];
+}
+
+function ep_mp_issue_desktop_redirect(int $userId, string $challenge, string $deviceId, int $port, string $state): void {
+    ep_mp_ensure_auth_ready();
+    global $wpdb;
+    $code = bin2hex(random_bytes(24));
+    $wpdb->insert("{$wpdb->prefix}ep_mp_auth_codes", [
+        'code_hash' => hash('sha256', $code),
+        'wp_user_id' => $userId,
+        'device_id' => $deviceId,
+        'code_challenge' => $challenge,
+        'expires_at' => time() + 300,
+        'used' => 0,
+    ]);
+    ep_mp_clear_desktop_pending_cookie();
+    // Acik yonlendirme (open-redirect) onlemi: yalnizca yerel loopback 127.0.0.1 adresine doner
+    $cb = 'http://127.0.0.1:' . $port . '/callback?code=' . rawurlencode($code) . '&state=' . rawurlencode($state);
+    nocache_headers();
+    header('Location: ' . $cb, true, 302);
+    exit;
+}
+
+function ep_mp_handle_desktop_auth_start(): void {
+    $challenge = isset($_GET['code_challenge']) ? sanitize_text_field((string)wp_unslash($_GET['code_challenge'])) : '';
+    $deviceId = isset($_GET['device_id']) ? sanitize_text_field((string)wp_unslash($_GET['device_id'])) : '';
+    $port = isset($_GET['port']) ? (int)$_GET['port'] : 0;
+    $state = isset($_GET['state']) ? sanitize_text_field((string)wp_unslash($_GET['state'])) : '';
+
+    if (
+        $port < 1024 || $port > 65535 ||
+        !preg_match('/^[A-Za-z0-9_-]{40,128}$/', $challenge) ||
+        !preg_match('/^[A-Za-z0-9_-]{8,64}$/', $deviceId) ||
+        !preg_match('/^[A-Za-z0-9_-]{16,64}$/', $state)
+    ) {
+        wp_die('Gecersiz masaustu giris istegi. Lutfen DersMatrix Ultimate uzerinden tekrar deneyin.', 'EvrakPlus Giris Hatasi', ['response' => 400]);
+    }
+
+    if (is_user_logged_in()) {
+        ep_mp_issue_desktop_redirect(get_current_user_id(), $challenge, $deviceId, $port, $state);
+    }
+
+    ep_mp_set_desktop_pending_cookie([
+        'challenge' => $challenge,
+        'deviceId' => $deviceId,
+        'port' => $port,
+        'state' => $state,
+        'exp' => time() + 600,
+    ]);
+    $completeUrl = admin_url('admin-post.php?action=ep_mp_desktop_complete');
+    $loginUrl = add_query_arg('redirect_to', $completeUrl, home_url('/giris/'));
+    nocache_headers();
+    wp_safe_redirect($loginUrl);
+    exit;
+}
+
+function ep_mp_handle_desktop_auth_complete(): void {
+    $pending = ep_mp_read_desktop_pending_cookie();
+    if (is_user_logged_in() && $pending) {
+        ep_mp_issue_desktop_redirect(
+            get_current_user_id(),
+            $pending['challenge'],
+            $pending['deviceId'],
+            (int)$pending['port'],
+            $pending['state']
+        );
+    }
+    nocache_headers();
+    wp_safe_redirect(home_url('/giris/'));
+    exit;
+}
+
+add_action('admin_post_ep_mp_desktop_auth', 'ep_mp_handle_desktop_auth_auth_alias');
+add_action('admin_post_nopriv_ep_mp_desktop_auth', 'ep_mp_handle_desktop_auth_auth_alias');
+function ep_mp_handle_desktop_auth_auth_alias(): void {
+    ep_mp_handle_desktop_auth_start();
+}
+
+add_action('admin_post_ep_mp_desktop_complete', 'ep_mp_handle_desktop_auth_complete');
+add_action('admin_post_nopriv_ep_mp_desktop_complete', 'ep_mp_handle_desktop_auth_complete');
+
+add_action('init', function (): void {
+    if (empty($_COOKIE['ep_mp_desktop_pending']) || !is_user_logged_in()) {
+        return;
+    }
+    $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    if ($method !== 'GET' || wp_doing_ajax() || wp_doing_cron() || (defined('REST_REQUEST') && REST_REQUEST)) {
+        return;
+    }
+    $act = isset($_GET['action']) ? (string)$_GET['action'] : '';
+    if ($act === 'ep_mp_desktop_auth') {
+        return;
+    }
+    $pending = ep_mp_read_desktop_pending_cookie();
+    if (!$pending) {
+        ep_mp_clear_desktop_pending_cookie();
+        return;
+    }
+    ep_mp_issue_desktop_redirect(
+        get_current_user_id(),
+        $pending['challenge'],
+        $pending['deviceId'],
+        (int)$pending['port'],
+        $pending['state']
+    );
+}, 20);
+
 

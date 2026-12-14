@@ -736,7 +736,7 @@
     $('#mX').addEventListener('click', () => { M.innerHTML = ''; });
   }
 
-  const APP_VER = (bridge && bridge.appVersion) || '2.9.9';
+  const APP_VER = (bridge && bridge.appVersion) || '2.9.10';
   let updateInfo = null;
   let updateProgress = null;
   const isMember = () => Boolean(authUser && (authUser.loggedIn || authUser.entitlementValid));
@@ -845,6 +845,21 @@
     return false;
   }
 
+  async function doEvrakPlusBrowserLogin() {
+    if (bridge && typeof bridge.startBrowserAuth === 'function') {
+      toast('Tarayıcınızda Google / EvrakPlus giriş sayfası açılıyor… Giriş yaptığınızda uygulama otomatik tanıyacaktır.');
+      const st = await bridge.startBrowserAuth();
+      if (st && st.loggedIn) {
+        authUser = st;
+        render();
+        toast(`EvrakPlus girişi tamamlandı: ${st.displayName || st.username} — Filigransız çıktı aktif!`);
+        return true;
+      }
+      return false;
+    }
+    return doEvrakPlusLogin();
+  }
+
   async function doEvrakPlusLogout() {
     if (bridge && typeof bridge.logoutAuth === 'function') {
       await bridge.logoutAuth();
@@ -890,11 +905,20 @@
         <div class="row" style="justify-content:flex-end;gap:8px;flex-wrap:wrap">
           <button class="btn ghost" id="mExpCancel">Vazgeç</button>
           <button class="btn" id="mExpGuest">Üye Olmadan Filigranlı İndir</button>
+          ${bridge && typeof bridge.startBrowserAuth === 'function' ? '<button class="btn" id="mExpBrowserLogin">Google ile Giriş Yap</button>' : ''}
           <button class="btn pri" id="mExpLogin">EvrakPlus ile Giriş Yap (Filigransız)</button>
         </div>
       </div></div>`;
       $('#mExpCancel').addEventListener('click', () => { M.innerHTML = ''; res(null); });
       $('#mExpGuest').addEventListener('click', () => { M.innerHTML = ''; res('watermarked'); });
+      const bBtn = $('#mExpBrowserLogin');
+      if (bBtn) {
+        bBtn.addEventListener('click', async () => {
+          M.innerHTML = '';
+          const ok = await doEvrakPlusBrowserLogin();
+          res(ok ? 'clean' : null);
+        });
+      }
       $('#mExpLogin').addEventListener('click', async () => {
         M.innerHTML = '';
         const ok = await doEvrakPlusLogin();
@@ -909,12 +933,15 @@
     M.innerHTML = `<div class="modal"><div class="box">
       <h2>Ücretsiz EvrakPlus üyeliği gerekli</h2>
       <p><b>${esc(actionLabel)}</b> için ücretsiz EvrakPlus hesabınızla giriş yapın.</p>
-      <div class="row" style="justify-content:flex-end">
+      <div class="row" style="justify-content:flex-end;gap:8px;flex-wrap:wrap">
         <button class="btn ghost" id="mLater">Daha Sonra</button>
+        ${bridge && typeof bridge.startBrowserAuth === 'function' ? '<button class="btn" id="mBrowserLogin">Google ile Giriş Yap</button>' : ''}
         <button class="btn pri" id="mLogin">EvrakPlus ile Giriş Yap</button>
       </div>
     </div></div>`;
     $('#mLater').addEventListener('click', () => { M.innerHTML = ''; });
+    const mb = $('#mBrowserLogin');
+    if (mb) mb.addEventListener('click', () => { M.innerHTML = ''; doEvrakPlusBrowserLogin(); });
     $('#mLogin').addEventListener('click', () => { M.innerHTML = ''; doEvrakPlusLogin(); });
     return false;
   }
@@ -6364,6 +6391,7 @@
       } break;
       case 'cloudSync': requireCloudMembership('EvrakPlus Bulut Senkronizasyonu'); break;
       case 'openLogin': await doEvrakPlusLogin(); break;
+      case 'openBrowserLogin': await doEvrakPlusBrowserLogin(); break;
       case 'refreshAuth': await refreshEvrakPlusAuth(false); break;
       case 'logoutAuth': await doEvrakPlusLogout(); break;
       case 'checkUpdate': {

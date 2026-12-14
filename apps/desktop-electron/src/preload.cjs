@@ -7,7 +7,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('evrakplusBridge', Object.freeze({
   platform: 'windows-electron',
   appName: 'DersMatrix Ultimate',
-  appVersion: '2.9.9',
+  appVersion: '2.9.10',
   listProjects: () => ipcRenderer.invoke('project:list'),
   loadProject: id => ipcRenderer.invoke('project:load', id),
   saveProject: project => ipcRenderer.invoke('project:save', project),
@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('evrakplusBridge', Object.freeze({
   cancelSolve: () => ipcRenderer.invoke('solver:cancel'),
   listSolutions: projectId => ipcRenderer.invoke('solver:listSolutions', projectId),
   startAuth: () => ipcRenderer.invoke('auth:openLogin'),
+  startBrowserAuth: () => ipcRenderer.invoke('auth:openBrowserLogin'),
   getAuthStatus: () => ipcRenderer.invoke('auth:status'),
   setAuthDisplayName: name => ipcRenderer.invoke('auth:setDisplayName', name),
   logoutAuth: () => ipcRenderer.invoke('auth:logout'),

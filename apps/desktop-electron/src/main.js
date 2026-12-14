@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +12,7 @@ import { extractZipSafe } from './updater.js';
 import { computeAdaptiveWindowBounds } from './window-bounds.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const APP_VERSION = '2.9.9';
+export const APP_VERSION = '2.9.10';
 export const APP_NAME = 'DersMatrix Ultimate';
 
 async function loadMultiSolver() {
@@ -22,8 +23,11 @@ async function loadMultiSolver() {
 
 const { MultiSolverEngine } = await loadMultiSolver();
 const ALLOWED_EXTERNAL_HOSTS = new Set(['www.evrakplus.com', 'evrakplus.com']);
+const GOOGLE_OAUTH_HOSTS = new Set(['accounts.google.com', 'accounts.youtube.com', 'myaccount.google.com', 'oauth2.googleapis.com']);
 const AUTH_PARTITION = 'persist:evrakplus-auth';
 const EVRAKPLUS_LOGIN_URL = 'https://www.evrakplus.com/giris/';
+const EVRAKPLUS_API_BASE = 'https://www.evrakplus.com/wp-json/evrakplus/v1';
+const EVRAKPLUS_DESKTOP_AUTH_URL = 'https://www.evrakplus.com/wp-admin/admin-post.php?action=ep_mp_desktop_auth';
 const TELEMETRY_PING_URL = 'https://www.evrakplus.com/wp-json/evrakplus/v1/telemetry/ping';
 const RELEASE_API_URL = 'https://api.github.com/repos/appoyanarates-ux/evrakplus-multi-plus/releases/latest';
 
@@ -114,6 +118,16 @@ function isSafeExternalUrl(rawUrl) {
   }
 }
 
+export function isGoogleOAuthUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    return GOOGLE_OAUTH_HOSTS.has(u.hostname) || u.hostname.endsWith('.google.com');
+  } catch {
+    return false;
+  }
+}
+
 export function compareSemver(a, b) {
   const pa = String(a || '0.0.0').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
   const pb = String(b || '0.0.0').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
@@ -127,6 +141,86 @@ export function compareSemver(a, b) {
 /* ---------- Gerçek EvrakPlus Oturum Denetimi (WordPress Çerez + Profil Adı + Dahili Pencere) ---------- */
 function authProfilePath() {
   return path.join(app.getPath('userData'), 'auth-profile.json');
+}
+function authSessionPath() {
+  return path.join(app.getPath('userData'), 'auth-session.json');
+}
+function readPkceSession() {
+  try {
+    const p = authSessionPath();
+    if (!fs.existsSync(p)) return null;
+    const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return (j && typeof j === 'object' && j.loggedIn && j.username) ? j : null;
+  } catch {
+    return null;
+  }
+}
+function writePkceSession(data) {
+  try {
+    fs.writeFileSync(authSessionPath(), JSON.stringify(data || {}, null, 2), 'utf8');
+  } catch {
+    // ignore
+  }
+}
+function clearPkceSession() {
+  try {
+    const p = authSessionPath();
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  } catch {
+    // ignore
+  }
+}
+
+let desktopPkceState = { supported: false, checkedAt: 0, startUrl: EVRAKPLUS_DESKTOP_AUTH_URL };
+let activeLoopbackServer = null;
+let activeBrowserLoginPromise = null;
+let activeBrowserLoginUrl = '';
+
+function closeActiveLoopbackServer() {
+  if (activeLoopbackServer) {
+    try { activeLoopbackServer.close(); } catch {}
+    activeLoopbackServer = null;
+  }
+  activeBrowserLoginUrl = '';
+}
+
+function b64url(buf) {
+  return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function probeDesktopPkceSupport(force = false) {
+  const now = Date.now();
+  if (!force && desktopPkceState.checkedAt > 0 && now - desktopPkceState.checkedAt < 60_000) {
+    return desktopPkceState;
+  }
+  try {
+    const runner = (net && typeof net.fetch === 'function') ? net.fetch.bind(net) : fetch;
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+    try {
+      const r = await runner(`${EVRAKPLUS_API_BASE}/auth/desktop-ping`, {
+        headers: { 'Accept': 'application/json', 'User-Agent': `DersMatrix-Ultimate/${APP_VERSION}` },
+        ...(ctrl ? { signal: ctrl.signal } : {})
+      });
+      if (r && r.ok) {
+        const j = await r.json().catch(() => null);
+        if (j && j.desktopPkce) {
+          desktopPkceState = {
+            supported: true,
+            checkedAt: now,
+            startUrl: (typeof j.startUrl === 'string' && isSafeExternalUrl(j.startUrl)) ? j.startUrl : EVRAKPLUS_DESKTOP_AUTH_URL
+          };
+          return desktopPkceState;
+        }
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  } catch {
+    // offline veya eski WP eklentisi
+  }
+  desktopPkceState = { supported: false, checkedAt: now, startUrl: EVRAKPLUS_DESKTOP_AUTH_URL };
+  return desktopPkceState;
 }
 function readAuthProfiles() {
   try {
@@ -197,6 +291,65 @@ async function resolveEvrakPlusDisplayName(authSes, username) {
 
 async function inspectEvrakPlusSession() {
   try {
+    let pkce = readPkceSession();
+    if (pkce && pkce.loggedIn && pkce.username) {
+      const ageMs = Date.now() - (Date.parse(pkce.verifiedAt || '') || 0);
+      if (pkce.refreshToken && ageMs > 12 * 3600 * 1000) {
+        try {
+          const runner = (net && typeof net.fetch === 'function') ? net.fetch.bind(net) : fetch;
+          const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+          try {
+            const rr = await runner(`${EVRAKPLUS_API_BASE}/auth/refresh`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+              body: JSON.stringify({ refresh_token: pkce.refreshToken }),
+              ...(ctrl ? { signal: ctrl.signal } : {})
+            });
+            if (rr && (rr.status === 401 || rr.status === 403)) {
+              clearPkceSession();
+              pkce = null;
+            } else if (rr && rr.ok) {
+              const rj = await rr.json().catch(() => null);
+              if (rj && rj.accessToken) {
+                const ep = rj?.entitlement?.payload || {};
+                pkce = {
+                  ...pkce,
+                  accessToken: rj.accessToken,
+                  refreshToken: rj.refreshToken || pkce.refreshToken,
+                  displayName: String(ep.displayName || pkce.displayName || pkce.username).trim(),
+                  email: String(ep.email || pkce.email || '').trim(),
+                  entitlement: rj.entitlement || pkce.entitlement,
+                  verifiedAt: new Date().toISOString()
+                };
+                writePkceSession(pkce);
+              }
+            }
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        } catch {
+          // Çevrimdışı durumda mevcut doğrulanmış oturumu koru
+        }
+      }
+      if (pkce) {
+        const profiles = readAuthProfiles();
+        const cached = profiles[pkce.username];
+        const disp = (cached && cached.custom && cached.displayName)
+          ? cached.displayName
+          : (pkce.displayName && !isGeneratedMemberId(pkce.displayName) ? pkce.displayName : (cached?.displayName || pkce.email || pkce.username));
+        return {
+          loggedIn: true,
+          username: pkce.username,
+          email: pkce.email || '',
+          displayName: disp || pkce.username,
+          entitlementValid: true,
+          verifiedAt: pkce.verifiedAt || new Date().toISOString(),
+          source: 'evrakplus-pkce'
+        };
+      }
+    }
+
     const authSes = session.fromPartition(AUTH_PARTITION);
     const allCookies = await authSes.cookies.get({});
     const wpCookie = allCookies.find(c =>
@@ -229,6 +382,181 @@ function notifyAuthChanged(status) {
   }
 }
 
+function focusMainWindow() {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function startSystemBrowserLogin() {
+  const existing = await inspectEvrakPlusSession();
+  if (existing.loggedIn) {
+    notifyAuthChanged(existing);
+    return existing;
+  }
+
+  const cap = await probeDesktopPkceSupport(true);
+  if (!cap.supported) {
+    // Sunucudaki WP eklentisi henüz güncellenmemişse uygulama içi pencereye düş
+    return openEvrakPlusLoginWindow();
+  }
+
+  if (activeBrowserLoginPromise && activeBrowserLoginUrl) {
+    try { await shell.openExternal(activeBrowserLoginUrl); } catch {}
+    return activeBrowserLoginPromise;
+  }
+
+  activeBrowserLoginPromise = new Promise(resolve => {
+    let settled = false;
+    let timeoutHandle = null;
+    const finish = async status => {
+      if (settled) return;
+      settled = true;
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      closeActiveLoopbackServer();
+      activeBrowserLoginPromise = null;
+      notifyAuthChanged(status);
+      resolve(status);
+    };
+
+    const codeVerifier = b64url(crypto.randomBytes(32));
+    const codeChallenge = b64url(crypto.createHash('sha256').update(codeVerifier).digest());
+    const expectedState = crypto.randomBytes(16).toString('hex');
+    const deviceId = getOrCreateTelemetryId();
+
+    const htmlPage = (ok, title, body) => `<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f4f6fb;color:#1e293b;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}.box{background:#fff;border:1px solid #e2e8f0;border-radius:16px;max-width:460px;width:100%;padding:28px;box-shadow:0 10px 30px rgba(15,23,42,.08);text-align:center}.badge{display:inline-block;padding:6px 12px;border-radius:999px;font-weight:700;font-size:13px;background:${ok ? '#dcfce7' : '#fee2e2'};color:${ok ? '#166534' : '#991b1b'};margin-bottom:12px}h1{font-size:21px;margin:4px 0 10px}p{font-size:14px;line-height:1.55;color:#475569;margin:0}</style></head><body><div class="box"><div class="badge">${ok ? 'EvrakPlus Oturumu Aktif' : 'Giriş Tamamlanamadı'}</div><h1>${title}</h1><p>${body}</p></div><script>setTimeout(function(){try{window.close();}catch(e){}},2500);</script></body></html>`;
+
+    const srv = http.createServer(async (req, res) => {
+      try {
+        const u = new URL(req.url || '/', 'http://127.0.0.1');
+        if (u.pathname !== '/callback') {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Not Found');
+          return;
+        }
+        const code = String(u.searchParams.get('code') || '').trim();
+        const state = String(u.searchParams.get('state') || '').trim();
+        if (!code || state !== expectedState) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(htmlPage(false, 'Doğrulama Eşleşmedi', 'Giriş isteği zaman aşımına uğradı veya geçersiz. Lütfen DersMatrix Ultimate üzerinden tekrar deneyin.'));
+          return;
+        }
+
+        const runner = (net && typeof net.fetch === 'function') ? net.fetch.bind(net) : fetch;
+        const exResp = await runner(`${EVRAKPLUS_API_BASE}/auth/exchange`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+          body: JSON.stringify({
+            auth_code: code,
+            code_verifier: codeVerifier,
+            device_name: `${os.hostname() || 'Windows-PC'} (DersMatrix v${APP_VERSION})`
+          })
+        });
+        const exJson = exResp && exResp.ok ? await exResp.json().catch(() => null) : null;
+        if (!exJson || !exJson.accessToken) {
+          res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(htmlPage(false, 'Oturum Alınamadı', 'Sunucu yetkilendirme kodu doğrulanamadı. Lütfen uygulamadan tekrar giriş başlatın.'));
+          await finish(await inspectEvrakPlusSession());
+          return;
+        }
+
+        const ep = exJson?.entitlement?.payload || {};
+        const ru = exJson?.user || {};
+        const username = String(ru.username || ep.username || ru.email || ep.email || `uye_${ru.id || ep.sub || 'evp'}`).trim();
+        const email = String(ru.email || ep.email || '').trim();
+        const disp = String(ru.displayName || ep.displayName || email || username).trim();
+
+        writePkceSession({
+          loggedIn: true,
+          userId: Number(ru.id || ep.sub || 0),
+          username,
+          email,
+          displayName: disp,
+          accessToken: exJson.accessToken,
+          refreshToken: exJson.refreshToken || '',
+          entitlement: exJson.entitlement || null,
+          verifiedAt: new Date().toISOString()
+        });
+
+        const profiles = readAuthProfiles();
+        if (disp && !isGeneratedMemberId(disp) && (!profiles[username] || !profiles[username].custom)) {
+          profiles[username] = { displayName: disp, custom: false, updatedAt: new Date().toISOString() };
+          writeAuthProfiles(profiles);
+        }
+
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(htmlPage(true, `Hoş geldiniz, ${disp.replace(/[<>&"]/g, '')}!`, 'EvrakPlus hesabınız DersMatrix Ultimate masaüstü uygulamasına bağlandı. Bu tarayıcı sekmesini kapatıp uygulamaya dönebilirsiniz.'));
+
+        if (authWindow && !authWindow.isDestroyed()) {
+          try { authWindow.close(); } catch {}
+        }
+        focusMainWindow();
+        const finalSt = await inspectEvrakPlusSession();
+        await finish(finalSt);
+      } catch {
+        try {
+          res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(htmlPage(false, 'Bağlantı Hatası', 'İnternet bağlantınızı kontrol edip DersMatrix Ultimate üzerinden tekrar deneyin.'));
+        } catch {}
+        await finish(await inspectEvrakPlusSession());
+      }
+    });
+
+    activeLoopbackServer = srv;
+    srv.on('error', async () => {
+      await finish(await inspectEvrakPlusSession());
+    });
+
+    // Yalnızca 127.0.0.1 loopback dinlenir (Windows Güvenlik Duvarı uyarısı tetiklemez)
+    srv.listen(0, '127.0.0.1', async () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === 'object' ? addr.port : 0;
+      if (!port) {
+        await finish(await inspectEvrakPlusSession());
+        return;
+      }
+      const target = new URL(cap.startUrl || EVRAKPLUS_DESKTOP_AUTH_URL);
+      target.searchParams.set('code_challenge', codeChallenge);
+      target.searchParams.set('device_id', deviceId);
+      target.searchParams.set('port', String(port));
+      target.searchParams.set('state', expectedState);
+      activeBrowserLoginUrl = target.toString();
+      timeoutHandle = setTimeout(async () => {
+        await finish(await inspectEvrakPlusSession());
+      }, 300_000);
+      try {
+        await shell.openExternal(activeBrowserLoginUrl);
+      } catch {
+        await finish(await inspectEvrakPlusSession());
+      }
+    });
+  });
+
+  return activeBrowserLoginPromise;
+}
+
+function attachGoogleChildWindowHandlers(parentWin) {
+  parentWin.webContents.on('did-create-window', childWin => {
+    try {
+      childWin.removeMenu();
+      childWin.webContents.setWindowOpenHandler(({ url }) => {
+        if (isSafeExternalUrl(url) || isGoogleOAuthUrl(url)) {
+          childWin.loadURL(url);
+        }
+        return { action: 'deny' };
+      });
+    } catch {
+      // ignore
+    }
+  });
+}
+
 async function openEvrakPlusLoginWindow() {
   // Önce mevcut kayıtlı oturumu kontrol et
   const existing = await inspectEvrakPlusSession();
@@ -236,6 +564,9 @@ async function openEvrakPlusLoginWindow() {
     notifyAuthChanged(existing);
     return existing;
   }
+
+  // Arka planda sunucu PKCE tarayıcı desteğini hazırla (setWindowOpenHandler senkron çalışır)
+  void probeDesktopPkceSupport();
 
   if (authWindow && !authWindow.isDestroyed()) {
     authWindow.focus();
@@ -270,6 +601,7 @@ async function openEvrakPlusLoginWindow() {
       }
     });
     authWindow.removeMenu();
+    attachGoogleChildWindowHandlers(authWindow);
 
     const checkNow = async () => {
       const st = await inspectEvrakPlusSession();
@@ -289,6 +621,43 @@ async function openEvrakPlusLoginWindow() {
     authWindow.webContents.on('did-navigate', () => { checkNow(); });
     authWindow.webContents.on('did-finish-load', () => { checkNow(); });
     authWindow.webContents.setWindowOpenHandler(({ url }) => {
+      if (isGoogleOAuthUrl(url)) {
+        if (desktopPkceState.supported) {
+          // Google gömülü Electron tarayıcılarını engellediği için RFC 8252 sistem tarayıcısında (Chrome/Edge) aç
+          void startSystemBrowserLogin();
+          try {
+            if (authWindow && !authWindow.isDestroyed()) {
+              authWindow.webContents.executeJavaScript(`
+                (function(){
+                  var s = document.querySelector('[data-evp-google-status]');
+                  if (s) { s.hidden = false; s.textContent = 'Google ile giriş güvenli tarayıcınızda (Chrome / Edge) açıldı. Giriş tamamlandığında bu pencere otomatik kapanacaktır…'; }
+                })();
+              `).catch(() => {});
+            }
+          } catch {}
+          return { action: 'deny' };
+        }
+        // Sunucu eklentisi henüz güncellenmemişse Google popup penceresine aynı AUTH_PARTITION içinde izin ver
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            width: 520,
+            height: 680,
+            parent: authWindow,
+            modal: false,
+            autoHideMenuBar: true,
+            icon: resolveAppIcon(),
+            title: 'Google ile Giriş · EvrakPlus',
+            webPreferences: {
+              partition: AUTH_PARTITION,
+              contextIsolation: true,
+              nodeIntegration: false,
+              sandbox: true,
+              webSecurity: true
+            }
+          }
+        };
+      }
       if (isSafeExternalUrl(url)) authWindow.loadURL(url);
       return { action: 'deny' };
     });
@@ -305,6 +674,27 @@ async function openEvrakPlusLoginWindow() {
 }
 
 async function logoutEvrakPlusSession() {
+  closeActiveLoopbackServer();
+  const pkce = readPkceSession();
+  if (pkce && pkce.accessToken) {
+    try {
+      const runner = (net && typeof net.fetch === 'function') ? net.fetch.bind(net) : fetch;
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 2500) : null;
+      try {
+        await runner(`${EVRAKPLUS_API_BASE}/auth/logout`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${pkce.accessToken}`, 'Accept': 'application/json' },
+          ...(ctrl ? { signal: ctrl.signal } : {})
+        });
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  clearPkceSession();
   try {
     const authSes = session.fromPartition(AUTH_PARTITION);
     await authSes.clearStorageData({ storages: ['cookies', 'localstorage', 'sessionstorage'] });
@@ -1060,6 +1450,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('auth:openLogin', () => openEvrakPlusLoginWindow());
+  ipcMain.handle('auth:openBrowserLogin', () => startSystemBrowserLogin());
   ipcMain.handle('auth:status', () => inspectEvrakPlusSession());
   ipcMain.handle('auth:setDisplayName', async (_event, rawName) => {
     const clean = String(rawName || '').replace(/\s+/g, ' ').trim().slice(0, 60);
@@ -1120,6 +1511,7 @@ function registerIpcHandlers() {
 async function cleanShutdownAndExit() {
   if (isQuitting) return;
   isQuitting = true;
+  closeActiveLoopbackServer();
   try {
     if (authWindow && !authWindow.isDestroyed()) authWindow.destroy();
   } catch {
@@ -1170,6 +1562,7 @@ if (app && typeof app.whenReady === 'function') {
       });
       registerIpcHandlers();
       createWindow();
+      void probeDesktopPkceSupport();
       setTimeout(() => { sendTelemetryPing('app_open'); }, 3000);
     });
 

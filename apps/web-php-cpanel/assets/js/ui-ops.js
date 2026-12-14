@@ -314,10 +314,10 @@
               <label class="f" style="flex:1;max-width:290px">Üst çubukta görünecek adınız<input id="authDispName" value="${esc(authUser.displayName || '')}" placeholder="ör. Abdullah Yanarateş"></label>
               <button class="btn sm pri" data-act="saveDisplayName">Adı Kaydet</button>
             </div>` : ''}
-            <div class="row">
+            <div class="row" style="gap:8px;flex-wrap:wrap">
               ${logged
                 ? `<button class="btn" data-act="refreshAuth">Oturumu Doğrula</button><button class="btn ghost" data-act="logoutAuth">Çıkış Yap</button>`
-                : `<button class="btn pri" data-act="openLogin">EvrakPlus ile Giriş Yap / Üye Ol</button><button class="btn" data-act="refreshAuth">Oturumu Kontrol Et</button>`}
+                : `${C.bridge ? `<button class="btn pri" data-act="openBrowserLogin">Google / Tarayıcı ile Giriş Yap</button><button class="btn" data-act="openLogin">E-posta ile Giriş / Üye Ol</button>` : `<button class="btn pri" data-act="openLogin">EvrakPlus ile Giriş Yap / Üye Ol</button>`}<button class="btn" data-act="refreshAuth">Oturumu Kontrol Et</button>`}
             </div>
           </div>
           <div class="card"><h2>Özellik Erişimi</h2>
