@@ -25,6 +25,12 @@ array[1..numParallelPairs, 1..2] of int: parallelPairs;
 int: numSubjectPairs;
 array[1..numSubjectPairs, 1..2] of int: subjectPairs;
 
+int: numTcDiffPairs;
+array[1..numTcDiffPairs, 1..2] of int: tcDiffPairs;
+
+int: numTcGapPairs;
+array[1..numTcGapPairs, 1..2] of int: tcGapPairs;
+
 % Karar degiskenleri: her blok icin baslangic slotu (d*P + p)
 array[1..B] of var 0..(D * P - 1): start;
 array[1..B] of var 0..(D - 1): day;
@@ -62,6 +68,16 @@ else true endif;
 % 6. Iki ders ayni gune dusmesin
 constraint forall(k in 1..numSubjectPairs)(
     day[subjectPairs[k, 1]] != day[subjectPairs[k, 2]]
+);
+
+% 6b. Ayni ogretmen ayni sinif farkli gun ve art arda gelmeme (en az 1 saat ara)
+constraint forall(k in 1..numTcDiffPairs)(
+    day[tcDiffPairs[k, 1]] != day[tcDiffPairs[k, 2]]
+);
+constraint forall(k in 1..numTcGapPairs)(
+    (day[tcGapPairs[k, 1]] = day[tcGapPairs[k, 2]]) ->
+    (start[tcGapPairs[k, 1]] + lengths[tcGapPairs[k, 1]] < start[tcGapPairs[k, 2]] \/
+     start[tcGapPairs[k, 2]] + lengths[tcGapPairs[k, 2]] < start[tcGapPairs[k, 1]])
 );
 
 % 7. Ogretmen gunluk maks ders (dmax)

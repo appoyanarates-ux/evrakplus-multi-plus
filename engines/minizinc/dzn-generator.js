@@ -28,9 +28,13 @@ export function generateDzn(solverInput) {
   const constraints = solverInput.constraints || [];
   const diffDaysHard = constraints.some(c => c.type === 'subject_diff_days' && c.level === 'HARD');
   const lunchHard = constraints.some(c => c.type === 'block_no_across_lunch' && c.level === 'HARD');
+  const tcDiffHard = constraints.some(c => c.type === 'teacher_class_diff_days' && c.level === 'HARD');
+  const tcGapHard = constraints.some(c => c.type === 'teacher_class_no_adjacent' && c.level === 'HARD');
 
   const forbidMap = new Map();
   const pairRules = [];
+  const heavySet = new Set();
+  let heavyHardLateStart = P;
   for (const c of constraints) {
     if (c.type === 'subject_forbid_periods' && c.level === 'HARD') {
       const sk = c.params?.subjectKey;
@@ -38,6 +42,19 @@ export function generateDzn(solverInput) {
       for (const pp of c.params?.periods || []) forbidMap.get(sk).add(Number(pp));
     } else if (c.type === 'subject_pair_diff_day' && c.level === 'HARD') {
       if (c.params?.subjectA && c.params?.subjectB) pairRules.push([c.params.subjectA, c.params.subjectB]);
+    } else if (c.type === 'heavy_subjects_morning' && c.level === 'HARD' && P >= 5) {
+      for (const sk of c.params?.subjectKeys || []) heavySet.add(String(sk));
+      heavyHardLateStart = Math.min(heavyHardLateStart, Math.max(1, Number(c.params?.lateStartPeriod ?? (P - 2))));
+    }
+  }
+  const classHeavyFitHard = new Set();
+  if (heavySet.size > 0 && heavyHardLateStart < P) {
+    for (const c of solverInput.classes || []) {
+      const cl = new Set(c.closedSlots || []);
+      let nonLateCap = 0;
+      for (let d = 0; d < D; d++) for (let p = 0; p < heavyHardLateStart; p++) if (!cl.has(`${d}-${p}`)) nonLateCap++;
+      const heavyHrs = blocks.filter(b => b.classId === c.id && heavySet.has(b.subjectKey)).reduce((s, b) => s + Number(b.length || 1), 0);
+      if (heavyHrs <= nonLateCap) classHeavyFitHard.add(c.id);
     }
   }
 
@@ -85,8 +102,9 @@ export function generateDzn(solverInput) {
         if (locked && (d !== lockD || p !== lockP)) continue;
         if (lunchHard && b.forbidAcrossLunch && lunchAfter > 0 && p < lunchAfter && p + len > lunchAfter) continue;
         let ok = true;
+        const enforceHeavy = classHeavyFitHard.has(b.classId) && heavySet.has(b.subjectKey);
         for (let k = 0; k < len; k++) {
-          if (closed.has(`${d}-${p + k}`) || forbidP.has(p + k)) {
+          if (closed.has(`${d}-${p + k}`) || forbidP.has(p + k) || (enforceHeavy && (p + k) >= heavyHardLateStart)) {
             ok = false;
             break;
           }
@@ -128,6 +146,32 @@ export function generateDzn(solverInput) {
     }
   }
 
+  // Ogretmen-sinif ayni gun olmama ve art arda gelmeme ciftleri
+  const tcGroups = new Map();
+  blocks.forEach((b, i) => {
+    const tids = [b.teacherId, ...(b.coTeacherIds || [])].filter(Boolean);
+    for (const tid of tids) {
+      const key = `${tid}|${b.classId}`;
+      if (!tcGroups.has(key)) tcGroups.set(key, []);
+      tcGroups.get(key).push(i);
+    }
+  });
+  const tcDiffPairs = [];
+  const tcGapPairs = [];
+  for (const list of tcGroups.values()) {
+    if (list.length < 2) continue;
+    if (tcDiffHard && list.length <= D) {
+      for (let a = 0; a < list.length; a++) {
+        for (let b = a + 1; b < list.length; b++) tcDiffPairs.push([list[a] + 1, list[b] + 1]);
+      }
+    }
+    if (tcGapHard) {
+      for (let a = 0; a < list.length; a++) {
+        for (let b = a + 1; b < list.length; b++) tcGapPairs.push([list[a] + 1, list[b] + 1]);
+      }
+    }
+  }
+
   const numTeachers = Math.max(1, teachers.length);
   const teacherDmax = teachers.length
     ? teachers.map(t => Number(t.dmax || P))
@@ -156,7 +200,11 @@ export function generateDzn(solverInput) {
     `numParallelPairs = ${parallelPairs.length};`,
     `parallelPairs = ${formatPairs(parallelPairs)};`,
     `numSubjectPairs = ${subjectPairs.length};`,
-    `subjectPairs = ${formatPairs(subjectPairs)};`
+    `subjectPairs = ${formatPairs(subjectPairs)};`,
+    `numTcDiffPairs = ${tcDiffPairs.length};`,
+    `tcDiffPairs = ${formatPairs(tcDiffPairs)};`,
+    `numTcGapPairs = ${tcGapPairs.length};`,
+    `tcGapPairs = ${formatPairs(tcGapPairs)};`
   ];
 
   return { infeasible: false, dzn: lines.join('\n') + '\n' };

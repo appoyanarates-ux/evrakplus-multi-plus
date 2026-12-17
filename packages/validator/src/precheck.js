@@ -278,6 +278,45 @@ export function runPrecheck(solverInput) {
     }
   }
 
+  // Zorunlu (HARD) teacher_class_diff_days için öğretmen-sınıf ortak açık gün kontrolü
+  const tcDiffHard = (solverInput.constraints || []).some(
+    c => c.type === 'teacher_class_diff_days' && String(c.level || 'HIGH').toUpperCase() === 'HARD'
+  );
+  if (tcDiffHard) {
+    const tcAidMap = new Map();
+    for (const b of solverInput.blocks) {
+      for (const tid of [b.teacherId, ...(b.coTeacherIds || [])].filter(Boolean)) {
+        const k = `${tid}|${b.classId}`;
+        if (!tcAidMap.has(k)) tcAidMap.set(k, new Map());
+        const am = tcAidMap.get(k);
+        if (!am.has(b.assignmentId)) am.set(b.assignmentId, []);
+        am.get(b.assignmentId).push(b);
+      }
+    }
+    const tById = new Map(solverInput.teachers.map(t => [t.id, t]));
+    const cById = new Map(solverInput.classes.map(c => [c.id, c]));
+    for (const [k, am] of tcAidMap.entries()) {
+      const minBlocks = minBlocksNeedGe(am, 1);
+      if (minBlocks < 2 || minBlocks > D) continue;
+      const [tid, cid] = k.split('|');
+      const tPer = teacherOpenPerDay.get(tid) || [];
+      const cPer = classOpenPerDay.get(cid) || [];
+      let jointOpenDays = 0;
+      for (let d = 0; d < D; d++) {
+        if ((tPer[d] || 0) > 0 && (cPer[d] || 0) > 0) jointOpenDays++;
+      }
+      if (minBlocks > jointOpenDays) {
+        issues.push({
+          level: 'error',
+          code: 'TEACHER_CLASS_DIFF_DAY_OVERFLOW',
+          message: `${tById.get(tid)?.name || tid} öğretmeninin ${cById.get(cid)?.name || cid} sınıfında en az ${minBlocks} ayrı ders bloğu var, ancak ortak açık gün sayısı yalnızca ${jointOpenDays}. Zorunlu tek-giriş kuralı ile çözülemez.`,
+          teacherId: tid,
+          classId: cid
+        });
+      }
+    }
+  }
+
   return {
     passed: !issues.some(i => i.level === 'error'),
     errorCount: issues.filter(i => i.level === 'error').length,

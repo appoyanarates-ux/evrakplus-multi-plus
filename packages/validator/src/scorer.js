@@ -37,32 +37,38 @@ export function evaluateSolution(solverInput, placements, rawStatus) {
   const completionRatio = m.totalBlocks > 0 ? m.assignedBlocks / m.totalBlocks : 0;
   const completionScore = completionRatio * 40;
 
-  // Esnek ihlal cezaları
-  let prefViolations = 0;
-  let highSoftViolations = 0;
-  let normalSoftViolations = 0;
+  // Esnek ihlal yükleri (okul büyüklüğüne duyarlı, sıfıra kilitlenmeyen monoton ölçekleme)
+  let prefBurden = 0;
+  let softBurden = 0;
   for (const v of validation.softViolations) {
-    if (v.level === ConstraintLevel.HIGH) highSoftViolations++;
-    else if (v.level === ConstraintLevel.NORMAL) normalSoftViolations++;
-    else prefViolations++;
+    if (v.level === ConstraintLevel.HIGH) {
+      softBurden += 3.0;
+    } else if (v.level === ConstraintLevel.NORMAL) {
+      softBurden += 1.0;
+    } else {
+      prefBurden += v.code === 'HEAVY_SUBJECT_LATE' ? 0.35 : 2.0;
+    }
   }
+  const volumeScale = Math.max(1, (m.totalBlocks || 1) / 45);
 
-  // Tercihler: 15 puan
-  const preferenceScore = Math.max(0, 15 - prefViolations * 2);
+  // Tercihler: 15 puan (0 ihlalde tam 15; ihlal arttıkça sıfıra yapışmadan kesintisiz azalır)
+  const preferenceScore = prefBurden <= 0 ? 15 : (15 / (1 + prefBurden / (7.5 * volumeScale)));
 
   // Öğretmen boşlukları: 20 puan
   const teacherCount = Math.max(1, solverInput.teachers.length);
   const avgGapsPerTeacher = m.totalTeacherGaps / teacherCount;
-  const teacherGapScore = Math.max(0, 20 - avgGapsPerTeacher * 5);
+  const teacherGapScore = avgGapsPerTeacher <= 0
+    ? 20
+    : (avgGapsPerTeacher <= 3 ? (20 - avgGapsPerTeacher * 5) : (5 / (1 + (avgGapsPerTeacher - 3) * 0.6)));
 
   // Günlere dengeli dağılım: 10 puan (öğretmenlerin günlük ders saatlerinin dengesi)
   const balanceScore = computeBalanceScore(solverInput, placements);
 
   // Bina geçişleri: 5 puan
-  const buildingScore = Math.max(0, 5 - m.totalBuildingChanges * 0.5);
+  const buildingScore = m.totalBuildingChanges <= 0 ? 5 : (5 / (1 + (m.totalBuildingChanges * 0.12) / volumeScale));
 
-  // Diğer esnek kurallar (HIGH/NORMAL): 10 puan
-  const softConstraintScore = Math.max(0, 10 - highSoftViolations * 3 - normalSoftViolations * 1);
+  // Diğer esnek kurallar (HIGH/NORMAL): 10 puan (4 ihlal ile 15 ihlali ayırt eden asimptotik eğri)
+  const softConstraintScore = softBurden <= 0 ? 10 : (10 / (1 + softBurden / (4.5 * volumeScale)));
 
   const rawTotal = completionScore + preferenceScore + teacherGapScore + balanceScore + buildingScore + softConstraintScore;
   const qualityScore = Math.round(Math.min(100, Math.max(0, rawTotal)) * 100) / 100;

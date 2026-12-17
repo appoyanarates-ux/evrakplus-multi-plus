@@ -736,7 +736,7 @@
     $('#mX').addEventListener('click', () => { M.innerHTML = ''; });
   }
 
-  const APP_VER = (bridge && bridge.appVersion) || '2.9.10';
+  const APP_VER = (bridge && bridge.appVersion) || '2.9.11';
   let updateInfo = null;
   let updateProgress = null;
   const isMember = () => Boolean(authUser && (authUser.loggedIn || authUser.entitlementValid));
@@ -1328,7 +1328,7 @@
     }
   });
   const {
-    loadBalanceCardHtml, savedPlansCard,
+    loadBalanceCardHtml, savedPlansCard, ruleComplianceCardHtml,
     vAnalytics, vDuty, vProje, vAccount, vSystem, vHelp,
     openComparePlansModal, openBulkImportModal, openQuickJump
   } = OPS;
@@ -3032,18 +3032,29 @@
     const P = +S.school.P;
     const desc = r => r.type === 'diff' ? 'Aynı dersin blokları farklı günlere dağılsın (ör. Matematik 2+2+1 → üç ayrı gün).'
       : r.type === 'lunch' ? `Blok dersler öğle arasından (${S.school.lunchAfter}. ders sonrası) bölünmesin.`
+      : r.type === 'tc_day' ? 'Bir öğretmenin aynı sınıftaki farklı derslerini (branş, seçmeli, branş dışı) mümkün oldukça farklı günlere yayar; gün içi tekrarı en aza indirir.'
+      : r.type === 'tc_gap' ? 'Öğretmen aynı sınıfa aynı gün birden fazla ayrı dersle girecekse peş peşe koymaz; araya en az 1 ders saati (başka sınıf veya ara) bırakır.'
+      : r.type === 'heavy_morning' ? `Temel akademik / sayısal dersleri (Matematik, Türkçe/Edebiyat, Fen, Fizik, Kimya, Biyoloji, Yabancı Dil vb.) günün ilk ${Math.max(1, P - 2)} ders saatine önceliklendirir; son saatlere yığılmayı azaltır.`
       : r.type === 'forbid' ? `${SN(r.a)} şu derslere gelmesin: ${(r.periods || []).map(p => (+p + 1) + '.').join(', ') || '—'}`
       : `${SN(r.a)} ile ${SN(r.b)} aynı sınıfta aynı güne düşmesin.`;
-    const title = r => r.type === 'diff' ? 'Farklı gün kuralı' : r.type === 'lunch' ? 'Öğle arası blok koruması' : r.type === 'forbid' ? 'Saat yasağı' : 'Aynı gün olmasın';
+    const title = r => r.type === 'diff' ? 'Farklı gün kuralı'
+      : r.type === 'lunch' ? 'Öğle arası blok koruması'
+      : r.type === 'tc_day' ? 'Aynı sınıfa günde tek giriş (farklı dersleri yay)'
+      : r.type === 'tc_gap' ? 'Aynı sınıfta iki ayrı ders art arda gelmesin (en az 1 saat ara)'
+      : r.type === 'heavy_morning' ? 'Ana dersleri sabah ve öğle öncesine önceliklendir'
+      : r.type === 'forbid' ? 'Saat yasağı'
+      : 'Aynı gün olmasın';
+    const defLvl = r => r.type === 'heavy_morning' ? 'PREFERENCE' : (r.type === 'lunch' || r.type === 'pair' || r.type === 'tc_day' || r.type === 'tc_gap') ? 'HIGH' : 'HARD';
+    const isCoreRule = r => r.type === 'diff' || r.type === 'lunch' || r.type === 'tc_day' || r.type === 'tc_gap' || r.type === 'heavy_morning';
     return H('Kural ve Kısıt Yönetimi', '4 seviyeli kısıt önceliklerini (Zorunlu · Yüksek · Normal · Tercih) ve özel dağıtım kurallarını tek tıkla yönetin.') +
       `<div class="card"><div class="diag">${S.rules.filter(r => r.type !== 'tclass').map(r => `<div class="msg ${r.on ? '' : 'info'}" style="align-items:center">
         <button class="sw ${r.on ? 'on' : ''}" data-act="ruleTog" data-id="${r.id}"></button>
         <div><b>${title(r)}</b><div class="small">${esc(desc(r))}</div></div>
         <div class="row" style="gap:6px">
           <select data-rule="${r.id}" data-f="level" style="min-height:34px;font-size:12.5px">
-            ${[['HARD', 'Zorunlu (Kesin)'], ['HIGH', 'Yüksek Öncelik'], ['NORMAL', 'Normal'], ['PREFERENCE', 'Tercih']].map(([k, l]) => `<option value="${k}" ${(r.level || 'HARD') === k ? 'selected' : ''}>${l}</option>`).join('')}
+            ${[['HARD', 'Zorunlu (Kesin)'], ['HIGH', 'Yüksek Öncelik'], ['NORMAL', 'Normal'], ['PREFERENCE', 'Tercih']].map(([k, l]) => `<option value="${k}" ${(r.level || defLvl(r)) === k ? 'selected' : ''}>${l}</option>`).join('')}
           </select>
-          ${r.type === 'diff' || r.type === 'lunch' ? '' : `<button class="btn sm danger-ghost" data-act="ruleDel" data-id="${r.id}">Sil</button>`}
+          ${isCoreRule(r) ? '' : `<button class="btn sm danger-ghost" data-act="ruleDel" data-id="${r.id}">Sil</button>`}
         </div></div>`).join('')}</div></div>
       <div class="grid2" style="margin-top:16px">
         <div class="card"><h2>Saat yasağı ekle</h2><p class="small muted" style="margin:6px 0 10px">Örnek: Beden Eğitimi ilk derse gelmesin.</p>
@@ -3473,6 +3484,7 @@
       if (Object.prototype.hasOwnProperty.call(cfg, k)) S[k] = JSON.parse(JSON.stringify(cfg[k]));
       else delete S[k];
     }
+    if (Array.isArray(S.rules) && typeof EP.ensureCoreRules === 'function') EP.ensureCoreRules(S.rules);
     if (meta) for (const k of ALT_META_KEYS) {
       if (Object.prototype.hasOwnProperty.call(meta, k)) S[k] = JSON.parse(JSON.stringify(meta[k]));
       else delete S[k];
@@ -3792,8 +3804,9 @@
       activePanel = savedPlansCard(true).replace('<details class="card"', '<details class="card" open');
     }
 
+    const showCompMini = !running && pl > 0 && (pl === tot || pl > lkCnt || Boolean(L));
     return H('Dağıtım ve Program', 'Üstten yan yana alternatif sekmeler açıp her birinde bağımsız dağıtım yapabilir, beğendiğinizi ★ Ana Program olarak belirleyebilirsiniz. Dolu derse çift tıklayarak kilitleyin/açın.') +
-      tabBar + changeBanner + altInfoStrip + eng + toolBar + activePanel + board(o, true) + reasonsHtml(o);
+      tabBar + changeBanner + altInfoStrip + eng + (showCompMini ? ruleComplianceCardHtml(false) : '') + toolBar + activePanel + board(o, true) + reasonsHtml(o);
   }
 
   /* 8. Haftalık Ders Programları */
@@ -4797,6 +4810,15 @@
       case 'goQualityReport':
         S.ui.rtab = 'kq';
         go('reports');
+        break;
+      case 'openClassTT':
+        S.ui.view = 'sinif';
+        S.ui.ent = a.dataset.id || '';
+        go('timetables');
+        break;
+      case 'goCompliance':
+        go('analytics');
+        setTimeout(() => { const el = document.getElementById('ruleCompliance'); if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); }, 60);
         break;
       case 'undo': if (undo.length) { redo.push(serializeUndoSnap(S)); S = restoreUndoSnap(undo.pop()); sel = ''; commit(); } break;
       case 'redo': if (redo.length) { undo.push(serializeUndoSnap(S)); S = restoreUndoSnap(redo.pop()); sel = ''; commit(); } break;
@@ -6196,7 +6218,7 @@
         const wm = mode !== 'clean', tab = S.ui.rtab || 'cp';
         let body, title, isLandscape = false;
         if (isAll) {
-          body = ['cp', 'cs', 'tp', 'ts', 'nb', 'ek'].map(t => EP.docsFor(S, t, '', { watermark: wm })).join('');
+          body = ['cp', 'cs', 'tp', 'ts', 'nb', 'ek', 'kq'].map(t => EP.docsFor(S, t, '', { watermark: wm })).join('');
           title = S.school.name + ' tum belgeler';
         } else {
           const selId = tab === 'cp' ? S.ui.rselc : tab === 'tp' ? S.ui.rselt : '';

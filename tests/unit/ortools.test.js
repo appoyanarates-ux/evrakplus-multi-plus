@@ -427,3 +427,74 @@ test('OR-Tools CP-SAT: Genel INFEASIBLE durumda yapılandırıcı kısmi yerleş
   assert.notEqual(res.rawStatus, 'PRECHECK_BLOCK_PARITY');
   assert.ok(res.partialPlacements && Object.keys(res.partialPlacements).length >= 2, `CP-SAT INFEASIBLE olsa bile en az 2/3 blok kısmi yerleşim dönmeliydi, gelen: ${Object.keys(res.partialPlacements || {}).length}`);
 });
+
+test('OR-Tools CP-SAT: Branş dışı derslerde öğretmenin aynı sınıfa gün içi tekrarını yayar; mecburi aynı günde araya en az 1 saat koyar', async () => {
+  const adapter = new OrToolsAdapter();
+
+  // A) 3 açık gün, 6/A sınıfında 3 farklı ders (MAT 2sa, Seçmeli 2sa, Rehberlik 1sa) -> 3 farklı güne yaymalı
+  const pSpread = createBlankProject({ school: { name: 'Yayılım Testi', daysPerWeek: 3, periodsPerDay: 5 } });
+  pSpread.teachers.push({ id: 't1', revision: 1, updatedAt: '', deletedAt: null, name: 'Çok Dersli Öğrt', dmax: 5, wmax: 15, av: {} });
+  pSpread.classes.push({ id: 'c1', revision: 1, updatedAt: '', deletedAt: null, name: '6/A', grade: 6, dmax: 5, closed: [] });
+  pSpread.assignments.push(
+    { id: 's1', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'MAT', hours: 2, pattern: '2', teacherId: 't1', kind: 'zorunlu' },
+    { id: 's2', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'ZKA', hours: 2, pattern: '2', teacherId: 't1', kind: 'secmeli' },
+    { id: 's3', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'REH', hours: 1, pattern: '1', teacherId: 't1', kind: 'zorunlu' }
+  );
+  pSpread.constraints.push(
+    { id: 'rc1', revision: 1, updatedAt: '', deletedAt: null, type: 'teacher_class_diff_days', level: 'HIGH', weight: 200, enabled: true, params: {} },
+    { id: 'rc2', revision: 1, updatedAt: '', deletedAt: null, type: 'teacher_class_no_adjacent', level: 'HIGH', weight: 200, enabled: true, params: {} }
+  );
+  const resA = await adapter.solve(buildSolverInput(pSpread, { timeLimitSeconds: 8, numWorkers: 2, objectivePriority: 'gaps_max' }));
+  assert.equal(resA.evaluation.validation.isValid, true);
+  const daysA = new Set(['s1:0', 's2:0', 's3:0'].map(k => resA.placements[k].day));
+  assert.equal(daysA.size, 3, `3 ayrı ders 3 farklı güne yayılmalıydı, gelen günler: ${JSON.stringify(resA.placements)}`);
+
+  // B) 2 açık gün, 6/A sınıfında 3 ayrı blok (2sa + 1sa + 1sa) ve 6/B'de 1sa -> mecburen 1 gün 6/A'ya 2 kez girer ama art arda GELMEMELİ (arada >=1 saat olmalı)
+  const pGap = createBlankProject({ school: { name: 'Art Arda Engelleme Testi', daysPerWeek: 2, periodsPerDay: 5 } });
+  pGap.teachers.push({ id: 't1', revision: 1, updatedAt: '', deletedAt: null, name: 'Çok Dersli Öğrt', dmax: 5, wmax: 10, av: {} });
+  pGap.classes.push(
+    { id: 'cA', revision: 1, updatedAt: '', deletedAt: null, name: '6/A', grade: 6, dmax: 5, closed: [] },
+    { id: 'cB', revision: 1, updatedAt: '', deletedAt: null, name: '6/B', grade: 6, dmax: 5, closed: [] }
+  );
+  pGap.assignments.push(
+    { id: 'g1', revision: 1, updatedAt: '', deletedAt: null, classId: 'cA', subjectKey: 'MAT', hours: 3, pattern: '2+1', teacherId: 't1', kind: 'zorunlu' },
+    { id: 'g2', revision: 1, updatedAt: '', deletedAt: null, classId: 'cA', subjectKey: 'ZKA', hours: 1, pattern: '1', teacherId: 't1', kind: 'secmeli' },
+    { id: 'g3', revision: 1, updatedAt: '', deletedAt: null, classId: 'cB', subjectKey: 'MAT', hours: 1, pattern: '1', teacherId: 't1', kind: 'zorunlu' }
+  );
+  pGap.constraints.push(
+    { id: 'gc1', revision: 1, updatedAt: '', deletedAt: null, type: 'teacher_class_diff_days', level: 'HIGH', weight: 200, enabled: true, params: {} },
+    { id: 'gc2', revision: 1, updatedAt: '', deletedAt: null, type: 'teacher_class_no_adjacent', level: 'HIGH', weight: 200, enabled: true, params: {} }
+  );
+  const resB = await adapter.solve(buildSolverInput(pGap, { timeLimitSeconds: 8, numWorkers: 2, objectivePriority: 'gaps_max' }));
+  assert.equal(resB.evaluation.validation.isValid, true);
+  assert.ok(
+    !resB.evaluation.validation.softViolations.some(v => v.code === 'TEACHER_CLASS_ADJACENT'),
+    `Aynı sınıfta aynı gün iki ayrı ders art arda gelmemeliydi: ${JSON.stringify(resB.placements)}`
+  );
+  // Başka sınıf (6/B) araya girerek 0 öğretmen penceresi de korunmalı
+  assert.equal(resB.evaluation.validation.metrics.totalTeacherGaps, 0, 'Araya 6/B dersi konarak öğretmen penceresi 0 tutulmalı');
+
+  // C) Otomatik Boş Gün (autoFreeDayForOpenTeachers=true) açık olsa bile, öğretmenin bir sınıftaki 5 bloğu (Branş 2+2+1 + Seçmeli 2 + Rehberlik 1) aynı güne yığılmamalı, 5 güne yayılmalı
+  const pFive = createBlankProject({ school: { name: '5 Gün Yayılım Testi', daysPerWeek: 5, periodsPerDay: 6 } });
+  pFive.teachers.push({ id: 't1', revision: 1, updatedAt: '', deletedAt: null, name: 'Matematik Öğrt', dmax: 6, wmax: 30, av: {} });
+  pFive.classes.push({ id: 'c1', revision: 1, updatedAt: '', deletedAt: null, name: '6/A', grade: 6, dmax: 6, closed: [] });
+  pFive.assignments.push(
+    { id: 'f1', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'MAT', hours: 5, pattern: '2+2+1', teacherId: 't1', kind: 'zorunlu' },
+    { id: 'f2', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'ZKA', hours: 2, pattern: '2', teacherId: 't1', kind: 'secmeli' },
+    { id: 'f3', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'REH', hours: 1, pattern: '1', teacherId: 't1', kind: 'zorunlu' }
+  );
+  pFive.constraints.push(
+    { id: 'fc0', revision: 1, updatedAt: '', deletedAt: null, type: 'subject_diff_days', level: 'HARD', weight: 1000000, enabled: true, params: {} },
+    { id: 'fc1', revision: 1, updatedAt: '', deletedAt: null, type: 'teacher_class_diff_days', level: 'HIGH', weight: 200, enabled: true, params: {} },
+    { id: 'fc2', revision: 1, updatedAt: '', deletedAt: null, type: 'teacher_class_no_adjacent', level: 'HIGH', weight: 200, enabled: true, params: {} }
+  );
+  const resC = await adapter.solve(buildSolverInput(pFive, {
+    timeLimitSeconds: 8,
+    numWorkers: 2,
+    objectivePriority: 'gaps_max',
+    autoFreeDayForOpenTeachers: true
+  }));
+  assert.equal(resC.evaluation.validation.isValid, true);
+  const daysC = new Set(Object.values(resC.placements).map(pl => pl.day));
+  assert.equal(daysC.size, 5, `Branş + seçmeli + rehberlik toplam 5 blok 5 ayrı güne yayılmalıydı, gelen: ${JSON.stringify(resC.placements)}`);
+});

@@ -1234,5 +1234,137 @@ test('UI EP.precheck catches impossible 16x2h block parity in 5x7 school', () =>
   );
 });
 
+test('UI blank(), migrateState() ve stateToV3Project() tc_day ve tc_gap kurallarını varsayılan HIGH olarak taşır', () => {
+  const EP = loadUiNamespace();
+  const S = EP.blank();
+  assert.ok(S.rules.some(r => r.type === 'tc_day' && r.on && r.level === 'HIGH'), 'blank() tc_day kuralını HIGH açık içermeli');
+  assert.ok(S.rules.some(r => r.type === 'tc_gap' && r.on && r.level === 'HIGH'), 'blank() tc_gap kuralını HIGH açık içermeli');
+
+  // Eski kayıtlı projeye (sadece diff kuralı olan) migrateState uygulandığında otomatik eklenmeli
+  const legacy = EP.migrateState({ school: { name: 'Eski Okul', D: 5, P: 7 }, rules: [{ id: 'r1', type: 'diff', on: true, level: 'HARD' }] });
+  assert.ok(legacy.rules.some(r => r.type === 'tc_day' && r.on));
+  assert.ok(legacy.rules.some(r => r.type === 'tc_gap' && r.on));
+
+  const v3 = EP.stateToV3Project(S);
+  assert.ok(v3.constraints.some(c => c.type === 'teacher_class_diff_days' && c.level === 'HIGH'));
+  assert.ok(v3.constraints.some(c => c.type === 'teacher_class_no_adjacent' && c.level === 'HIGH'));
+
+  // Kayıtlı alternatif sekmelerindeki (altPlans) eski kurallar da migrateState ile tc_day ve tc_gap almalı
+  const withAlt = EP.migrateState({
+    school: { name: 'Alt Okul', D: 5, P: 7, lunchAfter: 4 },
+    rules: [{ id: 'r1', type: 'diff', on: true, level: 'HARD' }],
+    altPlans: [{ id: 'alt1', name: 'Alt 1', cfg: { rules: [{ id: 'r1', type: 'diff', on: true, level: 'HARD' }] } }]
+  });
+  assert.ok(withAlt.altPlans[0].cfg.rules.some(r => r.type === 'tc_day' && r.on));
+  assert.ok(withAlt.altPlans[0].cfg.rules.some(r => r.type === 'tc_gap' && r.on));
+
+  // HIGH (esnek) öğle arası kuralı, öğle arasına denk gelen yerleşimi placedCore'da geçersiz (bad) saymamalı
+  S.school.D = 5;
+  S.school.P = 7;
+  S.school.lunchAfter = 4;
+  S.teachers.push({ id: 'tl1', name: 'Öğr 1', branch: 'Matematik', dmax: 7, wmax: 35, av: {} });
+  S.classes.push({ id: 'cl1', name: '6/A', grade: 6, closed: [] });
+  S.subjects.MAT = ['Matematik', 'MAT', 'Matematik'];
+  S.subjects.ZKA = ['Zekâ Oyunları', 'ZKA', 'Matematik'];
+  S.cards.push(
+    { id: 'cm1', classId: 'cl1', subj: 'MAT', hours: 5, pattern: '2+2+1', teacherId: 'tl1', kind: 'zorunlu' },
+    { id: 'cz1', classId: 'cl1', subj: 'ZKA', hours: 1, pattern: '1', teacherId: 'tl1', kind: 'secmeli' }
+  );
+  S.place['cm1:0'] = { d: 0, p: 3 }; // 4. ve 5. ders (lunchAfter=4 üzerinden geçiyor)
+  assert.equal(EP.placedCore(S).bad.length, 0, 'HIGH öğle arası kuralı yerleşimi bad olarak reddetmemeli');
+
+  // tc_day HARD yapıldığında 6/A'da toplam 4 blok (3 MAT + 1 ZKA) olduğu için teacherMinDistinctDays 4 olmalı
+  const tcDay = S.rules.find(r => r.type === 'tc_day');
+  tcDay.level = 'HARD';
+  assert.equal(EP.teacherMinDistinctDays(S, S.teachers[0]), 4, 'Zorunlu tc_day aynı sınıftaki 4 bloğu 4 ayrı gün olarak saymalı');
+
+  // Öğretmenin 2 günü kapatılırsa (3 açık gün < 4 blok): HARD iken precheck err, HIGH iken info üretmeli
+  for (const d of [3, 4]) {
+    for (let p = 0; p < 7; p++) S.teachers[0].av[`${d}-${p}`] = 1;
+  }
+  assert.ok(EP.precheck(S).some(x => x.lvl === 'err' && x.msg.includes('4 ayrı ders bloğu')), 'HARD tc_day açık gün yetmediğinde err üretmeli');
+  tcDay.level = 'HIGH';
+  assert.ok(!EP.precheck(S).some(x => x.lvl === 'err' && x.msg.includes('4 ayrı ders bloğu')), 'HIGH tc_day açık gün yetmediğinde err üretmemeli');
+  assert.ok(EP.precheck(S).some(x => x.lvl === 'info' && x.msg.includes('4 bloğu var')), 'HIGH tc_day açık gün yetmediğinde bilgilendirme üretmeli');
+});
 
 
+
+
+test('EP.analyzeRuleCompliance dağıtım sonrası kural uyumunu (tc_day, tc_gap, lunch, diff, mecburi istisna) doğru sayar', () => {
+  const EP = loadUiNamespace();
+  const mk = () => {
+    const S = EP.blank();
+    S.school.D = 5; S.school.P = 6; S.school.lunchAfter = 3;
+    S.teachers.push({ id: 'tA', name: 'Ali Öğr', branch: 'Matematik', dmax: 6, wmax: 30, av: {} });
+    S.teachers.push({ id: 'tB', name: 'Bek Öğr', branch: 'Türkçe', dmax: 6, wmax: 30, av: {} });
+    S.classes.push({ id: 'c1', name: '9/A', grade: 9, closed: [] });
+    S.subjects.MAT = ['Matematik', 'MAT', 'Matematik'];
+    S.subjects.FEN = ['Fen', 'FEN', 'Matematik'];
+    S.subjects.TUR = ['Türkçe', 'TÜR', 'Türkçe'];
+    S.cards.push({ id: 'k1', classId: 'c1', subj: 'MAT', hours: 2, pattern: '1+1', teacherId: 'tA', kind: 'zorunlu', bmode: 'fixed', bpats: ['1+1'] });
+    S.cards.push({ id: 'k2', classId: 'c1', subj: 'FEN', hours: 1, pattern: '1', teacherId: 'tA', kind: 'zorunlu' });
+    S.cards.push({ id: 'k3', classId: 'c1', subj: 'TUR', hours: 2, pattern: '2', teacherId: 'tB', kind: 'zorunlu' });
+    S.place = {
+      'k1:0': { d: 0, p: 0, lock: false }, 'k1:1': { d: 1, p: 0, lock: false },
+      'k2:0': { d: 0, p: 1, lock: false }, 'k3:0': { d: 2, p: 2, lock: false }
+    };
+    return S;
+  };
+  const S = mk();
+  assert.equal(EP.analyzeRuleCompliance(EP.blank()).hasSchedule, false);
+  const R = EP.analyzeRuleCompliance(S);
+  const g = k => R.rules.find(r => r.key === k);
+  assert.equal(R.hasSchedule, true);
+  assert.equal(R.placedBlocks, 4);
+  assert.equal(g('core').satisfied, 4);
+  assert.equal(g('core').status, 'ok');
+  assert.equal(g('placed').pct, 100);
+  assert.equal(g('diff').checked, 1); assert.equal(g('diff').satisfied, 1);
+  assert.equal(g('tc_day').checked, 1); assert.equal(g('tc_day').satisfied, 0); assert.equal(g('tc_day').forced, 0); assert.equal(g('tc_day').status, 'warn');
+  assert.ok(g('tc_day').items[0].text.includes('Ali Öğr') && g('tc_day').items[0].teacherId === 'tA');
+  assert.equal(g('tc_gap').checked, 1); assert.equal(g('tc_gap').satisfied, 0); assert.equal(g('tc_gap').status, 'warn');
+  assert.equal(g('lunch').checked, 1); assert.equal(g('lunch').satisfied, 0); assert.equal(g('lunch').status, 'warn');
+  assert.equal(g('tlimits').status, 'ok');
+  assert.equal(R.hardPassed, R.hardTotal);
+  assert.ok(R.overallPct < 100 && R.overallPct > 0);
+  assert.ok(R.flexCount >= 3);
+
+  // Ali Çar/Per/Cum tamamen kapalı: 3 blok / 2 ortak açık gün -> 1 tekrar mecburi, skor düşmez
+  const S2 = mk();
+  for (const d of [2, 3, 4]) for (let p = 0; p < 6; p++) S2.teachers[0].av[d + '-' + p] = 1;
+  S2.place['k2:0'] = { d: 0, p: 2, lock: false };
+  const R2 = EP.analyzeRuleCompliance(S2);
+  const tc = R2.rules.find(r => r.key === 'tc_day');
+  assert.equal(tc.forced, 1); assert.equal(tc.status, 'ok');
+  assert.ok(tc.items[0].forced);
+  assert.equal(R2.rules.find(r => r.key === 'tc_gap').status, 'ok');
+
+  // Kural kapalı ise 'off'
+  S2.rules.find(r => r.type === 'lunch').on = false;
+  assert.equal(EP.analyzeRuleCompliance(S2).rules.find(r => r.key === 'lunch').status, 'off');
+
+  // UI kartları üretilebilir ve Türkçe karakterler bozulmamış olmalı
+  const ops = EP.createUiOps({ $: () => null, esc: s => String(s), uid: () => 'x', GUN: ['Pzt', 'Sal', 'Çar', 'Per', 'Cum'], GK: [], get S() { return S; }, H: (a) => a });
+  const mini = ops.ruleComplianceCardHtml(false), full = ops.ruleComplianceCardHtml(true);
+  assert.ok(mini.includes('goCompliance') && mini.includes('Dağıtım Kural ve Kısıt Uyum Özeti') && mini.includes('Detaylı Kural Uyum Raporunu Aç →'));
+  assert.ok(full.includes('ruleCompliance') && full.includes('openTeacherTT') && full.includes('Aynı Sınıfa Günde Tek Giriş') && full.includes('Zorunlu kısıtlar'));
+
+  // Yazdırılabilir / PDF Kalite ve Kural Uyum Raporu (docsFor 'kq') üretilebilmeli
+  const kqDoc = EP.docsFor(S, 'kq', '', { watermark: false });
+  assert.ok(kqDoc.includes('KURAL VE KISIT UYUM ANALİZİ') && kqDoc.includes('Genel Kural Uyum Skoru'), 'Kalite Raporu PDF belgesi Kural Uyum Analizini içermeli');
+
+  // Ana dersleri sabah/öğle öncesine önceliklendirme (heavy_morning) ve ikili öğretim devre uyumu kontrolü
+  assert.ok(S.rules.some(r => r.type === 'heavy_morning' && r.on && r.level === 'PREFERENCE'), 'heavy_morning varsayılan PREFERENCE olarak açık gelmeli');
+  assert.ok(R.rules.some(r => r.key === 'heavy_morning'), 'analyzeRuleCompliance heavy_morning satırı üretmeli');
+
+  // Tüm UI dosyalarında UTF-8 mojibake ve BOM bulunmadığını doğrula
+  const mojibakeRe = /\u00c3[\u0080-\u00bf\u0152\u0153\u0178\u2013\u2014\u2018-\u2022]|\u00c4[\u0080-\u00bf\u0178\u017e\u2018-\u2022]|\u00c5[\u0080-\u00bf\u0178\u017e]|\u00e2[\u0080-\u00bf\u2010-\u203a\u2122]|\u00c2\u00b7/;
+  for (const fn of fs.readdirSync(uiDir).filter(f => /\.(js|css|html)$/i.test(f))) {
+    const buf = fs.readFileSync(path.join(uiDir, fn));
+    assert.ok(!(buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF), `${fn} dosyasında UTF-8 BOM olmamalı`);
+    const txt = buf.toString('utf8');
+    const bad = txt.match(mojibakeRe);
+    assert.equal(bad, null, `${fn} dosyasında bozuk Türkçe karakter (mojibake) bulundu: ${bad ? bad[0] : ''}`);
+  }
+});

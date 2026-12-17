@@ -82,6 +82,11 @@ public class Main {
 
         boolean diffDaysHard = false;
         boolean lunchHard = false;
+        boolean tcDiffHard = false;
+        boolean tcGapHard = false;
+        boolean heavyHard = false;
+        int heavyLateStart = Math.max(1, P - 2);
+        Set<String> heavySubjects = new HashSet<>();
         Map<String, Set<Integer>> forbidMap = new HashMap<>();
         List<String[]> pairRules = new ArrayList<>();
 
@@ -90,6 +95,13 @@ public class Main {
             String level = c.path("level").asText("HARD");
             if ("subject_diff_days".equals(type) && "HARD".equals(level)) diffDaysHard = true;
             if ("block_no_across_lunch".equals(type) && "HARD".equals(level)) lunchHard = true;
+            if ("teacher_class_diff_days".equals(type) && "HARD".equals(level)) tcDiffHard = true;
+            if ("teacher_class_no_adjacent".equals(type) && "HARD".equals(level)) tcGapHard = true;
+            if ("heavy_subjects_morning".equals(type) && "HARD".equals(level) && P >= 5) {
+                heavyHard = true;
+                for (JsonNode sk : c.path("params").path("subjectKeys")) heavySubjects.add(sk.asText());
+                heavyLateStart = Math.max(1, Math.min(P - 1, c.path("params").path("lateStartPeriod").asInt(P - 2)));
+            }
             if ("subject_forbid_periods".equals(type) && "HARD".equals(level)) {
                 String sk = c.path("params").path("subjectKey").asText();
                 Set<Integer> ps = forbidMap.computeIfAbsent(sk, k -> new HashSet<>());
@@ -105,6 +117,22 @@ public class Main {
         List<JsonNode> blocks = new ArrayList<>();
         for (JsonNode b : root.path("blocks")) blocks.add(b);
         int B = blocks.size();
+        Set<String> classHeavyFitHard = new HashSet<>();
+        if (heavyHard && !heavySubjects.isEmpty()) {
+            Map<String, Integer> hh = new HashMap<>();
+            for (JsonNode b : blocks) {
+                if (heavySubjects.contains(b.get("subjectKey").asText())) {
+                    hh.merge(b.get("classId").asText(), b.path("length").asInt(1), Integer::sum);
+                }
+            }
+            for (Map.Entry<String, JsonNode> en : classMap.entrySet()) {
+                Set<String> cl = new HashSet<>();
+                for (JsonNode s : en.getValue().path("closedSlots")) cl.add(s.asText());
+                int cap = 0;
+                for (int d = 0; d < D; d++) for (int p = 0; p < heavyLateStart; p++) if (!cl.contains(d + "-" + p)) cap++;
+                if (hh.getOrDefault(en.getKey(), 0) <= cap) classHeavyFitHard.add(en.getKey());
+            }
+        }
 
         Model model = new Model("EvrakPlus-Choco");
         IntVar[] startVars = new IntVar[B];
@@ -149,8 +177,9 @@ public class Main {
                     if (lunchHard && b.path("forbidAcrossLunch").asBoolean(true) && lunchAfter > 0
                         && p < lunchAfter && p + len > lunchAfter) continue;
                     boolean ok = true;
+                    boolean enforceHeavy = classHeavyFitHard.contains(cid) && heavySubjects.contains(b.get("subjectKey").asText());
                     for (int k = 0; k < len; k++) {
-                        if (closed.contains(d + "-" + (p + k)) || forbidP.contains(p + k)) {
+                        if (closed.contains(d + "-" + (p + k)) || forbidP.contains(p + k) || (enforceHeavy && (p + k) >= heavyLateStart)) {
                             ok = false;
                             break;
                         }
@@ -346,6 +375,56 @@ public class Main {
             }
         }
         constraintCounts.put("subjectPairDiffDay", cPairs);
+
+        // 4b. Ayni ogretmen - ayni sinif farkli gun ve art arda gelmeme (en az 1 saat ara)
+        if (tcDiffHard || tcGapHard) {
+            Map<String, List<Integer>> tcGroups = new HashMap<>();
+            for (int i = 0; i < B; i++) {
+                JsonNode bi = blocks.get(i);
+                String cid = bi.get("classId").asText();
+                String tMain = bi.path("teacherId").asText("");
+                if (!tMain.isEmpty()) tcGroups.computeIfAbsent(tMain + "|" + cid, k -> new ArrayList<>()).add(i);
+                for (JsonNode ct : bi.path("coTeacherIds")) {
+                    String ctid = ct.asText("");
+                    if (!ctid.isEmpty() && !ctid.equals(tMain)) {
+                        tcGroups.computeIfAbsent(ctid + "|" + cid, k -> new ArrayList<>()).add(i);
+                    }
+                }
+            }
+            for (List<Integer> idxs : tcGroups.values()) {
+                if (idxs.size() < 2) continue;
+                if (tcDiffHard) {
+                    int cap = Math.max(1, (idxs.size() + D - 1) / D);
+                    if (cap == 1) {
+                        IntVar[] dvs = idxs.stream().map(idx -> dayVars[idx]).toArray(IntVar[]::new);
+                        model.allDifferent(dvs).post();
+                    } else {
+                        for (int d = 0; d < D; d++) {
+                            BoolVar[] onDay = new BoolVar[idxs.size()];
+                            for (int k = 0; k < idxs.size(); k++) {
+                                onDay[k] = model.arithm(dayVars[idxs.get(k)], "=", d).reify();
+                            }
+                            model.sum(onDay, "<=", cap).post();
+                        }
+                    }
+                }
+                if (tcGapHard) {
+                    for (int a = 0; a < idxs.size(); a++) {
+                        int ia = idxs.get(a);
+                        for (int bIdx = a + 1; bIdx < idxs.size(); bIdx++) {
+                            int ib = idxs.get(bIdx);
+                            model.ifThen(
+                                model.arithm(dayVars[ia], "=", dayVars[ib]),
+                                model.or(
+                                    model.arithm(periodVars[ia], "-", periodVars[ib], "<=", -(lengths[ia] + 1)),
+                                    model.arithm(periodVars[ib], "-", periodVars[ia], "<=", -(lengths[ib] + 1))
+                                )
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         // 5. Ogretmen gunluk maks ders (dmax)
         int cDmax = 0;

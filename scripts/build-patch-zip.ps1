@@ -1,4 +1,4 @@
-param(
+﻿param(
   [Parameter(Mandatory = $true)]
   [string]$Version,
   [string]$UnpackedResourcesDir = "D:\evrakplus-build\stage\dist\windows\win-unpacked\resources",
@@ -36,7 +36,7 @@ try {
 
   $enginesDir = Join-Path $UnpackedResourcesDir "engines"
   if (Test-Path $enginesDir) {
-    Get-ChildItem -Path $enginesDir -Recurse -File -Include "*.py", "*.mzn" | ForEach-Object {
+    Get-ChildItem -Path $enginesDir -Recurse -File -Include "*.py", "*.mzn", "*.jar" | ForEach-Object {
       $rel = $_.FullName.Substring($enginesDir.Length).TrimStart('\', '/')
       $dest = Join-Path (Join-Path $stageDir "engines") $rel
       New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force | Out-Null

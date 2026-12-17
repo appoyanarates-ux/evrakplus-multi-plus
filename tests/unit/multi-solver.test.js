@@ -141,3 +141,34 @@ test('MultiSolverEngine: SolverMode.ULTIMATE (tüm 6 motor otomatik) kullanıcı
   assert.ok(res.strategyNote.includes('ortools') && res.strategyNote.includes('scip') && res.strategyNote.includes('highs'), `6 motorun tamamı portföyde yer almalı: ${res.strategyNote}`);
 });
 
+test('MultiSolverEngine: 6 motorun tamamı (OR-Tools, Timefold, Choco, MiniZinc, SCIP, HiGHS) HARD tc_day + tc_gap + heavy_subjects_morning kurallarını desteklemeli', async () => {
+  const engine = new MultiSolverEngine();
+  const { createBlankProject, createConstraint, ConstraintLevel } = await import('../../packages/core-schema/src/index.js');
+  const p = createBlankProject({ school: { name: '6 Motor Eşlik Lisesi', daysPerWeek: 3, periodsPerDay: 6 } });
+  p.teachers.push(
+    { id: 't1', revision: 1, updatedAt: '', deletedAt: null, name: 'Matematikçi', branch: 'Matematik', dmax: 5, wmax: 20, av: {} },
+    { id: 't2', revision: 1, updatedAt: '', deletedAt: null, name: 'Türkçeci', branch: 'Türkçe', dmax: 5, wmax: 20, av: {} }
+  );
+  p.classes.push({ id: 'c1', revision: 1, updatedAt: '', deletedAt: null, name: '9/A', grade: 9, dmax: 6, closed: [] });
+  p.subjects = {
+    MAT: { key: 'MAT', name: 'Matematik', short: 'MAT', branch: 'Matematik' },
+    ZKA: { key: 'ZKA', name: 'Zeka Oyunları', short: 'ZKA', branch: 'Matematik' },
+    TUR: { key: 'TUR', name: 'Türkçe', short: 'TÜR', branch: 'Türkçe' }
+  };
+  p.assignments.push(
+    { id: 'a1', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'MAT', hours: 2, pattern: '2', teacherId: 't1', kind: 'zorunlu' },
+    { id: 'a2', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'ZKA', hours: 1, pattern: '1', teacherId: 't1', kind: 'secmeli' },
+    { id: 'a3', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'TUR', hours: 2, pattern: '2', teacherId: 't2', kind: 'zorunlu' }
+  );
+  p.constraints.push(
+    createConstraint({ id: 'c_tcd', type: 'teacher_class_diff_days', level: ConstraintLevel.HARD, enabled: true }),
+    createConstraint({ id: 'c_tcg', type: 'teacher_class_no_adjacent', level: ConstraintLevel.HARD, enabled: true }),
+    createConstraint({ id: 'c_hvy', type: 'heavy_subjects_morning', level: ConstraintLevel.HARD, enabled: true, params: { subjectKeys: ['MAT', 'TUR'], lateStartPeriod: 4 } })
+  );
+
+  for (const eid of ['ortools', 'timefold', 'choco', 'minizinc', 'scip', 'highs']) {
+    const r = await engine.solve(p, { mode: SolverMode.SINGLE, engine: eid, timeLimitSeconds: 8 });
+    assert.equal(r.bestResult?.evaluation?.validation?.isValid, true, `${eid} motoru yeni HARD kurallarla geçerli çözüm üretmeliydi (durum=${r.status})`);
+  }
+});
+

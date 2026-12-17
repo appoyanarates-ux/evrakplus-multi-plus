@@ -13,8 +13,9 @@
       const D = m.D, P = m.P, N = D * P, blocks = m.blocks, classes = m.classes, teachers = m.teachers, rules = m.rules, B = blocks.length, nC = classes.length, nT = teachers.length, nSj = m.nSj, nL = Math.max(1, m.nL);
       const cOcc = new Int32Array(Math.max(1, nC) * N).fill(-1), tOcc = new Int32Array(Math.max(1, nT) * N).fill(-1);
       const tDay = new Int16Array(Math.max(1, nT) * D), lDay = new Int16Array(nL * D), csd = new Int16Array(Math.max(1, nC) * Math.max(1, nSj) * D);
+      const tcCnt = new Int16Array(Math.max(1, nT) * Math.max(1, nC) * D), tcTot = new Int16Array(Math.max(1, nT) * Math.max(1, nC));
       const pos = new Int32Array(B).fill(-1), lb = new Int16Array(nL);
-      for (const b of blocks) lb[b.l]++;
+      for (const b of blocks) { lb[b.l]++; if (b.t >= 0) tcTot[b.t * nC + b.c]++; }
       const partners = Array.from({ length: Math.max(1, nSj) }, () => []);
       for (const pr of rules.pairs || []) {
         const a = pr[0], b = pr[1];
@@ -60,6 +61,14 @@
             for (let q = p + L; q < P && tOcc[tb + d * P + q] !== -1; q++) run++;
             if (run > T.cmax) return false;
           }
+          if (rules.tcDayHard) {
+            const cap = Math.max(1, Math.ceil(tcTot[b.t * nC + b.c] / D));
+            if (tcCnt[(b.t * nC + b.c) * D + d] >= cap) return false;
+          }
+          if (rules.tcGapHard) {
+            if (p > 0) { const pv = tOcc[tb + s - 1]; if (pv !== -1 && pv !== i && blocks[pv].c === b.c) return false; }
+            if (p + L < P) { const nx = tOcc[tb + s + L]; if (nx !== -1 && nx !== i && blocks[nx].c === b.c) return false; }
+          }
         }
         if (rules.diff && lb[b.l] <= D && lDay[b.l * D + d] > 0) return false;
         if (b.sj >= 0 && b.sj < partners.length) {
@@ -85,6 +94,14 @@
             for (let q = p + L; q < P && tOcc[tb + d * P + q] !== -1; q++) run++;
             if (run > T.cmax) return 'cmax';
           }
+          if (rules.tcDayHard) {
+            const cap = Math.max(1, Math.ceil(tcTot[b.t * nC + b.c] / D));
+            if (tcCnt[(b.t * nC + b.c) * D + d] >= cap) return 'tc_day';
+          }
+          if (rules.tcGapHard) {
+            if (p > 0) { const pv = tOcc[tb + s - 1]; if (pv !== -1 && pv !== i && blocks[pv].c === b.c) return 'tc_gap'; }
+            if (p + L < P) { const nx = tOcc[tb + s + L]; if (nx !== -1 && nx !== i && blocks[nx].c === b.c) return 'tc_gap'; }
+          }
         }
         if (rules.diff && lb[b.l] <= D && lDay[b.l * D + d] > 0) return 'diff';
         if (b.sj >= 0 && b.sj < partners.length) {
@@ -97,7 +114,7 @@
       function place(i, s) {
         const b = blocks[i], d = (s / P) | 0;
         for (let k = 0; k < b.len; k++) { cOcc[b.c * N + s + k] = i; if (b.t >= 0) tOcc[b.t * N + s + k] = i; }
-        if (b.t >= 0) tDay[b.t * D + d] += b.len;
+        if (b.t >= 0) { tDay[b.t * D + d] += b.len; tcCnt[(b.t * nC + b.c) * D + d]++; }
         lDay[b.l * D + d]++;
         if (b.sj >= 0) csd[(b.c * nSj + b.sj) * D + d]++;
         pos[i] = s;
@@ -107,7 +124,7 @@
         const s = pos[i]; if (s < 0) return;
         const b = blocks[i], d = (s / P) | 0;
         for (let k = 0; k < b.len; k++) { cOcc[b.c * N + s + k] = -1; if (b.t >= 0) tOcc[b.t * N + s + k] = -1; }
-        if (b.t >= 0) tDay[b.t * D + d] -= b.len;
+        if (b.t >= 0) { tDay[b.t * D + d] -= b.len; tcCnt[(b.t * nC + b.c) * D + d]--; }
         lDay[b.l * D + d]--;
         if (b.sj >= 0) csd[(b.c * nSj + b.sj) * D + d]--;
         pos[i] = -1;
@@ -139,7 +156,47 @@
         const maxFreePen = W.autoFree ? wd * 18 : (wh > 0 && wh <= (D - 1) * 5 ? wd * 4 : 0);
         const balPen = (W.bal > 0 && wd > 1) ? (maxD - minD) * W.bal : 0;
         const lonelyPen = wh >= 6 ? lonely * 3 : 0;
-        return g * W.tg + pf * 10 + exDays * 40 + maxFreePen + balPen + lonelyPen;
+        let tcPen = 0;
+        const tdW = rules.tcDaySoft || 0, tgW = rules.tcGapSoft || 0, dfW = rules.diffSoft || 0, lnW = rules.noLunchSoft || 0;
+        const hvW = rules.heavySoft || 0, hvLate = rules.heavyLate || P, hvSet = rules.heavySjSet || null;
+        if (tdW > 0 || tgW > 0) {
+          for (let d = 0; d < D; d++) {
+            if (tdW > 0) {
+              for (let c = 0; c < nC; c++) {
+                const cnt = tcCnt[(t * nC + c) * D + d];
+                if (cnt > 1) tcPen += (cnt - 1) * tdW;
+              }
+            }
+            if (tgW > 0 && tDay[t * D + d] > 1) {
+              let prevBi = -1;
+              for (let p = 0; p < P; p++) {
+                const bi = tOcc[base + d * P + p];
+                if (bi === -1) { prevBi = -1; continue; }
+                if (bi !== prevBi) {
+                  if (prevBi !== -1 && blocks[prevBi].c === blocks[bi].c) tcPen += tgW;
+                  prevBi = bi;
+                }
+              }
+            }
+          }
+        }
+        if (dfW > 0 || (lnW > 0 && m.lunchAfter > 0) || (hvW > 0 && hvSet)) {
+          for (let d = 0; d < D; d++) {
+            let prevBi = -1;
+            for (let p = 0; p < P; p++) {
+              const bi = tOcc[base + d * P + p];
+              if (bi === -1 || bi === prevBi) { if (bi === -1) prevBi = -1; continue; }
+              prevBi = bi;
+              const bb = blocks[bi], ps = pos[bi] - d * P;
+              if (dfW > 0 && lb[bb.l] <= D && lDay[bb.l * D + d] > 1) tcPen += dfW * 0.5;
+              if (lnW > 0 && m.lunchAfter > 0 && bb.len > 1 && ps < m.lunchAfter && ps + bb.len > m.lunchAfter) tcPen += lnW;
+              if (hvW > 0 && hvSet && hvSet[bb.sj]) {
+                for (let k = 0; k < bb.len; k++) if (ps + k >= hvLate) tcPen += (ps + k >= P - 1) ? hvW : hvW * 0.5;
+              }
+            }
+          }
+        }
+        return g * W.tg + pf * 10 + exDays * 40 + maxFreePen + balPen + lonelyPen + tcPen;
       }
       function penC(c) { let g = 0; for (let d = 0; d < D; d++) g += gaps(cOcc, c * N, d); return g * 4; }
       function total() { let x = 0; for (let t = 0; t < nT; t++) x += penT(t); for (let c = 0; c < nC; c++) x += penC(c); return x; }
@@ -153,6 +210,12 @@
           if (tDay[b.t * D + d] > 0) {
             const adj = (p > 0 && tOcc[tb + s - 1] !== -1) || (p + b.len < P && tOcc[tb + s + b.len] !== -1);
             x += adj ? -W.tg : W.tg * 0.6;
+            if (rules.tcDaySoft > 0 && tcCnt[(b.t * nC + b.c) * D + d] > 0) x += rules.tcDaySoft;
+            if (rules.tcGapSoft > 0) {
+              const adjSame = (p > 0 && tOcc[tb + s - 1] !== -1 && blocks[tOcc[tb + s - 1]].c === b.c) ||
+                              (p + b.len < P && tOcc[tb + s + b.len] !== -1 && blocks[tOcc[tb + s + b.len]].c === b.c);
+              if (adjSame) x += rules.tcGapSoft;
+            }
           } else {
             x += W.bal + (W.autoFree ? 10 : 0);
             const wf = teachers[b.t].wantFreeDays || 0;
@@ -164,6 +227,11 @@
           }
         }
         const cb = b.c * N;
+        if (rules.diffSoft > 0 && lb[b.l] <= D && lDay[b.l * D + d] > 0) x += rules.diffSoft;
+        if (rules.noLunchSoft > 0 && m.lunchAfter > 0 && b.len > 1 && p < m.lunchAfter && p + b.len > m.lunchAfter) x += rules.noLunchSoft;
+        if (rules.heavySoft > 0 && rules.heavySjSet && rules.heavySjSet[b.sj]) {
+          for (let k = 0; k < b.len; k++) if (p + k >= (rules.heavyLate || P)) x += (p + k >= P - 1) ? rules.heavySoft : rules.heavySoft * 0.5;
+        }
         if (!(p === 0 || p + b.len === P || (p > 0 && cOcc[cb + s - 1] !== -1) || (p + b.len < P && cOcc[cb + s + b.len] !== -1))) x += 1;
         return x;
       }
@@ -322,6 +390,15 @@
           if (b.sj >= 0 && b.sj < partners.length && partners[b.sj].length) {
             const L = byC[b.c];
             for (let a = 0; a < L.length; a++) { const j = L[a]; if (pos[j] >= 0 && ((pos[j] / P) | 0) === d && partners[b.sj].indexOf(blocks[j].sj) >= 0) set.add(j); }
+          }
+          if (b.t >= 0 && rules.tcDayHard && Math.max(1, Math.ceil(tcTot[b.t * nC + b.c] / D)) === 1) {
+            const L = byC[b.c];
+            for (let a = 0; a < L.length; a++) { const j = L[a]; if (j !== u && blocks[j].t === b.t && pos[j] >= 0 && ((pos[j] / P) | 0) === d) set.add(j); }
+          }
+          if (b.t >= 0 && rules.tcGapHard) {
+            const p0 = st - d * P, tb = b.t * N;
+            if (p0 > 0) { const pv = tOcc[tb + st - 1]; if (pv >= 0 && blocks[pv].c === b.c) set.add(pv); }
+            if (p0 + b.len < P) { const nx = tOcc[tb + st + b.len]; if (nx >= 0 && blocks[nx].c === b.c) set.add(nx); }
           }
           return set;
         }

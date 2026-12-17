@@ -215,3 +215,76 @@ test('Blok paritesi ön kontrolü sığmayan sabit 2+2 bloklarını yakalamalı,
   assert.equal(preT.passed, false);
   assert.ok(preT.issues.some(i => i.code === 'TEACHER_BLOCK_PARITY_OVERFLOW'), 'Öğretmen blok paritesi taşması yakalanmalı');
 });
+
+test('Öğretmen-sınıf aynı gün tekrarı (teacher_class_diff_days) ve art arda ders (teacher_class_no_adjacent) doğrulaması', () => {
+  const p = createBlankProject({ school: { daysPerWeek: 3, periodsPerDay: 5 } });
+  p.teachers.push({ id: 't1', revision: 1, updatedAt: '', deletedAt: null, name: 'Branş Dışı Öğrt', dmax: 5, av: {} });
+  p.classes.push({ id: 'c1', revision: 1, updatedAt: '', deletedAt: null, name: '6/A', grade: 6, dmax: 5, closed: [] });
+  p.assignments.push(
+    { id: 'a_mat', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'MAT', hours: 2, pattern: '2', teacherId: 't1', kind: 'zorunlu' },
+    { id: 'a_sec', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'ZKA', hours: 1, pattern: '1', teacherId: 't1', kind: 'secmeli' }
+  );
+  p.constraints.push(
+    { id: 'c_tcd', revision: 1, updatedAt: '', deletedAt: null, type: 'teacher_class_diff_days', level: 'HIGH', weight: 200, enabled: true, params: {} },
+    { id: 'c_tcg', revision: 1, updatedAt: '', deletedAt: null, type: 'teacher_class_no_adjacent', level: 'HARD', weight: 1000000, enabled: true, params: {} }
+  );
+  const input = buildSolverInput(p);
+
+  // 1) Farklı günlerde yerleşim -> tek başına 2 saatlik blok iç geçişte asla TEACHER_CLASS_ADJACENT üretmemeli
+  const diffDays = validateSchedule(input, {
+    'a_mat:0': { day: 0, period: 0 },
+    'a_sec:0': { day: 1, period: 0 }
+  });
+  assert.equal(diffDays.isValid, true);
+  assert.equal(diffDays.softViolations.length, 0);
+
+  // 2) Aynı gün ama arada 1 saat boşluk var (0-1. saat MAT, 3. saat ZKA) -> HARD art arda ihlali YOK, yalnızca HIGH aynı gün esnek uyarısı
+  const separated = validateSchedule(input, {
+    'a_mat:0': { day: 0, period: 0 },
+    'a_sec:0': { day: 0, period: 3 }
+  });
+  assert.equal(separated.isValid, true, 'Arada 1 saat varken HARD art arda kuralı geçerli olmalı');
+  assert.ok(separated.softViolations.some(v => v.code === 'TEACHER_CLASS_SAME_DAY'));
+  assert.ok(!separated.hardViolations.some(v => v.code === 'TEACHER_CLASS_ADJACENT'));
+
+  // 3) Aynı gün peş peşe (0-1. saat MAT, 2. saat ZKA -> 0+2 === 2) -> TEACHER_CLASS_ADJACENT yakalanmalı
+  const backToBack = validateSchedule(input, {
+    'a_mat:0': { day: 0, period: 0 },
+    'a_sec:0': { day: 0, period: 2 }
+  });
+  assert.equal(backToBack.isValid, false);
+  assert.ok(backToBack.hardViolations.some(v => v.code === 'TEACHER_CLASS_ADJACENT'));
+
+  // 4) runPrecheck: HARD teacher_class_diff_days seçiliyken ortak açık gün yetmiyorsa TEACHER_CLASS_DIFF_DAY_OVERFLOW yakalamalı
+  p.teachers[0].av = { '2-0': 1, '2-1': 1, '2-2': 1, '2-3': 1, '2-4': 1 }; // 2 açık gün kaldı
+  p.assignments.push({ id: 'a_reh', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'REH', hours: 1, pattern: '1', teacherId: 't1', kind: 'zorunlu' }); // toplam 3 blok > 2 açık gün
+  assert.equal(runPrecheck(buildSolverInput(p)).passed, true, 'HIGH tc_diff açık gün aşımında precheck hatası vermemeli');
+  p.constraints.find(c => c.id === 'c_tcd').level = 'HARD';
+  const preHard = runPrecheck(buildSolverInput(p));
+  assert.equal(preHard.passed, false);
+  assert.ok(preHard.issues.some(i => i.code === 'TEACHER_CLASS_DIFF_DAY_OVERFLOW'));
+});
+
+test('scorer.js asimptotik puanlama: 4 esnek ihlal ile 10 esnek ihlali ayırt etmeli (0 tabanında kilitlenmemeli)', () => {
+  const p = createBlankProject({ school: { daysPerWeek: 5, periodsPerDay: 6, bellSchedule: { full: { lunchAfterPeriod: 3 } } } });
+  p.constraints = [
+    createConstraint({ id: 'c_ln', type: 'block_no_across_lunch', level: ConstraintLevel.HIGH, enabled: true })
+  ];
+  for (let i = 0; i < 10; i++) {
+    p.teachers.push({ id: `t${i}`, revision: 1, updatedAt: '', deletedAt: null, name: `Öğr ${i}`, dmax: 6, wmax: 30, av: {} });
+    p.classes.push({ id: `c${i}`, revision: 1, updatedAt: '', deletedAt: null, name: `9/${i}`, grade: 9, dmax: 6, closed: [] });
+    p.subjects[`S${i}`] = { key: `S${i}`, name: `Ders ${i}`, short: `D${i}`, forbidAcrossLunch: true };
+    p.assignments.push({ id: `a${i}`, revision: 1, updatedAt: '', deletedAt: null, classId: `c${i}`, subjectKey: `S${i}`, hours: 2, pattern: '2', teacherId: `t${i}`, kind: 'zorunlu' });
+  }
+  const input = buildSolverInput(p);
+  const pl4 = {};
+  const pl10 = {};
+  for (let i = 0; i < 10; i++) {
+    pl4[`a${i}:0`] = { day: 0, period: i < 4 ? 2 : 0 };   // 4 adet öğle arası (p=2..3) HIGH esnek ihlali
+    pl10[`a${i}:0`] = { day: 0, period: 2 };              // 10 adet öğle arası HIGH esnek ihlali
+  }
+  const ev4 = evaluateSolution(input, pl4, SolverStatus.FEASIBLE);
+  const ev10 = evaluateSolution(input, pl10, SolverStatus.FEASIBLE);
+  assert.ok(ev4.breakdown.softConstraintScore > ev10.breakdown.softConstraintScore, `4 ihlal (${ev4.breakdown.softConstraintScore}) > 10 ihlal (${ev10.breakdown.softConstraintScore}) olmalı`);
+  assert.ok(ev4.qualityScore > ev10.qualityScore, `Kalite puanı 4 ihlalde (${ev4.qualityScore}) > 10 ihlalden (${ev10.qualityScore}) yüksek olmalı`);
+});

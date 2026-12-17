@@ -6,7 +6,7 @@ import ai.timefold.solver.core.api.domain.lookup.PlanningId;
 import ai.timefold.solver.core.api.domain.variable.PlanningVariable;
 
 import java.util.Collections;
-import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 
 @PlanningEntity
@@ -26,17 +26,30 @@ public class LessonBlock {
     private boolean forbidAcrossLunch;
 
     // Problem fact metadata for fast constraint checks
+    private int daysPerWeek = 5;
     private int periodsPerDay;
     private int lunchAfterPeriod;
     private boolean lunchHard;
     private boolean diffDaysHard;
+    private int diffDaysSoftWeight;
+    private boolean tcDiffHard;
+    private int tcDiffSoftWeight;
+    private int tcHardCap = 1;
+    private boolean tcGapHard;
+    private int tcGapSoftWeight;
     private int teacherDmax;
     private int teacherCmax;
+    private int teacherWantFreeDays;
     private int classDmax;
+    private boolean heavySubject;
+    private int heavySoftWeight;
+    private int heavyLateStart;
     private Set<String> forbiddenSlots = Collections.emptySet();
     private Set<String> preferredFreeSlots = Collections.emptySet();
     private Set<Integer> avoidDays = Collections.emptySet();
     private Set<String> pairConflictSubjects = Collections.emptySet();
+    private Map<Integer, Integer> softForbiddenPeriods = Collections.emptyMap();
+    private Map<String, Integer> softPairSubjects = Collections.emptyMap();
 
     @PlanningPin
     private boolean pinned;
@@ -82,6 +95,9 @@ public class LessonBlock {
     public boolean isForbidAcrossLunch() { return forbidAcrossLunch; }
     public void setForbidAcrossLunch(boolean forbidAcrossLunch) { this.forbidAcrossLunch = forbidAcrossLunch; }
 
+    public int getDaysPerWeek() { return daysPerWeek; }
+    public void setDaysPerWeek(int daysPerWeek) { this.daysPerWeek = daysPerWeek; }
+
     public int getPeriodsPerDay() { return periodsPerDay; }
     public void setPeriodsPerDay(int periodsPerDay) { this.periodsPerDay = periodsPerDay; }
 
@@ -94,14 +110,44 @@ public class LessonBlock {
     public boolean isDiffDaysHard() { return diffDaysHard; }
     public void setDiffDaysHard(boolean diffDaysHard) { this.diffDaysHard = diffDaysHard; }
 
+    public int getDiffDaysSoftWeight() { return diffDaysSoftWeight; }
+    public void setDiffDaysSoftWeight(int diffDaysSoftWeight) { this.diffDaysSoftWeight = diffDaysSoftWeight; }
+
+    public boolean isTcDiffHard() { return tcDiffHard; }
+    public void setTcDiffHard(boolean tcDiffHard) { this.tcDiffHard = tcDiffHard; }
+
+    public int getTcDiffSoftWeight() { return tcDiffSoftWeight; }
+    public void setTcDiffSoftWeight(int tcDiffSoftWeight) { this.tcDiffSoftWeight = tcDiffSoftWeight; }
+
+    public int getTcHardCap() { return tcHardCap; }
+    public void setTcHardCap(int tcHardCap) { this.tcHardCap = tcHardCap; }
+
+    public boolean isTcGapHard() { return tcGapHard; }
+    public void setTcGapHard(boolean tcGapHard) { this.tcGapHard = tcGapHard; }
+
+    public int getTcGapSoftWeight() { return tcGapSoftWeight; }
+    public void setTcGapSoftWeight(int tcGapSoftWeight) { this.tcGapSoftWeight = tcGapSoftWeight; }
+
     public int getTeacherDmax() { return teacherDmax; }
     public void setTeacherDmax(int teacherDmax) { this.teacherDmax = teacherDmax; }
 
     public int getTeacherCmax() { return teacherCmax; }
     public void setTeacherCmax(int teacherCmax) { this.teacherCmax = teacherCmax; }
 
+    public int getTeacherWantFreeDays() { return teacherWantFreeDays; }
+    public void setTeacherWantFreeDays(int teacherWantFreeDays) { this.teacherWantFreeDays = teacherWantFreeDays; }
+
     public int getClassDmax() { return classDmax; }
     public void setClassDmax(int classDmax) { this.classDmax = classDmax; }
+
+    public boolean isHeavySubject() { return heavySubject; }
+    public void setHeavySubject(boolean heavySubject) { this.heavySubject = heavySubject; }
+
+    public int getHeavySoftWeight() { return heavySoftWeight; }
+    public void setHeavySoftWeight(int heavySoftWeight) { this.heavySoftWeight = heavySoftWeight; }
+
+    public int getHeavyLateStart() { return heavyLateStart; }
+    public void setHeavyLateStart(int heavyLateStart) { this.heavyLateStart = heavyLateStart; }
 
     public Set<String> getForbiddenSlots() { return forbiddenSlots; }
     public void setForbiddenSlots(Set<String> forbiddenSlots) { this.forbiddenSlots = forbiddenSlots; }
@@ -114,6 +160,17 @@ public class LessonBlock {
 
     public Set<String> getPairConflictSubjects() { return pairConflictSubjects; }
     public void setPairConflictSubjects(Set<String> pairConflictSubjects) { this.pairConflictSubjects = pairConflictSubjects; }
+
+    public Map<Integer, Integer> getSoftForbiddenPeriods() { return softForbiddenPeriods; }
+    public void setSoftForbiddenPeriods(Map<Integer, Integer> softForbiddenPeriods) { this.softForbiddenPeriods = softForbiddenPeriods; }
+
+    public Map<String, Integer> getSoftPairSubjects() { return softPairSubjects; }
+    public void setSoftPairSubjects(Map<String, Integer> softPairSubjects) { this.softPairSubjects = softPairSubjects; }
+
+    public int getSoftPairWeight(String otherSubj) {
+        if (otherSubj == null || softPairSubjects.isEmpty()) return 0;
+        return softPairSubjects.getOrDefault(otherSubj, 0);
+    }
 
     public boolean isPinned() { return pinned; }
     public void setPinned(boolean pinned) { this.pinned = pinned; }
@@ -155,6 +212,32 @@ public class LessonBlock {
             if (preferredFreeSlots.contains(d + "-" + (p + k))) v += 1;
         }
         return v;
+    }
+
+    public boolean isAdjacentTo(LessonBlock other) {
+        if (this.timeslot == null || other.timeslot == null) return false;
+        if (this.timeslot.getDay() != other.timeslot.getDay()) return false;
+        int aStart = this.timeslot.getPeriod();
+        int aEnd = aStart + this.length;
+        int bStart = other.timeslot.getPeriod();
+        int bEnd = bStart + other.length;
+        return aEnd == bStart || bEnd == aStart;
+    }
+
+    public int countSoftForbidAndHeavyPenalty() {
+        if (timeslot == null) return 0;
+        int p = timeslot.getPeriod();
+        int pen = 0;
+        for (int k = 0; k < length; k++) {
+            int cur = p + k;
+            if (!softForbiddenPeriods.isEmpty()) {
+                pen += softForbiddenPeriods.getOrDefault(cur, 0);
+            }
+            if (heavySubject && heavySoftWeight > 0 && cur >= heavyLateStart) {
+                pen += (cur >= periodsPerDay - 1) ? heavySoftWeight : Math.max(1, (heavySoftWeight + 1) / 2);
+            }
+        }
+        return pen;
     }
 
     public boolean conflictsClassGroup(LessonBlock other) {

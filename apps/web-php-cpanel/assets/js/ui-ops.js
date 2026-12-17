@@ -67,12 +67,83 @@
         <p class="small muted" style="margin-top:4px">Farklı dağıtım senaryolarını adlandırıp kaydedin; istediğiniz zaman programa geri yükleyin veya ayrı JSON dosyası olarak paylaşın.</p>${inner}</div>`;
     }
 
+    /* Dağıtım Sonrası Kural ve Kısıt Uyum Analizi (7. Dağıtım özeti + 9. Analiz detayı) */
+    function ruleComplianceCardHtml(full) {
+      const S = C.S;
+      if (typeof EP.analyzeRuleCompliance !== 'function') return '';
+      let R;
+      try { R = EP.analyzeRuleCompliance(S); } catch (e) { return ''; }
+      if (!R || !R.hasSchedule) {
+        return full ? `<div class="card" id="ruleCompliance" style="margin-bottom:14px"><h2>Kural ve Kısıt Uyum Analizi</h2><p class="small muted" style="margin-top:6px">Henüz dağıtılmış bir program yok. <b>Dağıtım ve Program</b> menüsünden dağıtım yaptığınızda her kuralın ve kısıtın ne kadar uygulandığı burada ayrıntılı raporlanır.</p></div>` : '';
+      }
+      const pctCol = p => p >= 99.95 ? 'var(--ok)' : p >= 85 ? 'var(--warn)' : 'var(--err)';
+      const stPill = r => r.status === 'off' ? '<span class="pill">Kapalı</span>'
+        : r.status === 'ok' ? `<span class="pill ok">✓ Uyuldu${r.forced ? ' (' + r.forced + ' mecburi)' : ''}</span>`
+        : r.status === 'err' ? `<span class="pill err">✗ ${r.violated - r.forced} ${r.key === 'placed' ? 'yerleşmeyen' : 'ihlal'}</span>`
+        : `<span class="pill warn">${r.violated - r.forced} esnetildi${r.forced ? ' · ' + r.forced + ' mecburi' : ''}</span>`;
+      const lvTag = r => {
+        const st = r.level === 'HARD' ? 'background:var(--errBg);color:var(--err)' : r.level === 'HIGH' ? 'background:var(--warnBg);color:var(--warn)' : r.level === 'NORMAL' ? 'background:var(--infoBg);color:var(--info)' : 'background:var(--soft)';
+        return `<span class="tag" style="${r.on ? st : 'background:var(--soft);color:var(--mute)'}">${esc(r.levelLabel)}</span>`;
+      };
+      const jumpBtn = it => it.teacherId
+        ? `<button class="btn sm ghost" style="min-height:26px;padding:0 8px" data-act="openTeacherTT" data-id="${esc(it.teacherId)}">Öğretmen programı →</button>`
+        : it.classId ? `<button class="btn sm ghost" style="min-height:26px;padding:0 8px" data-act="openClassTT" data-id="${esc(it.classId)}">Sınıf programı →</button>` : '';
+      const jumpBtn2 = it => (it.teacherId && it.classId) ? `<button class="btn sm ghost" style="min-height:26px;padding:0 8px" data-act="openClassTT" data-id="${esc(it.classId)}">Sınıf →</button>` : '';
+      const active = R.rules.filter(r => r.on && r.checked);
+      const problems = active.filter(r => r.status === 'err' || r.status === 'warn');
+      const ovCol = pctCol(R.overallPct);
+      const head = `<div class="row" style="justify-content:space-between;gap:10px;align-items:flex-start;flex-wrap:wrap">
+          <div style="min-width:0">
+            <h2>${full ? 'Kural ve Kısıt Uyum Analizi' : 'Dağıtım Kural ve Kısıt Uyum Özeti'}</h2>
+            <p class="small muted" style="margin-top:3px">Yerleşen ${R.placedBlocks}/${R.totalBlocks} blok · ${R.placedHours}/${R.totalHours} ders saati üzerinden Kural ve Kısıt Yönetimi ile öğretmen sınırlarının gerçekleşen programa uyumu.</p>
+          </div>
+          <div style="text-align:right">
+            <div style="font-size:28px;font-weight:800;line-height:1;color:${ovCol}">%${R.overallPct}</div>
+            <div class="small muted">genel uyum skoru</div>
+          </div>
+        </div>
+        <div class="bar" style="margin-top:8px"><i style="width:${Math.max(0, Math.min(100, R.overallPct))}%;background:${ovCol}"></i></div>
+        <div class="tray" style="margin-top:10px">
+          <span class="pill ${R.hardPassed === R.hardTotal ? 'ok' : 'err'}">Zorunlu kısıtlar: ${R.hardPassed}/${R.hardTotal}</span>
+          <span class="pill ${R.softPassed === R.softTotal ? 'ok' : 'warn'}">Esnek kurallar tam uyum: ${R.softPassed}/${R.softTotal}</span>
+          ${R.flexCount ? `<span class="pill warn">${R.flexCount} esnetilen durum</span>` : ''}
+          ${R.forcedCount ? `<span class="pill" title="Kapalı günler veya blok sayısı nedeniyle matematiksel olarak kaçınılmaz">${R.forcedCount} mecburi istisna</span>` : ''}
+        </div>`;
+      if (!full) {
+        const top = problems.slice(0, 4);
+        return `<div class="card" id="ruleComplianceMini" style="margin-bottom:10px;padding:12px 16px">${head}
+          ${top.length ? `<div class="diag" style="margin-top:10px;gap:6px">${top.map(r => `<div class="row" style="justify-content:space-between;gap:8px;background:var(--soft);border-radius:9px;padding:6px 10px">
+              <span class="small"><b>${esc(r.title)}</b> · ${r.satisfied}/${r.checked} ${esc(r.unit)} (%${r.pct})</span>${stPill(r)}</div>`).join('')}</div>`
+            : `<div class="msg ok" style="margin-top:10px"><span class="ic">✓</span><div><b>Tüm aktif kurallara uyuldu.</b> ${active.length} kural/kısıt denetlendi; esnetilen kural yok${R.forcedCount ? ` (${R.forcedCount} mecburi istisna kapalı günlerden kaynaklanıyor)` : ''}.</div><span></span></div>`}
+          <div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn sm pri" data-act="goCompliance">Detaylı Kural Uyum Raporunu Aç →</button></div>
+        </div>`;
+      }
+      const rows = R.rules.map(r => {
+        const col = r.status === 'off' ? 'var(--mute)' : r.status === 'ok' ? 'var(--ok)' : pctCol(r.pct);
+        const det = r.items.length ? `<details style="margin-top:6px"><summary class="small" style="cursor:pointer">Ayrıntılar (${r.violated > r.items.length ? r.items.length + '+ / ' + r.violated : r.items.length})</summary>
+            <div class="diag" style="gap:4px;margin-top:6px;max-height:260px;overflow:auto">${r.items.map(it => `<div class="row" style="justify-content:space-between;gap:8px;background:${it.forced ? 'var(--soft)' : 'var(--paper)'};border:1px solid var(--line);border-radius:8px;padding:4px 8px">
+              <span class="small">${it.forced ? '<span class="tag" style="background:var(--soft)">Mecburi</span> ' : ''}${esc(it.text)}</span><span class="row" style="gap:4px;flex-wrap:nowrap">${jumpBtn(it)}${jumpBtn2(it)}</span></div>`).join('')}</div></details>` : '';
+        return `<tr>
+          <td style="min-width:260px"><b>${esc(r.title)}</b><div class="small muted">${esc(r.desc)}${r.key === 'gaps' && r.totalGaps != null ? ` Toplam pencere: ${r.totalGaps}.` : ''}</div>${det}</td>
+          <td>${lvTag(r)}</td>
+          <td class="n" style="white-space:nowrap">${r.on ? `<b>${r.satisfied}</b>/${r.checked}` : '—'}<div class="small muted">${esc(r.unit)}</div></td>
+          <td style="min-width:120px">${r.on && r.checked ? `<b style="color:${col}">%${r.pct}</b><div class="bar" style="margin-top:4px"><i style="width:${r.pct}%;background:${col}"></i></div>` : `<span class="small muted">${r.on ? 'Denetlenecek durum yok' : 'Kural kapalı'}</span>`}</td>
+          <td>${r.on && r.checked ? stPill(r) : stPill(Object.assign({}, r, { status: r.on ? 'ok' : 'off', forced: 0 }))}</td>
+        </tr>`;
+      }).join('');
+      return `<div class="card" id="ruleCompliance" style="margin-bottom:14px">${head}
+        <div class="msg info" style="margin-top:10px"><span class="ic">i</span><div><b>Nasıl okunur?</b> <b>Zorunlu</b> kısıtlarda her ihlal hatadır. <b>Yüksek/Normal/Tercih</b> düzeyindeki kurallar çözücü tarafından gerektiğinde esnetilebilir; burada kaç kez esnetildiği görülür. <b>Mecburi</b> istisnalar kapalı günler veya blok sayısı nedeniyle matematiksel olarak kaçınılmaz olduğundan skoru düşürmez. Kural düzeylerini <b>Kural ve Kısıt Yönetimi</b> menüsünden değiştirebilirsiniz.</div><button class="btn sm" data-step="constraints">Kuralları Aç →</button></div>
+        <div class="scroll" style="margin-top:10px"><table class="tbl"><thead><tr><th>Kural / Kısıt</th><th>Düzey</th><th class="n">Uyulan / Denetlenen</th><th>Uyum</th><th>Durum</th></tr></thead><tbody>${rows}</tbody></table></div>
+      </div>`;
+    }
+
     /* 9. Analiz ve İstatistikler */
     function vAnalytics() {
       const S = C.S;
       const o = C.getOcc ? C.getOcc() : EP.occ(S), tot = o.m.blocks.length;
-      return C.H('Analiz ve İstatistikler', 'Öğretmen günlük yük dağılımı, boş pencere analizi, ardışık ders sayıları, yük dengeleme önerileri ve sınıf çizelge uyumu. Öğretmen adına tıklayarak programına doğrudan geçebilirsiniz.',
+      return C.H('Analiz ve İstatistikler', 'Dağıtım sonrası kural ve kısıt uyum analizi, öğretmen günlük yük dağılımı, boş pencere analizi, ardışık ders sayıları, yük dengeleme önerileri ve sınıf çizelge uyumu. Öğretmen adına tıklayarak programına doğrudan geçebilirsiniz.',
         `<button class="btn pri" data-act="goQualityReport">Kalite Raporu / Yazdır</button>`) +
+        ruleComplianceCardHtml(true) +
         EP.vQuality(S, o, tot) +
         loadBalanceCardHtml(null, 'Öğretmen Yük Dengeleme Önerileri (Branş & TTKB)') +
         `<div class="card scroll" style="margin-top:14px"><h2 style="margin-bottom:8px">Sınıf Doluluk ve Çizelge Uyumu</h2>
@@ -968,6 +1039,7 @@
     return {
       loadBalanceCardHtml,
       savedPlansCard,
+      ruleComplianceCardHtml,
       vAnalytics,
       vDuty,
       vProje,

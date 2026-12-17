@@ -21,6 +21,8 @@ public class ScheduleConstraintProvider implements ConstraintProvider {
             roomConflict(cf),
             subjectDiffDays(cf),
             subjectPairDiffDay(cf),
+            teacherClassDiffDaysHard(cf),
+            teacherClassNoAdjacentHard(cf),
             parallelGroupSync(cf),
             teacherDailyMax(cf),
             teacherConsecutiveMax(cf),
@@ -28,6 +30,12 @@ public class ScheduleConstraintProvider implements ConstraintProvider {
             // MEDIUM constraints
             lunchAcrossSoft(cf),
             // SOFT constraints
+            subjectDiffDaysSoft(cf),
+            subjectPairDiffDaySoft(cf),
+            teacherClassDiffDaysSoft(cf),
+            teacherClassNoAdjacentSoft(cf),
+            softSlotAndHeavyMorning(cf),
+            teacherFreeDaysTarget(cf),
             teacherPreferredFree(cf),
             teacherAvoidDay(cf),
             teacherDailyGaps(cf),
@@ -85,6 +93,27 @@ public class ScheduleConstraintProvider implements ConstraintProvider {
             .filter((a, b) -> a.getPairConflictSubjects().contains(b.getSubjectKey()))
             .penalize(HardMediumSoftScore.ONE_HARD)
             .asConstraint("subjectPairDiffDay");
+    }
+
+    private Constraint teacherClassDiffDaysHard(ConstraintFactory cf) {
+        return cf.forEach(LessonBlock.class)
+            .filter(b -> b.isTcDiffHard() && b.getTeacherId() != null && !b.getTeacherId().isEmpty())
+            .groupBy(b -> b.getTeacherId() + "|" + b.getClassId(),
+                     b -> b.getTimeslot().getDay(),
+                     ConstraintCollectors.toList())
+            .filter((tcKey, day, list) -> list.size() > list.get(0).getTcHardCap())
+            .penalize(HardMediumSoftScore.ONE_HARD, (tcKey, day, list) -> list.size() - list.get(0).getTcHardCap())
+            .asConstraint("teacherClassDiffDaysHard");
+    }
+
+    private Constraint teacherClassNoAdjacentHard(ConstraintFactory cf) {
+        return cf.forEachUniquePair(LessonBlock.class,
+                Joiners.equal(LessonBlock::getTeacherId),
+                Joiners.equal(LessonBlock::getClassId),
+                Joiners.equal(b -> b.getTimeslot().getDay()))
+            .filter((a, b) -> a.isTcGapHard() && a.getTeacherId() != null && !a.getTeacherId().isEmpty() && a.isAdjacentTo(b))
+            .penalize(HardMediumSoftScore.ONE_HARD)
+            .asConstraint("teacherClassNoAdjacentHard");
     }
 
     private Constraint parallelGroupSync(ConstraintFactory cf) {
@@ -175,6 +204,79 @@ public class ScheduleConstraintProvider implements ConstraintProvider {
             .asConstraint("lunchAcrossSoft");
     }
 
+    private Constraint subjectDiffDaysSoft(ConstraintFactory cf) {
+        return cf.forEachUniquePair(LessonBlock.class,
+                Joiners.equal(LessonBlock::getAssignmentId),
+                Joiners.equal(b -> b.getTimeslot().getDay()))
+            .filter((a, b) -> !a.isDiffDaysHard() && a.getDiffDaysSoftWeight() > 0 && !a.isAllowMultipleSameDay())
+            .penalize(HardMediumSoftScore.ONE_SOFT, (a, b) -> a.getDiffDaysSoftWeight())
+            .asConstraint("subjectDiffDaysSoft");
+    }
+
+    private Constraint subjectPairDiffDaySoft(ConstraintFactory cf) {
+        return cf.forEachUniquePair(LessonBlock.class,
+                Joiners.equal(LessonBlock::getClassId),
+                Joiners.equal(b -> b.getTimeslot().getDay()))
+            .filter((a, b) -> a.getSoftPairWeight(b.getSubjectKey()) > 0)
+            .penalize(HardMediumSoftScore.ONE_SOFT, (a, b) -> a.getSoftPairWeight(b.getSubjectKey()))
+            .asConstraint("subjectPairDiffDaySoft");
+    }
+
+    private Constraint teacherClassDiffDaysSoft(ConstraintFactory cf) {
+        return cf.forEach(LessonBlock.class)
+            .filter(b -> !b.isTcDiffHard() && b.getTcDiffSoftWeight() > 0 && b.getTeacherId() != null && !b.getTeacherId().isEmpty())
+            .groupBy(b -> b.getTeacherId() + "|" + b.getClassId(),
+                     b -> b.getTimeslot().getDay(),
+                     ConstraintCollectors.toList())
+            .filter((tcKey, day, list) -> list.size() > 1)
+            .penalize(HardMediumSoftScore.ONE_SOFT, (tcKey, day, list) -> (list.size() - 1) * list.get(0).getTcDiffSoftWeight())
+            .asConstraint("teacherClassDiffDaysSoft");
+    }
+
+    private Constraint teacherClassNoAdjacentSoft(ConstraintFactory cf) {
+        return cf.forEachUniquePair(LessonBlock.class,
+                Joiners.equal(LessonBlock::getTeacherId),
+                Joiners.equal(LessonBlock::getClassId),
+                Joiners.equal(b -> b.getTimeslot().getDay()))
+            .filter((a, b) -> !a.isTcGapHard() && a.getTcGapSoftWeight() > 0
+                && a.getTeacherId() != null && !a.getTeacherId().isEmpty() && a.isAdjacentTo(b))
+            .penalize(HardMediumSoftScore.ONE_SOFT, (a, b) -> a.getTcGapSoftWeight())
+            .asConstraint("teacherClassNoAdjacentSoft");
+    }
+
+    private Constraint softSlotAndHeavyMorning(ConstraintFactory cf) {
+        return cf.forEach(LessonBlock.class)
+            .filter(b -> b.countSoftForbidAndHeavyPenalty() > 0)
+            .penalize(HardMediumSoftScore.ONE_SOFT, LessonBlock::countSoftForbidAndHeavyPenalty)
+            .asConstraint("softSlotAndHeavyMorning");
+    }
+
+    private Constraint teacherFreeDaysTarget(ConstraintFactory cf) {
+        return cf.forEach(LessonBlock.class)
+            .filter(b -> b.getTeacherId() != null && !b.getTeacherId().isEmpty() && b.getTeacherWantFreeDays() > 0)
+            .groupBy(LessonBlock::getTeacherId, ConstraintCollectors.toList())
+            .filter((tid, list) -> countExcessWorkingDays(list) > 0)
+            .penalize(HardMediumSoftScore.ofSoft(32), (tid, list) -> countExcessWorkingDays(list))
+            .asConstraint("teacherFreeDaysTarget");
+    }
+
+    private static int countExcessWorkingDays(List<LessonBlock> list) {
+        if (list.isEmpty()) return 0;
+        int D = Math.max(1, list.get(0).getDaysPerWeek());
+        int want = list.get(0).getTeacherWantFreeDays();
+        boolean[] seen = new boolean[D];
+        int active = 0;
+        for (LessonBlock b : list) {
+            int d = b.getTimeslot().getDay();
+            if (d >= 0 && d < D && !seen[d]) {
+                seen[d] = true;
+                active++;
+            }
+        }
+        int targetMax = Math.max(1, D - want);
+        return Math.max(0, active - targetMax);
+    }
+
     private Constraint teacherPreferredFree(ConstraintFactory cf) {
         return cf.forEach(LessonBlock.class)
             .filter(b -> b.countPreferredFreeViolations() > 0)
@@ -195,7 +297,7 @@ public class ScheduleConstraintProvider implements ConstraintProvider {
             .groupBy(LessonBlock::getTeacherId,
                      b -> b.getTimeslot().getDay(),
                      ConstraintCollectors.toList())
-            .penalize(HardMediumSoftScore.ofSoft(10), (tid, day, list) -> computeGaps(list))
+            .penalize(HardMediumSoftScore.ofSoft(42), (tid, day, list) -> computeGaps(list))
             .asConstraint("teacherDailyGaps");
     }
 
@@ -205,7 +307,7 @@ public class ScheduleConstraintProvider implements ConstraintProvider {
             .groupBy(LessonBlock::getClassId,
                      b -> b.getTimeslot().getDay(),
                      ConstraintCollectors.toList())
-            .penalize(HardMediumSoftScore.ofSoft(4), (cid, day, list) -> computeGaps(list))
+            .penalize(HardMediumSoftScore.ofSoft(14), (cid, day, list) -> computeGaps(list))
             .asConstraint("classDailyGaps");
     }
 

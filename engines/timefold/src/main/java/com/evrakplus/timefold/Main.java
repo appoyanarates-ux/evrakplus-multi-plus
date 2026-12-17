@@ -29,6 +29,13 @@ public class Main {
         } catch (Exception ignored) {}
     }
 
+    private static int softWeight(String level, int highW, int normW, int prefW) {
+        String lv = level == null ? "NORMAL" : level.toUpperCase(Locale.ROOT);
+        if ("HIGH".equals(lv)) return highW;
+        if ("PREFERENCE".equals(lv)) return prefW;
+        return normW;
+    }
+
     private static Map<String, Object> extractPlacements(ScheduleSolution sol) {
         Map<String, Object> placements = new LinkedHashMap<>();
         if (sol == null || sol.getBlocks() == null) return placements;
@@ -75,27 +82,89 @@ public class Main {
         for (JsonNode c : root.path("classes")) classMap.put(c.get("id").asText(), c);
 
         boolean diffDaysHard = false;
+        int diffDaysSoftWeight = 0;
         boolean lunchHard = false;
+        boolean tcDiffHard = false;
+        int tcDiffSoftWeight = 0;
+        boolean tcGapHard = false;
+        int tcGapSoftWeight = 0;
+        boolean heavyHard = false;
+        int heavySoftWeight = 0;
+        int heavyLateStart = Math.max(1, P - 2);
+        Set<String> heavySubjects = new HashSet<>();
         Map<String, Set<Integer>> forbidMap = new HashMap<>();
+        Map<String, Map<Integer, Integer>> softForbidMap = new HashMap<>();
         Map<String, Set<String>> pairMap = new HashMap<>();
+        Map<String, Map<String, Integer>> softPairMap = new HashMap<>();
 
         for (JsonNode c : root.path("constraints")) {
             String type = c.path("type").asText();
-            String level = c.path("level").asText("HARD");
-            if ("subject_diff_days".equals(type) && "HARD".equals(level)) diffDaysHard = true;
-            if ("block_no_across_lunch".equals(type) && "HARD".equals(level)) lunchHard = true;
-            if ("subject_forbid_periods".equals(type) && "HARD".equals(level)) {
+            String level = c.path("level").asText("HARD").toUpperCase(Locale.ROOT);
+            if ("subject_diff_days".equals(type)) {
+                if ("HARD".equals(level)) diffDaysHard = true;
+                else diffDaysSoftWeight = Math.max(diffDaysSoftWeight, softWeight(level, 28, 13, 6));
+            } else if ("block_no_across_lunch".equals(type)) {
+                if ("HARD".equals(level)) lunchHard = true;
+            } else if ("subject_forbid_periods".equals(type)) {
                 String sk = c.path("params").path("subjectKey").asText();
-                Set<Integer> ps = forbidMap.computeIfAbsent(sk, k -> new HashSet<>());
-                for (JsonNode p : c.path("params").path("periods")) ps.add(p.asInt());
-            }
-            if ("subject_pair_diff_day".equals(type) && "HARD".equals(level)) {
+                if (!sk.isEmpty()) {
+                    if ("HARD".equals(level)) {
+                        Set<Integer> ps = forbidMap.computeIfAbsent(sk, k -> new HashSet<>());
+                        for (JsonNode p : c.path("params").path("periods")) ps.add(p.asInt());
+                    } else {
+                        int w = softWeight(level, 25, 12, 5);
+                        Map<Integer, Integer> pm = softForbidMap.computeIfAbsent(sk, k -> new HashMap<>());
+                        for (JsonNode p : c.path("params").path("periods")) pm.merge(p.asInt(), w, Integer::sum);
+                    }
+                }
+            } else if ("subject_pair_diff_day".equals(type)) {
                 String sa = c.path("params").path("subjectA").asText();
                 String sb = c.path("params").path("subjectB").asText();
                 if (!sa.isEmpty() && !sb.isEmpty()) {
-                    pairMap.computeIfAbsent(sa, k -> new HashSet<>()).add(sb);
-                    pairMap.computeIfAbsent(sb, k -> new HashSet<>()).add(sa);
+                    if ("HARD".equals(level)) {
+                        pairMap.computeIfAbsent(sa, k -> new HashSet<>()).add(sb);
+                        pairMap.computeIfAbsent(sb, k -> new HashSet<>()).add(sa);
+                    } else {
+                        int w = softWeight(level, 26, 13, 6);
+                        softPairMap.computeIfAbsent(sa, k -> new HashMap<>()).merge(sb, w, Math::max);
+                        softPairMap.computeIfAbsent(sb, k -> new HashMap<>()).merge(sa, w, Math::max);
+                    }
                 }
+            } else if ("teacher_class_diff_days".equals(type)) {
+                if ("HARD".equals(level)) tcDiffHard = true;
+                else tcDiffSoftWeight = Math.max(tcDiffSoftWeight, softWeight(level, 28, 14, 6));
+            } else if ("teacher_class_no_adjacent".equals(type)) {
+                if ("HARD".equals(level)) tcGapHard = true;
+                else tcGapSoftWeight = Math.max(tcGapSoftWeight, softWeight(level, 65, 30, 12));
+            } else if ("heavy_subjects_morning".equals(type) && P >= 5) {
+                for (JsonNode sk : c.path("params").path("subjectKeys")) heavySubjects.add(sk.asText());
+                int ls = c.path("params").path("lateStartPeriod").asInt(P - 2);
+                heavyLateStart = Math.max(1, Math.min(P - 1, ls));
+                if ("HARD".equals(level)) heavyHard = true;
+                else heavySoftWeight = Math.max(heavySoftWeight, softWeight(level, 14, 7, 3));
+            }
+        }
+        if (diffDaysHard) diffDaysSoftWeight = 0;
+        if (tcDiffHard) tcDiffSoftWeight = 0;
+        if (tcGapHard) tcGapSoftWeight = 0;
+
+        Map<String, Integer> tcBlockTotals = new HashMap<>();
+        Map<String, Integer> classHeavyHours = new HashMap<>();
+        for (JsonNode bNode : root.path("blocks")) {
+            String tid = bNode.path("teacherId").isNull() ? "" : bNode.path("teacherId").asText("");
+            String cid = bNode.get("classId").asText();
+            if (!tid.isEmpty()) tcBlockTotals.merge(tid + "|" + cid, 1, Integer::sum);
+            String sk = bNode.get("subjectKey").asText();
+            if (heavySubjects.contains(sk)) classHeavyHours.merge(cid, bNode.path("length").asInt(1), Integer::sum);
+        }
+        Set<String> classHeavyFitHard = new HashSet<>();
+        if (heavyHard && !heavySubjects.isEmpty()) {
+            for (Map.Entry<String, JsonNode> en : classMap.entrySet()) {
+                Set<String> cl = new HashSet<>();
+                for (JsonNode s : en.getValue().path("closedSlots")) cl.add(s.asText());
+                int cap = 0;
+                for (int d = 0; d < D; d++) for (int p = 0; p < heavyLateStart; p++) if (!cl.contains(d + "-" + p)) cap++;
+                if (classHeavyHours.getOrDefault(en.getKey(), 0) <= cap) classHeavyFitHard.add(en.getKey());
             }
         }
 
@@ -126,10 +195,22 @@ public class Main {
             lb.setRoomId(bNode.path("roomId").isNull() ? null : bNode.path("roomId").asText(null));
             lb.setAllowMultipleSameDay(bNode.path("allowMultipleSameDay").asBoolean(false));
             lb.setForbidAcrossLunch(bNode.path("forbidAcrossLunch").asBoolean(true));
+            lb.setDaysPerWeek(D);
             lb.setPeriodsPerDay(P);
             lb.setLunchAfterPeriod(lunchAfter);
             lb.setLunchHard(lunchHard);
             lb.setDiffDaysHard(diffDaysHard && lb.getBlockCount() <= D);
+            lb.setDiffDaysSoftWeight(lb.getBlockCount() <= D ? diffDaysSoftWeight : 0);
+            int tcTot = lb.getTeacherId() != null ? tcBlockTotals.getOrDefault(lb.getTeacherId() + "|" + lb.getClassId(), 0) : 0;
+            lb.setTcDiffHard(tcDiffHard && tcTot >= 2);
+            lb.setTcDiffSoftWeight(tcTot >= 2 ? tcDiffSoftWeight : 0);
+            lb.setTcHardCap(Math.max(1, (tcTot + D - 1) / D));
+            lb.setTcGapHard(tcGapHard && tcTot >= 2);
+            lb.setTcGapSoftWeight(tcTot >= 2 ? tcGapSoftWeight : 0);
+            boolean isHeavy = heavySubjects.contains(lb.getSubjectKey());
+            lb.setHeavySubject(isHeavy);
+            lb.setHeavySoftWeight(isHeavy ? heavySoftWeight : 0);
+            lb.setHeavyLateStart(heavyLateStart);
 
             Set<String> forbidden = new HashSet<>();
             JsonNode cls = classMap.get(lb.getClassId());
@@ -149,23 +230,32 @@ public class Main {
             if (tch != null) {
                 lb.setTeacherDmax(tch.path("dmax").asInt(P));
                 lb.setTeacherCmax(tch.path("cmax").asInt(0));
+                lb.setTeacherWantFreeDays(Math.max(0, Math.min(D - 1, tch.path("wantFreeDays").asInt(0))));
                 for (JsonNode s : tch.path("closedSlots")) forbidden.add(s.asText());
                 for (JsonNode s : tch.path("preferredFreeSlots")) prefFree.add(s.asText());
                 for (JsonNode d : tch.path("avoidDays")) avoidDays.add(d.asInt());
             } else {
                 lb.setTeacherDmax(P);
                 lb.setTeacherCmax(0);
+                lb.setTeacherWantFreeDays(0);
             }
 
             Set<Integer> forbidP = forbidMap.getOrDefault(lb.getSubjectKey(), Collections.emptySet());
             for (int d = 0; d < D; d++) {
                 for (int fp : forbidP) forbidden.add(d + "-" + fp);
             }
+            if (isHeavy && classHeavyFitHard.contains(lb.getClassId())) {
+                for (int d = 0; d < D; d++) {
+                    for (int lp = heavyLateStart; lp < P; lp++) forbidden.add(d + "-" + lp);
+                }
+            }
 
             lb.setForbiddenSlots(forbidden);
             lb.setPreferredFreeSlots(prefFree);
             lb.setAvoidDays(avoidDays);
             lb.setPairConflictSubjects(pairMap.getOrDefault(lb.getSubjectKey(), Collections.emptySet()));
+            lb.setSoftForbiddenPeriods(softForbidMap.getOrDefault(lb.getSubjectKey(), Collections.emptyMap()));
+            lb.setSoftPairSubjects(softPairMap.getOrDefault(lb.getSubjectKey(), Collections.emptyMap()));
 
             // Kilitli dersler (@PlanningPin) veya mevcut gecerli cizelgeden baslangic cozumu (hint)
             if (bNode.path("locked").asBoolean(false) && !bNode.path("lockedPlacement").isNull()) {

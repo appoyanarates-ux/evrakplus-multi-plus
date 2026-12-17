@@ -712,6 +712,72 @@
       <div class="sig">${sigL(S)}${sigR(S)}</div></section>`;
   }
 
+  function docQuality(S) {
+    const D = +S.school.D || 5, q = EP.quality(S);
+    const totalGaps = q.reduce((a, x) => a + x.gaps, 0), prefVio = q.reduce((a, x) => a + x.pv, 0);
+    const R = typeof EP.analyzeRuleCompliance === 'function' ? EP.analyzeRuleCompliance(S) : null;
+    const stTxt = r => !r.on ? 'Kapalı'
+      : !r.checked ? 'Denetlenecek durum yok'
+      : r.status === 'ok' ? ('Tam Uyum' + (r.forced ? ` (${r.forced} mecburi istisna)` : ''))
+      : r.status === 'err' ? `${r.violated - r.forced} ihlal`
+      : `${r.violated - r.forced} esnetildi${r.forced ? ` · ${r.forced} mecburi` : ''}`;
+    const compBlock = R && R.hasSchedule ? `
+      <div style="margin:6px 0 8px;padding:6px 10px;border:1px solid #333;background:#f8fafc;font-size:11px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <span><b>Genel Kural Uyum Skoru:</b> %${R.overallPct}</span>
+        <span><b>Yerleşen:</b> ${R.placedBlocks}/${R.totalBlocks} blok (${R.placedHours}/${R.totalHours} saat)</span>
+        <span><b>Zorunlu Kısıtlar:</b> ${R.hardPassed}/${R.hardTotal}</span>
+        <span><b>Esnek Kurallar:</b> ${R.softPassed}/${R.softTotal} tam uyum</span>
+        <span><b>Toplam Pencere:</b> ${totalGaps} saat</span>
+      </div>
+      <div style="font-weight:700;font-size:11.5px;margin:8px 0 4px">1. KURAL VE KISIT UYUM ANALİZİ</div>
+      <table class="g" style="font-size:10.5px;margin-bottom:10px">
+        <thead><tr>
+          <th style="text-align:left;padding-left:6px"><b>Kural / Kısıt</b></th>
+          <th style="width:92px"><b>Düzey</b></th>
+          <th style="width:110px"><b>Uyulan / Denetlenen</b></th>
+          <th style="width:58px"><b>Oran</b></th>
+          <th style="width:138px"><b>Durum</b></th>
+        </tr></thead>
+        <tbody>${R.rules.map(r => `<tr>
+          <td style="text-align:left;padding:3px 6px;height:auto"><b>${EP.esc(r.title)}</b>${r.items && r.items.length ? `<div style="font-size:9.5px;color:#444;margin-top:2px">${r.items.slice(0, 4).map(it => (it.forced ? '[Mecburi] ' : '• ') + EP.esc(it.text)).join(' | ')}${r.items.length > 4 ? ` (+${r.items.length - 4} kayıt)` : ''}</div>` : ''}</td>
+          <td class="c" style="height:auto">${EP.esc(r.levelLabel)}</td>
+          <td class="c" style="height:auto">${r.on && r.checked ? `${r.satisfied}/${r.checked} ${EP.esc(r.unit)}` : '—'}</td>
+          <td class="c" style="height:auto"><b>${r.on && r.checked ? '%' + r.pct : '—'}</b></td>
+          <td class="c" style="height:auto">${EP.esc(stTxt(r))}</td>
+        </tr>`).join('')}</tbody>
+      </table>` : '<p class="note">Henüz dağıtılmış bir ders programı bulunmuyor.</p>';
+
+    return `<section class="doc portrait"><div class="ttl">${EP.esc(upTR(kurumAdi(S)))} MÜDÜRLÜĞÜ<br>${EP.esc(S.school.year || '')} EĞİTİM ÖĞRETİM YILI DERS DAĞITIM KALİTE VE KURAL UYUM RAPORU</div>
+      ${compBlock}
+      <div style="font-weight:700;font-size:11.5px;margin:8px 0 4px">2. ÖĞRETMEN HAFTALIK YÜK, GÜNLÜK DAĞILIM VE BOŞ PENCERE TABLOSU</div>
+      <table class="g" style="font-size:10.5px">
+        <thead><tr>
+          <th style="width:28px"><b>Sıra</b></th>
+          <th style="text-align:left;padding-left:6px"><b>Öğretmen Adı Soyadı</b></th>
+          <th><b>Branş</b></th>
+          <th style="width:44px"><b>Saat</b></th>
+          ${EP.GK.slice(0, D).map(x => `<th style="width:32px"><b>${x}</b></th>`).join('')}
+          <th style="width:36px"><b>Gün</b></th>
+          <th style="width:48px"><b>Pencere</b></th>
+          <th style="width:48px"><b>Ardışık</b></th>
+          <th style="width:48px"><b>Tercih</b></th>
+        </tr></thead>
+        <tbody>${q.map((x, idx) => `<tr>
+          <td class="c" style="height:22px">${idx + 1}</td>
+          <td style="text-align:left;padding-left:6px;height:22px"><b>${EP.esc(x.t.name)}</b></td>
+          <td class="c" style="height:22px">${EP.esc(x.t.branch || '')}</td>
+          <td class="c" style="height:22px"><b>${x.load}</b></td>
+          ${x.per.map(n => `<td class="c" style="height:22px;color:${n ? '#000' : '#888'}">${n}</td>`).join('')}
+          <td class="c" style="height:22px">${x.days}</td>
+          <td class="c" style="height:22px"><b>${x.gaps}</b></td>
+          <td class="c" style="height:22px">${x.maxc}</td>
+          <td class="c" style="height:22px">${x.pv}</td>
+        </tr>`).join('')}</tbody>
+      </table>
+      <p class="note">Toplam öğretmen boş penceresi: ${totalGaps} saat · Tercihen boş saat esnetmesi: ${prefVio}. Kapalı günler veya toplam blok sayısı nedeniyle matematiksel olarak kaçınılmaz durumlar [Mecburi] olarak işaretlenmiştir ve kural ihlali sayılmaz.</p>
+      <div class="sig">${sigL(S)}${sigR(S)}</div></section>`;
+  }
+
   function checkMonthlyWeekDup(rows, rowIdx, place, names) {
     const row = rows && rows[rowIdx];
     if (!row || !Array.isArray(names) || !names.length) return null;
@@ -788,6 +854,7 @@
     else if (tab === 'ts') raw = docSheet(S, 't', o);
     else if (tab === 'nb') raw = docDuty(S);
     else if (tab === 'ek') raw = docEkDers(S);
+    else if (tab === 'kq') raw = docQuality(S);
     return decorateWatermark(raw, wm);
   }
 
@@ -963,13 +1030,12 @@ body{margin:0;background:#fff}.doc{width:auto!important;min-height:0!important;p
         <label class="f">Kağıt boyutu<select data-rep="paper"><option value="A4" ${r.paper !== 'A3' ? 'selected' : ''}>A4</option><option value="A3" ${r.paper === 'A3' ? 'selected' : ''}>A3 (Geniş Çarşaf)</option></select></label>
       </div></details>`;
 
-    if (tab === 'kq') return head + tabs + vQuality(S, o, tot);
-    if (!tot && tab !== 'nb' && tab !== 'ek') return head + tabs + sets + '<div class="empty">Önce ders ekleyip dağıtım yapın.</div>';
+    if (!tot && tab !== 'nb' && tab !== 'ek' && tab !== 'kq') return head + tabs + sets + '<div class="empty">Önce ders ekleyip dağıtım yapın.</div>';
 
     // Sınıflar ve Öğretmenler için ayrı ayrı WhatsApp Görseli kartı
     const waClsId = S.ui.waCls && S.classes.some(c => c.id === S.ui.waCls) ? S.ui.waCls : (S.classes[0] ? S.classes[0].id : '');
     const waTchId = S.ui.waTch && S.teachers.some(t => t.id === S.ui.waTch) ? S.ui.waTch : (S.teachers[0] ? S.teachers[0].id : '');
-    const waCard = tab !== 'nb' ? `<div class="card" style="margin-bottom:12px;padding:12px 16px">
+    const waCard = (tab !== 'nb' && tab !== 'kq') ? `<div class="card" style="margin-bottom:12px;padding:12px 16px">
       <div class="row" style="justify-content:space-between;margin-bottom:8px">
         <div>
           <h3 style="margin:0">WhatsApp Görselleri (.png) — Sınıflar ve Öğretmenler Ayrı Ayrı</h3>
@@ -1015,6 +1081,11 @@ body{margin:0;background:#fff}.doc{width:auto!important;min-height:0!important;p
       ctl = `<button class="btn pri" data-act="exPdf">Ek Ders PDF İndir (.pdf)</button>
         <button class="btn" data-act="exPrint">Yazdır</button>
         <button class="btn" data-act="exWord">Word (.doc)</button>`;
+    } else if (tab === 'kq') {
+      ctl = `<button class="btn pri" data-act="exPdf">Kalite &amp; Uyum Raporu PDF İndir (.pdf)</button>
+        <button class="btn" data-act="exPrint">Yazdır</button>
+        <button class="btn" data-act="exWord">Word (.doc)</button>`;
+      extraCard = `<div style="margin-bottom:12px">${vQuality(S, o, tot)}</div>`;
     } else if (tab === 'nb') {
       const pl = dutyPlaces(S), adm = (S.duty && S.duty.admin) || {}, D = +S.school.D;
       const vpNames = [...new Set([...myList(S).map(m => m.name), S.school.mudurYardimcisi, ...S.teachers.filter(t => t.role === 'mudur_yardimcisi').map(t => t.name)].filter(Boolean))];
@@ -1456,7 +1527,7 @@ body{margin:0;background:#fff}.doc{width:auto!important;min-height:0!important;p
     DOC_CSS, RTABS, DUTY_STRATEGIES, AY_AD, rep, donemText, myList, dutyOf, dutyPlaces,
     staffAdminKind, isDutyExempt, dutyExemptReason, clubOptions, clubAuto,
     teacherDailyLoads, defaultYearMonth, dutyClosedSet, toggleDutyClosedDate, clearMonthClosedDates, mebHolidaysForMonth, applyMebHolidaysForMonth, checkMonthlyWeekDup, buildMonthlyDuty, docMonthlyDuty,
-    computeEkDers, docEkDers, docClass, docTeacher, docSheet, docDuty, dutyAuto, docsFor, docFile,
+    computeEkDers, docEkDers, docQuality, docClass, docTeacher, docSheet, docDuty, dutyAuto, docsFor, docFile,
     csvExport, excelExport, wordExport, pngCanvas, buildZipBytes, evaluateSavedPlan, compareSavedPlans, diffSchedules, vQuality, vRapor
   });
 })(typeof window !== 'undefined' ? window : globalThis);

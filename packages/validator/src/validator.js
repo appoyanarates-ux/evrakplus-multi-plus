@@ -52,6 +52,34 @@ export function validateSchedule(solverInput, placements = {}, rawStatus = Solve
   const lunchRule = constraints.find(c => c.type === 'block_no_across_lunch');
   const forbidRules = constraints.filter(c => c.type === 'subject_forbid_periods');
   const pairRules = constraints.filter(c => c.type === 'subject_pair_diff_day');
+  const tcDiffRule = constraints.find(c => c.type === 'teacher_class_diff_days');
+  const tcGapRule = constraints.find(c => c.type === 'teacher_class_no_adjacent');
+  const heavyRule = constraints.find(c => c.type === 'heavy_subjects_morning');
+  const heavySet = new Set(heavyRule && P >= 5 ? (heavyRule.params?.subjectKeys || []).map(String) : []);
+  const heavyLateStart = heavyRule && P >= 5 ? Math.max(1, Math.min(P - 1, Number(heavyRule.params?.lateStartPeriod ?? (P - 2)))) : P;
+  const classHeavyForcedMin = new Map();
+  const classHeavyFitHard = new Set();
+  if (heavySet.size > 0 && heavyLateStart < P) {
+    for (const c of solverInput.classes) {
+      const cl = new Set(c.closedSlots || []);
+      let earlyCap = 0;
+      for (let d = 0; d < D; d++) for (let p = 0; p < heavyLateStart; p++) if (!cl.has(`${d}-${p}`)) earlyCap++;
+      const hh = solverInput.blocks.filter(b => b.classId === c.id && heavySet.has(b.subjectKey)).reduce((s, b) => s + b.length, 0);
+      classHeavyForcedMin.set(c.id, Math.max(0, hh - earlyCap));
+      if (hh <= earlyCap) classHeavyFitHard.add(c.id);
+    }
+  }
+  const classHeavyLatePlaced = new Map();
+
+  const tcTotalBlocks = new Map(); // `${tid}|${cid}` -> total block count
+  const tcDayBlocks = new Map();   // `${tid}|${cid}|${d}` -> Array<{ blockId, start, end, subjectKey }>
+  for (const b of solverInput.blocks) {
+    const tids = [b.teacherId, ...(b.coTeacherIds || [])].filter(Boolean);
+    for (const tid of tids) {
+      const k = `${tid}|${b.classId}`;
+      tcTotalBlocks.set(k, (tcTotalBlocks.get(k) || 0) + 1);
+    }
+  }
 
   // 2. Her bloğu doğrula
   let assignedBlocks = 0;
@@ -101,6 +129,25 @@ export function validateSchedule(solverInput, placements = {}, rawStatus = Solve
         for (let k = 0; k < b.length; k++) {
           if (forbidden.has(p + k)) {
             addViolation(fr.level, 'SUBJECT_FORBID_PERIOD', `Yasaklı ders saati ihlali (${b.subjectKey}, saat=${p + k + 1}).`, { blockId: b.blockId });
+          }
+        }
+      }
+    }
+
+    // Ana / ağır derslerin sabah ve öğle öncesi verimli saatlere önceliklendirilmesi
+    if (heavyRule && heavySet.has(b.subjectKey) && heavyLateStart < P) {
+      for (let k = 0; k < b.length; k++) {
+        if (p + k >= heavyLateStart) {
+          if (heavyRule.level === ConstraintLevel.HARD) {
+            if (classHeavyFitHard.has(b.classId)) {
+              addViolation(ConstraintLevel.HARD, 'HEAVY_SUBJECT_LATE', `Ana ders (${b.subjectKey}) son saatlere yerleştirilmiş (saat=${p + k + 1}).`, { blockId: b.blockId, classId: b.classId });
+            }
+          } else {
+            const prevCnt = classHeavyLatePlaced.get(b.classId) || 0;
+            classHeavyLatePlaced.set(b.classId, prevCnt + 1);
+            if (prevCnt + 1 > (classHeavyForcedMin.get(b.classId) || 0)) {
+              addViolation(heavyRule.level, 'HEAVY_SUBJECT_LATE', `Ana ders (${b.subjectKey}) son saatlere düştü (saat=${p + k + 1}).`, { blockId: b.blockId, classId: b.classId });
+            }
           }
         }
       }
@@ -184,6 +231,10 @@ export function validateSchedule(solverInput, placements = {}, rawStatus = Solve
     for (const tid of allTeacherIds) {
       teacherDayHours.set(`${tid}|${d}`, (teacherDayHours.get(`${tid}|${d}`) || 0) + b.length);
       teacherWeekHours.set(tid, (teacherWeekHours.get(tid) || 0) + b.length);
+      const tcKey = `${tid}|${b.classId}|${d}`;
+      const tcList = tcDayBlocks.get(tcKey) || [];
+      tcList.push({ blockId: b.blockId, start: p, end: p + b.length, subjectKey: b.subjectKey });
+      tcDayBlocks.set(tcKey, tcList);
     }
     if (cls && !b.studentGroupId) {
       classDayHours.set(`${cls.id}|${d}`, (classDayHours.get(`${cls.id}|${d}`) || 0) + b.length);
@@ -227,6 +278,46 @@ export function validateSchedule(solverInput, placements = {}, rawStatus = Solve
         if ((classSubjDays.get(`${cls.id}|${a}|${d}`) || 0) > 0 &&
             (classSubjDays.get(`${cls.id}|${b}|${d}`) || 0) > 0) {
           addViolation(pr.level, 'SUBJECT_PAIR_SAME_DAY', `${cls.name} sınıfında ${a} ve ${b} aynı güne (${d}) atanmış.`, { classId: cls.id, day: d });
+        }
+      }
+    }
+  }
+
+  // 4b. Aynı öğretmen - aynı sınıf gün içi tekrar ve art arda gelmeme kuralları
+  if (tcDiffRule || tcGapRule) {
+    for (const [tcKey, list] of tcDayBlocks.entries()) {
+      if (list.length < 2) continue;
+      const [tid, cid, dStr] = tcKey.split('|');
+      const d = Number(dStr);
+      const tName = teacherMap.get(tid)?.name || tid;
+      const cName = classMap.get(cid)?.name || cid;
+
+      if (tcDiffRule) {
+        const totBlk = tcTotalBlocks.get(`${tid}|${cid}`) || list.length;
+        if (tcDiffRule.level === ConstraintLevel.HARD) {
+          const cap = Math.max(1, Math.ceil(totBlk / D));
+          if (list.length > cap) {
+            addViolation(ConstraintLevel.HARD, 'TEACHER_CLASS_SAME_DAY', `${tName} öğretmeni ${cName} sınıfına aynı gün (${d}) ${list.length} kez giriyor (izin verilen: ${cap}).`, { teacherId: tid, classId: cid, day: d });
+          }
+        } else {
+          for (let ex = 0; ex < list.length - 1; ex++) {
+            addViolation(tcDiffRule.level, 'TEACHER_CLASS_SAME_DAY', `${tName} öğretmeni ${cName} sınıfına aynı gün (${d}) birden fazla ayrı dersle giriyor.`, { teacherId: tid, classId: cid, day: d });
+          }
+        }
+      }
+
+      if (tcGapRule) {
+        const sorted = [...list].sort((a, b) => a.start - b.start);
+        for (let idx = 1; idx < sorted.length; idx++) {
+          if (sorted[idx - 1].end === sorted[idx].start) {
+            addViolation(tcGapRule.level, 'TEACHER_CLASS_ADJACENT', `${tName} öğretmeni ${cName} sınıfına aynı gün (${d}) iki ayrı dersi art arda (${sorted[idx - 1].blockId} ve ${sorted[idx].blockId}) veriyor; arada en az 1 saat olmalı.`, {
+              teacherId: tid,
+              classId: cid,
+              day: d,
+              blockA: sorted[idx - 1].blockId,
+              blockB: sorted[idx].blockId
+            });
+          }
         }
       }
     }

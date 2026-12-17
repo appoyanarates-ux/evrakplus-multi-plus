@@ -36,16 +36,51 @@ def solve_instance(data):
     lunch_hard = any(c["type"] == "block_no_across_lunch" and c.get("level") == "HARD" for c in constraints)
     forbid_map = defaultdict(set)
     pair_rules = []
+    tc_diff_hard = False
+    tc_diff_soft_w = 0.0
+    tc_gap_hard = False
+    tc_gap_soft_w = 0.0
+    heavy_set = set()
+    heavy_hard = False
+    heavy_soft_w = 0.0
+    heavy_late_start = max(1, P - 2)
     for c in constraints:
-        if c["type"] == "subject_forbid_periods" and c.get("level") == "HARD":
+        lvl = str(c.get("level") or "HARD").upper()
+        if c["type"] == "subject_forbid_periods" and lvl == "HARD":
             sk = c.get("params", {}).get("subjectKey")
             for pp in c.get("params", {}).get("periods", []):
                 forbid_map[sk].add(int(pp))
-        elif c["type"] == "subject_pair_diff_day" and c.get("level") == "HARD":
+        elif c["type"] == "subject_pair_diff_day" and lvl == "HARD":
             pa = c.get("params", {}).get("subjectA")
             pb = c.get("params", {}).get("subjectB")
             if pa and pb:
                 pair_rules.append((pa, pb))
+        elif c["type"] == "teacher_class_diff_days":
+            if lvl == "HARD":
+                tc_diff_hard = True
+            else:
+                tc_diff_soft_w = max(tc_diff_soft_w, 35.0 if lvl == "HIGH" else 18.0 if lvl == "NORMAL" else 8.0)
+        elif c["type"] == "teacher_class_no_adjacent":
+            if lvl == "HARD":
+                tc_gap_hard = True
+            else:
+                tc_gap_soft_w = max(tc_gap_soft_w, 60.0 if lvl == "HIGH" else 30.0 if lvl == "NORMAL" else 12.0)
+        elif c["type"] == "heavy_subjects_morning" and P >= 5:
+            for sk in c.get("params", {}).get("subjectKeys", []):
+                heavy_set.add(str(sk))
+            heavy_late_start = max(1, min(P - 1, int(c.get("params", {}).get("lateStartPeriod") or (P - 2))))
+            if lvl == "HARD":
+                heavy_hard = True
+            else:
+                heavy_soft_w = max(heavy_soft_w, 16.0 if lvl == "HIGH" else 8.0 if lvl == "NORMAL" else 3.0)
+    class_heavy_fit = set()
+    if heavy_hard and heavy_set:
+        for cid_k, c_obj in classes.items():
+            cl = set(c_obj.get("closedSlots", []))
+            cap = sum(1 for d in range(D) for p in range(heavy_late_start) if f"{d}-{p}" not in cl)
+            hh = sum(int(bb["length"]) for bb in blocks if bb["classId"] == cid_k and bb["subjectKey"] in heavy_set)
+            if hh <= cap:
+                class_heavy_fit.add(cid_k)
 
     h = Highs()
     h.setOptionValue("output_flag", False)
@@ -148,10 +183,12 @@ def solve_instance(data):
                 if lunch_hard and b.get("forbidAcrossLunch", True) and lunch_after > 0:
                     if p < lunch_after and p + length > lunch_after:
                         continue
+                is_heavy = sk in heavy_set
+                enforce_heavy_hard = heavy_hard and is_heavy and (cid in class_heavy_fit)
                 slot_ok = True
                 for k in range(length):
                     slot = f"{d}-{p + k}"
-                    if slot in cls_closed or slot in t_closed or (p + k) in forbid_p:
+                    if slot in cls_closed or slot in t_closed or (p + k) in forbid_p or (enforce_heavy_hard and (p + k) >= heavy_late_start):
                         slot_ok = False
                         break
                 if not slot_ok:
@@ -162,6 +199,8 @@ def solve_instance(data):
                 for k in range(length):
                     if f"{d}-{p + k}" in t_pref_free:
                         cost += 20.0
+                    if is_heavy and heavy_soft_w > 0 and (p + k) >= heavy_late_start:
+                        cost += heavy_soft_w * (1.0 if (p + k) == P - 1 else 0.55)
                 if d in t_avoid_days:
                     cost += 8.0 * length
 
@@ -270,6 +309,45 @@ def solve_instance(data):
                     add_row(-kHighsInf, 0.0, [(c, 1.0) for c in va] + [(ha, -float(len(va)))])
                     add_row(-kHighsInf, 0.0, [(c, 1.0) for c in vb] + [(hb, -float(len(vb)))])
                     add_row(-kHighsInf, 1.0, [(ha, 1.0), (hb, 1.0)])
+
+    # 7b. Ayni ogretmen - ayni sinif gun ici tekrar azaltma ve art arda gelmeme
+    if tc_diff_hard or tc_diff_soft_w > 0 or tc_gap_hard or tc_gap_soft_w > 0:
+        tc_blocks = defaultdict(list)
+        for bi, b in enumerate(blocks):
+            for tid in [t for t in ([b.get("teacherId")] + list(b.get("coTeacherIds", []))) if t]:
+                tc_blocks[(tid, b["classId"])].append(bi)
+        for (_tid, _cid), bi_list in tc_blocks.items():
+            if len(bi_list) < 2:
+                continue
+            if tc_diff_hard or tc_diff_soft_w > 0:
+                cap = max(1, math.ceil(len(bi_list) / D))
+                for d in range(D):
+                    dcols = [col for bi in bi_list for (dd, _pp, _rr), col in x_vars[bi].items() if dd == d]
+                    if len(dcols) > (cap if tc_diff_hard else 1):
+                        if tc_diff_hard:
+                            add_row(-kHighsInf, float(cap), [(c, 1.0) for c in dcols])
+                        else:
+                            ex_col = add_cont(0.0, float(len(bi_list) - 1), cost=tc_diff_soft_w)
+                            add_row(-kHighsInf, 1.0, [(c, 1.0) for c in dcols] + [(ex_col, -1.0)])
+            if tc_gap_hard or tc_gap_soft_w > 0:
+                for d in range(D):
+                    ends_at = defaultdict(list)
+                    starts_at = defaultdict(list)
+                    for bi in bi_list:
+                        blen = int(blocks[bi]["length"])
+                        for (dd, pp, _rr), col in x_vars[bi].items():
+                            if dd == d:
+                                starts_at[pp].append(col)
+                                ends_at[pp + blen - 1].append(col)
+                    for p in range(1, P):
+                        pe = ends_at.get(p - 1)
+                        cs = starts_at.get(p)
+                        if pe and cs:
+                            if tc_gap_hard:
+                                add_row(-kHighsInf, 1.0, [(c, 1.0) for c in pe] + [(c, 1.0) for c in cs])
+                            else:
+                                adj_col = add_cont(0.0, 1.0, cost=tc_gap_soft_w)
+                                add_row(-kHighsInf, 1.0, [(c, 1.0) for c in pe] + [(c, 1.0) for c in cs] + [(adj_col, -1.0)])
 
     # 8. Ogretmen dmax, cmax ve gunluk ders yuku dengeleme
     for tid, t in teachers.items():
