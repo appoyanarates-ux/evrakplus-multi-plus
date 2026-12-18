@@ -526,9 +526,14 @@
       localStorage.setItem(LS, JSON.stringify(lsState));
     } catch (_) {
       try {
-        const slim = Object.assign({}, S, { savedPlans: (S.savedPlans || []).slice(0, 3) });
+        const slim = Object.assign({}, S, { savedPlans: (S.savedPlans || []).slice(0, 2) });
         localStorage.setItem(LS, JSON.stringify(slim));
-      } catch (__) {}
+      } catch (__) {
+        try {
+          const noPlans = Object.assign({}, S, { savedPlans: [] });
+          localStorage.setItem(LS, JSON.stringify(noPlans));
+        } catch (___) {}
+      }
     }
     if (needHeavy) {
       dirtyDataSave = false;
@@ -607,7 +612,7 @@
   function commit() {
     bumpDataRev();
     if (!bootSolveRunning) isUntouchedDemo = false;
-    if (S && step === 'auto_schedule' && Array.isArray(S.altPlans) && S.altPlans.length) {
+    if (S && Array.isArray(S.altPlans) && S.altPlans.length) {
       syncActiveAltTabFromState();
     }
     if (S && S.place && Object.keys(S.place).length && TRACKED_EDIT_MENUS[step]) {
@@ -736,7 +741,7 @@
     $('#mX').addEventListener('click', () => { M.innerHTML = ''; });
   }
 
-  const APP_VER = (bridge && bridge.appVersion) || '2.9.11';
+  const APP_VER = (bridge && bridge.appVersion) || '2.9.12';
   let updateInfo = null;
   let updateProgress = null;
   const isMember = () => Boolean(authUser && (authUser.loggedIn || authUser.entitlementValid));
@@ -1312,6 +1317,10 @@
     fmtUpdateSize: u => fmtUpdateSize(u),
     getHist, snap, commit, save, saveUi, bumpDataRev, getOcc, getLoads, toast, ask, go, render,
     downloadBlob, fileName, projJson, showText, requireCloudMembership,
+    syncAltTabsAfterLoad: () => {
+      ensureAltTabsInitialized();
+      syncActiveAltTabFromState();
+    },
     setAltAsMain: pid => {
       ensureAltTabsInitialized();
       syncActiveAltTabFromState();
@@ -3465,7 +3474,7 @@
   /* Alternatif sekmesine özgü (bağımsız) program girdileri:
    * Öğretmenler ve Müsaitlik, Dersler ve Bloklar, Ders Görevlendirmeleri, Kural ve Kısıt Yönetimi.
    * Okul, şube/sınıf, derslik gibi temel kadro verisi tüm alternatiflerde ortaktır. */
-  const ALT_CFG_KEYS = ['teachers', 'cards', 'rules', 'blk', 'blkMode', 'duty', 'custom', 'customClubs', 'rehSlot'];
+  const ALT_CFG_KEYS = ['teachers', 'classes', 'rooms', 'buildings', 'subjects', 'cards', 'rules', 'blk', 'blkMode', 'duty', 'custom', 'customClubs', 'rehSlot'];
   const ALT_META_KEYS = ['lastSolvedHash', 'pendingChangeMenus', 'dismissedChangeHash'];
   const ALT_EDIT_STEPS = ['teachers', 'subjects', 'assignments', 'constraints'];
 
@@ -3481,8 +3490,7 @@
   }
   function altCfgApply(cfg, meta) {
     if (cfg) for (const k of ALT_CFG_KEYS) {
-      if (Object.prototype.hasOwnProperty.call(cfg, k)) S[k] = JSON.parse(JSON.stringify(cfg[k]));
-      else delete S[k];
+      if (Object.prototype.hasOwnProperty.call(cfg, k) && cfg[k] !== undefined) S[k] = JSON.parse(JSON.stringify(cfg[k]));
     }
     if (Array.isArray(S.rules) && typeof EP.ensureCoreRules === 'function') EP.ensureCoreRules(S.rules);
     if (meta) for (const k of ALT_META_KEYS) {
@@ -3490,13 +3498,15 @@
       else delete S[k];
     }
   }
-  /* Yalnızca girdi (cfg) senkronu: kayıt sırasında ucuz çalışır, aktif sekmenin verisini sekmeye yazar */
+  /* Girdi ve yerleşim senkronu: diğer menülerde yapılan saat kapatma / boşa düşürme değişikliklerini de aktif sekmeye yazar */
   function syncAltCfgOnly() {
     if (!S || !Array.isArray(S.altPlans) || !S.altPlans.length) return;
     const cur = S.altPlans.find(p => p.id === (S.ui.altTabId || S.activeAltId));
     if (!cur) return;
     cur.cfg = altCfgSnap();
     cur.meta = altMetaSnap();
+    cur.place = JSON.parse(JSON.stringify(S.place || {}));
+    cur.stats = snapScheduleMetrics(S.place);
   }
 
   function ensureAltTabsInitialized() {
@@ -4331,33 +4341,37 @@
     const keys = Array.from({ length: P }, (_, p) => d + '-' + p);
     const allClosed = keys.every(k => slotClosed(kind, e, k));
     const kd = kind === 'c' ? 'cls' : kind === 'r' ? 'room' : 't';
-    const pre = kd !== 'room' ? new Set(EP.lockedInClosed(S, kd, entId).map(x => x.k)) : new Set();
+    const pre = new Set(EP.lockedInClosed(S, kd, entId).map(x => x.k));
     snap();
     if (kind === 'c' || kind === 'r') {
       const cl = new Set(e.closed || []);
       keys.forEach(k => (allClosed ? cl.delete(k) : cl.add(k)));
-      e.closed = [...cl];
+      e.closed = [...setFrom(cl)];
     } else {
       e.av = e.av || {};
       keys.forEach(k => { if (allClosed) { if (e.av[k] === 1) delete e.av[k]; } else e.av[k] = 1; });
       if (typeof EP.reconcileTeacherFreeDayTarget === 'function') EP.reconcileTeacherFreeDayTarget(S, e);
     }
+    let evictedCnt = 0;
     if (!allClosed) {
-      const hit = kd !== 'room' ? EP.lockedInClosed(S, kd, entId).filter(x => !pre.has(x.k)) : [];
+      const hit = EP.lockedInClosed(S, kd, entId).filter(x => !pre.has(x.k));
       if (hit.length) {
         commit();
         const goOk = await warnAsk(`${GUN[d]} gününde kilitli ders var`, hit.map(x => x.txt + ' kilitli'), 'Yine de günü kapat ve kilitli dersleri çıkar');
         if (!goOk) { S = restoreUndoSnap(undo.pop()); commit(); toast('Vazgeçildi.'); return; }
         hit.forEach(x => delete S.place[x.k]);
+        evictedCnt += hit.length;
       }
-      const { bad } = EP.placedCore(S);
-      bad.forEach(b => delete S.place[b]);
+      const ev = EP.evictClosedPlacements(S);
+      evictedCnt += ev.length;
     }
     sel = '';
     closePop();
     commit();
-    toast(`${e.name} · ${GUN[d]} günü ${allClosed ? 'açıldı' : 'kapatıldı'}.`);
+    toast(`${e.name} · ${GUN[d]} günü ${allClosed ? 'açıldı' : 'kapatıldı'}.${evictedCnt ? ` (${evictedCnt} ders dağıtılamayan derslere aktarıldı)` : ''}`);
   }
+
+  function setFrom(s) { return [...s]; }
 
   async function toggleEntitySlotQuick(kind, entId, key) {
     const e = entOf(kind, entId);
@@ -4367,6 +4381,8 @@
     lastDblToggleAt = now;
     lastCellClick = null;
     const wasClosed = slotClosed(kind, e, key);
+    const kd = kind === 'c' ? 'cls' : kind === 'r' ? 'room' : 't';
+    const pre = new Set(EP.lockedInClosed(S, kd, entId).map(x => x.k));
     snap();
     if (kind === 'c' || kind === 'r') {
       const cl = new Set(e.closed || []);
@@ -4377,11 +4393,24 @@
       if (wasClosed) { if (e.av[key] === 1) delete e.av[key]; } else e.av[key] = 1;
       if (typeof EP.reconcileTeacherFreeDayTarget === 'function') EP.reconcileTeacherFreeDayTarget(S, e);
     }
+    let evictedCnt = 0;
+    if (!wasClosed) {
+      const hit = EP.lockedInClosed(S, kd, entId).filter(x => !pre.has(x.k));
+      if (hit.length) {
+        commit();
+        const goOk = await warnAsk('Kapattığınız saatte kilitli ders var', hit.map(x => x.txt + ' kilitli'), 'Yine de kapat ve dersi çıkar');
+        if (!goOk) { S = restoreUndoSnap(undo.pop()); commit(); toast('Vazgeçildi.'); return; }
+        hit.forEach(x => delete S.place[x.k]);
+        evictedCnt += hit.length;
+      }
+      const ev = EP.evictClosedPlacements(S);
+      evictedCnt += ev.length;
+    }
     sel = '';
     closePop();
     commit();
     const x = key.split('-').map(Number);
-    toast(`${e.name} · ${GUN[x[0]]} ${x[1] + 1}. ders ${wasClosed ? 'açıldı' : 'kapatıldı'}.`);
+    toast(`${e.name} · ${GUN[x[0]]} ${x[1] + 1}. ders ${wasClosed ? 'açıldı' : 'kapatıldı'}.${evictedCnt ? ` (${evictedCnt} ders dağıtılamayan derslere aktarıldı)` : ''}`);
   }
 
   function saveCurrentPlanSnapshot(customName, customNote) {
@@ -4400,7 +4429,9 @@
       total: tot,
       locked: EP.lockedIds(S).length,
       place: JSON.parse(JSON.stringify(S.place || {})),
-      cardPatterns
+      cardPatterns,
+      cfg: EP.capturePlanSnapshotCfg(S),
+      last: S.last ? JSON.parse(JSON.stringify(S.last)) : null
     };
     S.savedPlans.unshift(entry);
     const maxPlans = (bridge && typeof bridge.saveSavedPlan === 'function') ? 100 : 30;
@@ -5680,10 +5711,28 @@
         if (await ask(`${cName(cd.classId)} ${SN(cd.subj)} dersi tamamen silinecek.`, 'Sil')) { snap(); S.cards = S.cards.filter(c => c.id !== cid); EP.dropPlace(S, cid); sel = ''; closePop(); commit(); }
       } break;
       case 'pSlot': if (pop) {
-        const e2 = entOf(pop.kind, pop.ent); snap();
+        const e2 = entOf(pop.kind, pop.ent);
+        const kd2 = pop.kind === 'c' ? 'cls' : pop.kind === 'r' ? 'room' : 't';
+        const pre2 = new Set(EP.lockedInClosed(S, kd2, pop.ent).map(x => x.k));
+        snap();
         if (pop.kind === 'c' || pop.kind === 'r') { const set = new Set(e2.closed || []); set.has(pop.key) ? set.delete(pop.key) : set.add(pop.key); e2.closed = [...set]; }
-        else { e2.av = e2.av || {}; if (e2.av[pop.key] === 1) delete e2.av[pop.key]; else e2.av[pop.key] = 1; }
+        else {
+          e2.av = e2.av || {};
+          if (e2.av[pop.key] === 1) delete e2.av[pop.key]; else e2.av[pop.key] = 1;
+          if (typeof EP.reconcileTeacherFreeDayTarget === 'function') EP.reconcileTeacherFreeDayTarget(S, e2);
+        }
+        const hit2 = EP.lockedInClosed(S, kd2, pop.ent).filter(x => !pre2.has(x.k));
+        if (hit2.length) {
+          commit();
+          const goOk = await warnAsk('Kapattığınız saatte kilitli ders var', hit2.map(x => x.txt + ' kilitli'), 'Yine de kapat ve dersi çıkar');
+          if (!goOk) { S = restoreUndoSnap(undo.pop()); commit(); toast('Vazgeçildi.'); break; }
+          hit2.forEach(x => delete S.place[x.k]);
+        }
+        const ev2 = EP.evictClosedPlacements(S);
+        const totEv = hit2.length + ev2.length;
+        closePop();
         commit();
+        if (totEv) toast(`${totEv} ders kapatılan saatten çıkarılıp dağıtılamayan derslere düşürüldü.`);
       } break;
       case 'pDay': if (pop) {
         const e2 = entOf(pop.kind, pop.ent), d0 = +pop.key.split('-')[0], P = +S.school.P, keys = Array.from({ length: P }, (_, p) => d0 + '-' + p);
@@ -5815,16 +5864,23 @@
       case 'mx': case 'mxDay': case 'mxRow': {
         snap(); const kd = a.dataset.kind;
         const keys = act === 'mx' ? [a.dataset.d + '-' + a.dataset.p] : act === 'mxDay' ? Array.from({ length: +S.school.P }, (_, p) => a.dataset.d + '-' + p) : Array.from({ length: +S.school.D }, (_, d) => d + '-' + a.dataset.p);
-        const pre = kd !== 'room' ? new Set(EP.lockedInClosed(S, kd, id).map(x => x.k)) : new Set();
+        const pre = new Set(EP.lockedInClosed(S, kd, id).map(x => x.k));
         cycleMx(kd, id, keys, act === 'mx' ? undefined : act === 'mxDay' ? 'day' : 'row');
-        const hit = kd !== 'room' ? EP.lockedInClosed(S, kd, id).filter(x => !pre.has(x.k)) : [];
+        const hit = EP.lockedInClosed(S, kd, id).filter(x => !pre.has(x.k));
         if (hit.length) {
           commit();
           const goOk = await warnAsk('Kapattığınız saatte kilitli ders var', hit.map(x => x.txt + ' kilitli'), 'Yine de kapat ve dersi çıkar');
           if (!goOk) { S = restoreUndoSnap(undo.pop()); commit(); toast('Vazgeçildi.'); break; }
-          hit.forEach(x => delete S.place[x.k]); commit(); toast(hit.length + ' kilitli ders çıkarıldı.'); break;
+          hit.forEach(x => delete S.place[x.k]);
         }
+        const evicted = EP.evictClosedPlacements(S);
+        const totalDropped = hit.length + evicted.length;
         commit();
+        if (totalDropped > 0) {
+          const names = [...hit.map(x => x.txt.split(' · ')[0]), ...evicted.map(x => x.short)];
+          const preview = names.slice(0, 3).join(', ') + (names.length > 3 ? '…' : '');
+          toast(`${totalDropped} ders kapatılan gün/saatten çıkarılıp dağıtılamayan derslere aktarıldı (${preview}).`);
+        }
       } break;
       case 'tsel': S.ui.tsel = id; saveUi(); render(); break;
       case 'addT': snap(); { const t = { id: uid(), name: 'Yeni Öğretmen', short: '', branch: BRANS[0], dmin: 0, dmax: +S.school.P, cmax: 0, wmax: EP.schoolWeeklyMax(S), av: {}, extra: [], dutyD: '', dutyP: '', kulup: '' }; S.teachers.push(t); S.ui.tsel = t.id; commit(); } break;
@@ -6278,27 +6334,26 @@
       case 'loadSavedPlan': {
         const sp = (S.savedPlans || []).find(x => x.id === id);
         if (!sp) break;
-        if (!await ask(`"${sp.name}" (${sp.placed}/${sp.total} blok) mevcut ders programına geri yüklenecek.`, 'Uygula')) break;
+        const hasFullCfg = Boolean(sp.cfg && typeof sp.cfg === 'object');
+        const askMsg = hasFullCfg
+          ? `"${sp.name}" (${sp.placed}/${sp.total} blok) kendi öğretmenleri, müsaitlikleri, ders/blok yapısı, ders görevlendirmeleri ve kural/kısıt ayarlarıyla birlikte geri yüklenecek.`
+          : `"${sp.name}" (${sp.placed}/${sp.total} blok) mevcut ders programına geri yüklenecek.`;
+        if (!await ask(askMsg, 'Uygula')) break;
         snap();
-        if (sp.cardPatterns) {
-          for (const c of S.cards || []) {
-            if (sp.cardPatterns[c.id]) c.pattern = sp.cardPatterns[c.id];
-          }
-        }
-        S.place = JSON.parse(JSON.stringify(sp.place || {}));
-        const { bad } = EP.placedCore(S);
-        bad.forEach(b => delete S.place[b]);
-        S.last = { status: bad.length ? 'partial' : 'ok', ms: 0, note: `Kayıtlı dağıtım yüklendi: ${sp.name}` };
+        EP.applyPlanSnapshotCfg(S, sp);
+        ensureAltTabsInitialized();
+        syncActiveAltTabFromState();
         step = 'auto_schedule';
         commit();
-        toast(`"${sp.name}" programa geri yüklendi.`);
+        toast(hasFullCfg
+          ? `"${sp.name}" tüm öğretmen, ders, blok, görevlendirme ve kurallarıyla programa geri yüklendi.`
+          : `"${sp.name}" programa geri yüklendi.`);
       } break;
       case 'dlSavedPlan': {
         const sp = (S.savedPlans || []).find(x => x.id === id);
         if (!sp) break;
         const clone = JSON.parse(JSON.stringify(S));
-        clone.place = JSON.parse(JSON.stringify(sp.place || {}));
-        if (sp.cardPatterns) for (const c of clone.cards || []) if (sp.cardPatterns[c.id]) c.pattern = sp.cardPatterns[c.id];
+        EP.applyPlanSnapshotCfg(clone, sp);
         const safeNm = (sp.name || 'dagitim').replace(/[\\/:*?"<>|]+/g, '').trim() || 'dagitim';
         downloadBlob(safeNm + '.json', JSON.stringify(EP.stateToV3Project(clone), null, 2), 'application/json');
       } break;

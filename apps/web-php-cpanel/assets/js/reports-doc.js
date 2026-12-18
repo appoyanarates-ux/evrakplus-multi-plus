@@ -1234,17 +1234,32 @@ body{margin:0;background:#fff}.doc{width:auto!important;min-height:0!important;p
   }
 
   /* Kayıtlı Dağıtım Metrik Değerlendirme & Yan Yana Karşılaştırma */
-  function evaluateSavedPlan(S, plan) {
-    const D = +S.school.D || 5, P = +S.school.P || 7;
-    const simCards = (S.cards || []).map(c => (
-      plan && plan.cardPatterns && plan.cardPatterns[c.id]
-        ? Object.assign({}, c, { pattern: plan.cardPatterns[c.id] })
-        : c
-    ));
-    const simState = Object.assign({}, S, {
-      cards: simCards,
+  function cloneStateWithPlan(S, plan) {
+    const cfg = plan && plan.cfg && typeof plan.cfg === 'object' ? plan.cfg : null;
+    const baseSchool = cfg && cfg.schoolTiming ? Object.assign({}, S.school || {}, cfg.schoolTiming) : (S.school || {});
+    const baseCards = cfg && Array.isArray(cfg.cards) ? cfg.cards : (S.cards || []);
+    const cards = (!cfg && plan && plan.cardPatterns)
+      ? baseCards.map(c => (plan.cardPatterns[c.id] ? { ...c, pattern: plan.cardPatterns[c.id] } : c))
+      : baseCards;
+    return Object.assign({}, S, cfg ? {
+      school: baseSchool,
+      teachers: Array.isArray(cfg.teachers) ? cfg.teachers : S.teachers,
+      classes: Array.isArray(cfg.classes) ? cfg.classes : S.classes,
+      rooms: Array.isArray(cfg.rooms) ? cfg.rooms : S.rooms,
+      buildings: Array.isArray(cfg.buildings) ? cfg.buildings : S.buildings,
+      subjects: (cfg.subjects && typeof cfg.subjects === 'object') ? cfg.subjects : S.subjects,
+      rules: Array.isArray(cfg.rules) ? cfg.rules : S.rules,
+      blk: (cfg.blk && typeof cfg.blk === 'object') ? cfg.blk : S.blk,
+      blkMode: cfg.blkMode || S.blkMode
+    } : {}, {
+      cards,
       place: (plan && plan.place) || {}
     });
+  }
+
+  function evaluateSavedPlan(S, plan) {
+    const simState = cloneStateWithPlan(S, plan);
+    const D = +simState.school.D || 5, P = +simState.school.P || 7;
     const o = EP.occ(simState);
     const total = o.m.blocks.length;
     const unplaced = o.un.length;
@@ -1254,7 +1269,7 @@ body{margin:0;background:#fff}.doc{width:auto!important;min-height:0!important;p
     let teacherGaps = 0;
     let teacherFreeDays = 0;
     let activeTeachers = 0;
-    for (const t of S.teachers || []) {
+    for (const t of simState.teachers || []) {
       const G = o.tG[t.id] || {};
       let hasAny = false;
       let freeD = 0;
@@ -1281,7 +1296,7 @@ body{margin:0;background:#fff}.doc{width:auto!important;min-height:0!important;p
     }
 
     let classSpread = 0;
-    for (const c of S.classes || []) {
+    for (const c of simState.classes || []) {
       const G = o.cG[c.id] || {};
       const dayCnts = [];
       for (let d = 0; d < D; d++) {
@@ -1318,13 +1333,6 @@ body{margin:0;background:#fff}.doc{width:auto!important;min-height:0!important;p
     const b = evaluateSavedPlan(S, planB);
     const winner = a.score > b.score ? 'A' : b.score > a.score ? 'B' : 'tie';
     return { a, b, winner };
-  }
-
-  function cloneStateWithPlan(S, plan) {
-    const cards = (plan && plan.cardPatterns)
-      ? (S.cards || []).map(c => (plan.cardPatterns[c.id] ? { ...c, pattern: plan.cardPatterns[c.id] } : c))
-      : (S.cards || []);
-    return { ...S, cards, place: (plan && plan.place) || {} };
   }
 
   function teacherWindowStats(S, occObj) {
@@ -1375,27 +1383,31 @@ body{margin:0;background:#fff}.doc{width:auto!important;min-height:0!important;p
     const occA = EP.occ(sA);
     const occB = EP.occ(sB);
     const D = +S.school.D || 5, P = +S.school.P || 7;
-    const cm = EP.cardMap(S);
+    const cmA = EP.cardMap(sA), cmB = EP.cardMap(sB), cm = EP.cardMap(S);
     const lenMapA = Object.fromEntries(occA.m.bid.map((bid, idx) => [bid, occA.m.blocks[idx].len]));
     const lenMapB = Object.fromEntries(occB.m.bid.map((bid, idx) => [bid, occB.m.blocks[idx].len]));
     const allBids = [...new Set([...occA.m.bid, ...occB.m.bid])];
 
     const blockMoves = [];
     for (const bid of allBids) {
-      const cd = cm.get(bid.split(':')[0]);
+      const cid = bid.split(':')[0];
+      const cdA = cmA.get(cid), cdB = cmB.get(cid);
+      const cd = cdB || cdA || cm.get(cid);
       if (!cd) continue;
+      const refS = cdB ? sB : (cdA ? sA : S);
       const plA = (sA.place || {})[bid] || null;
       const plB = (sB.place || {})[bid] || null;
-      const lenA = lenMapA[bid] || (+cd.hours || 1);
+      const lenA = lenMapA[bid] || (+(cdA || cd).hours || 1);
       const lenB = lenMapB[bid] || lenA;
+      const teacherChanged = Boolean(cdA && cdB && (cdA.teacherId || '') !== (cdB.teacherId || ''));
       if (!plA && !plB) continue;
-      if (plA && plB && plA.d === plB.d && plA.p === plB.p && lenA === lenB) continue;
+      if (plA && plB && plA.d === plB.d && plA.p === plB.p && lenA === lenB && !teacherChanged) continue;
 
-      const t = (S.teachers || []).find(x => x.id === cd.teacherId);
-      const clsName = EP.cName(S, cd.classId);
+      const t = (refS.teachers || S.teachers || []).find(x => x.id === cd.teacherId);
+      const clsName = EP.cName(refS, cd.classId);
       const tNameStr = t ? t.name : 'Öğretmen atanmamış';
-      const subjName = EP.SN(S, cd.subj);
-      const subjShort = EP.SS(S, cd.subj);
+      const subjName = EP.SN(refS, cd.subj);
+      const subjShort = EP.SS(refS, cd.subj);
       const len = lenB || lenA;
       const fromText = slotSpanText(plA, lenA);
       const toText = slotSpanText(plB, lenB);

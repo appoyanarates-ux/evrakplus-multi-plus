@@ -48,23 +48,28 @@
           ${plans.length ? `<button class="btn" data-act="comparePlans" title="Kayıtlı dağıtımları yan yana karşılaştır">Karşılaştır</button>` : ''}
         </div>
         ${plans.length ? `<div class="scroll" style="margin-top:12px"><table class="tbl"><thead><tr><th>Kayıt Adı</th><th>Tarih</th><th class="n">Yerleşen</th><th class="n">Kilitli</th><th style="text-align:right">İşlemler</th></tr></thead><tbody>
-          ${plans.map(sp => `<tr>
-            <td><b>${esc(sp.name)}</b>${sp.note ? `<br><small class="muted">${esc(sp.note)}</small>` : ''}</td>
+          ${plans.map(sp => {
+            const cfgTag = sp.cfg && typeof sp.cfg === 'object'
+              ? ` <span class="tag" style="background:var(--okBg);color:var(--ok)" title="Öğretmenler, müsaitlikler, ders/blok yapısı, görevlendirmeler ve kurallarıyla tam kayıt">${Array.isArray(sp.cfg.teachers) ? sp.cfg.teachers.length + ' öğr · ' : ''}${Array.isArray(sp.cfg.cards) ? sp.cfg.cards.length + ' ders · ' : ''}Tam ayar ✓</span>`
+              : '';
+            return `<tr>
+            <td><b>${esc(sp.name)}</b>${cfgTag}${sp.note ? `<br><small class="muted">${esc(sp.note)}</small>` : ''}</td>
             <td class="small muted">${new Date(sp.savedAt).toLocaleString('tr-TR')}</td>
             <td class="n"><b>${sp.placed}</b>/${sp.total}</td>
             <td class="n">${sp.locked || 0}</td>
             <td style="text-align:right;white-space:nowrap">
-              <button class="btn sm pri" data-act="loadSavedPlan" data-id="${sp.id}" title="Bu kayıtlı dağıtımı programa geri yükle">Uygula</button>
-              <button class="btn sm" data-act="dlSavedPlan" data-id="${sp.id}" title="Bu dağıtımı JSON dosyası olarak indir">İndir</button>
+              <button class="btn sm pri" data-act="loadSavedPlan" data-id="${sp.id}" title="Bu kayıtlı dağıtımı kendi öğretmen, ders, blok, görevlendirme ve kurallarıyla geri yükle">Uygula</button>
+              <button class="btn sm" data-act="dlSavedPlan" data-id="${sp.id}" title="Bu dağıtımı kendi ayarlarıyla JSON dosyası olarak indir">İndir</button>
               <button class="btn sm ghost" data-act="delSavedPlan" data-id="${sp.id}">Sil</button>
             </td>
-          </tr>`).join('')}
-        </tbody></table></div>` : '<p class="small muted" style="margin-top:10px">Henüz kayıtlı dağıtım yok. Beğendiğiniz bir ders dağıtımını ad vererek kaydedip dilediğiniz zaman tek tıkla geri yükleyebilirsiniz.</p>'}`;
+          </tr>`;
+          }).join('')}
+        </tbody></table></div>` : '<p class="small muted" style="margin-top:10px">Henüz kayıtlı dağıtım yok. Kaydettiğiniz her dağıtım kendi öğretmenleri, müsaitlikleri, ders/blok yapısı, görevlendirmeleri ve kurallarıyla birlikte saklanır; sonradan tek tıkla eksiksiz geri yükleyebilirsiniz.</p>'}`;
       if (compact) {
-        return `<details class="card" style="margin-bottom:12px;padding:12px 16px"><summary><b>Kayıtlı ders dağıtımları (${plans.length})</b> <span class="small muted">· yaptığınız dağıtımları ad vererek saklayın ve sonradan tek tıkla geri yükleyin</span></summary>${inner}</details>`;
+        return `<details class="card" style="margin-bottom:12px;padding:12px 16px"><summary><b>Kayıtlı ders dağıtımları (${plans.length})</b> <span class="small muted">· her kayıt öğretmen, müsaitlik, ders/blok, görevlendirme ve kurallarıyla birlikte saklanır</span></summary>${inner}</details>`;
       }
       return `<div class="card" style="margin-top:14px"><h2>Kayıtlı Ders Dağıtımları (${plans.length})</h2>
-        <p class="small muted" style="margin-top:4px">Farklı dağıtım senaryolarını adlandırıp kaydedin; istediğiniz zaman programa geri yükleyin veya ayrı JSON dosyası olarak paylaşın.</p>${inner}</div>`;
+        <p class="small muted" style="margin-top:4px">Kaydettiğiniz her program kendi öğretmenleri, müsaitlikleri, dersler/bloklar, ders görevlendirmeleri ve kural/kısıt ayarlarıyla birlikte saklanır; dilediğiniz zaman tüm özellikleriyle geri çağırabilirsiniz.</p>${inner}</div>`;
     }
 
     /* Dağıtım Sonrası Kural ve Kısıt Uyum Analizi (7. Dağıtım özeti + 9. Analiz detayı) */
@@ -508,7 +513,8 @@
             label: (isMain ? '★ ' + ap.name + ' (Ana Program)' : ap.name + ' (Alternatif)'),
             savedAt: ap.createdAt || '',
             place: isLive ? (S.place || {}) : (ap.place || {}),
-            cardPatterns: Object.fromEntries((S.cards || []).map(c => [c.id, c.pattern]))
+            cfg: isLive ? (typeof EP.capturePlanSnapshotCfg === 'function' ? EP.capturePlanSnapshotCfg(S) : null) : (ap.cfg || null),
+            cardPatterns: Object.fromEntries(((isLive ? S.cards : (ap.cfg && ap.cfg.cards) || S.cards) || []).map(c => [c.id, c.pattern]))
           });
         }
       } else {
@@ -520,6 +526,7 @@
           label: 'Mevcut Aktif Program',
           savedAt: S.updatedAt || new Date().toISOString(),
           place: S.place || {},
+          cfg: typeof EP.capturePlanSnapshotCfg === 'function' ? EP.capturePlanSnapshotCfg(S) : null,
           cardPatterns: Object.fromEntries((S.cards || []).map(c => [c.id, c.pattern]))
         });
       }
@@ -533,6 +540,8 @@
           label: 'Kayıtlı: ' + sp.name,
           savedAt: sp.savedAt || '',
           place: sp.place || {},
+          cfg: sp.cfg || null,
+          last: sp.last || null,
           cardPatterns: sp.cardPatterns || null
         });
       }
@@ -873,14 +882,19 @@
           const sp = savedList.find(x => x.id === opt.rawId);
           if (!sp) return;
           C.snap();
-          if (sp.cardPatterns) for (const c of S.cards || []) if (sp.cardPatterns[c.id]) c.pattern = sp.cardPatterns[c.id];
-          S.place = JSON.parse(JSON.stringify(sp.place || {}));
-          const { bad } = EP.placedCore(S);
-          bad.forEach(b => delete S.place[b]);
-          S.last = { status: bad.length ? 'partial' : 'ok', ms: 0, note: `Kayıtlı dağıtım yüklendi: ${sp.name}` };
+          if (typeof EP.applyPlanSnapshotCfg === 'function') {
+            EP.applyPlanSnapshotCfg(S, sp);
+          } else {
+            if (sp.cardPatterns) for (const c of S.cards || []) if (sp.cardPatterns[c.id]) c.pattern = sp.cardPatterns[c.id];
+            S.place = JSON.parse(JSON.stringify(sp.place || {}));
+            const { bad } = EP.placedCore(S);
+            bad.forEach(b => delete S.place[b]);
+            S.last = { status: bad.length ? 'partial' : 'ok', ms: 0, note: `Kayıtlı dağıtım yüklendi: ${sp.name}` };
+          }
+          if (typeof C.syncAltTabsAfterLoad === 'function') C.syncAltTabsAfterLoad();
           M.innerHTML = '';
           C.commit();
-          C.toast(`"${sp.name}" programa uygulandı.`);
+          C.toast(`"${sp.name}" tüm öğretmen, ders, blok, görevlendirme ve kurallarıyla programa uygulandı.`);
         };
         $('#cmpApplyA')?.addEventListener('click', () => applyChoice(pA));
         $('#cmpApplyB')?.addEventListener('click', () => applyChoice(pB));

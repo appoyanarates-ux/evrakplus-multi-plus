@@ -1368,3 +1368,187 @@ test('EP.analyzeRuleCompliance dağıtım sonrası kural uyumunu (tc_day, tc_gap
     assert.equal(bad, null, `${fn} dosyasında bozuk Türkçe karakter (mojibake) bulundu: ${bad ? bad[0] : ''}`);
   }
 });
+
+test('Kayıtlı dağıtım (capturePlanSnapshotCfg / applyPlanSnapshotCfg + SqliteProjectStore) tüm öğretmen, müsaitlik, ders, blok, görevlendirme ve kurallarıyla saklanıp geri yüklenir', async () => {
+  const EP = loadUiNamespace();
+  const S = EP.blank();
+  S.school.D = 5; S.school.P = 7;
+  S.teachers = [
+    { id: 't1', name: 'Ayşe Matematik', branch: 'Matematik', dmax: 7, wmax: 30, wantFreeDays: 1, av: { '4-0': 1 } },
+    { id: 't2', name: 'Burak Türkçe', branch: 'Türkçe', dmax: 7, wmax: 30, wantFreeDays: 0, av: {} }
+  ];
+  S.classes = [{ id: 'c1', name: '6/A', grade: 6, closed: [] }];
+  S.subjects = { MAT: ['Matematik', 'MAT', 'Matematik'], TUR: ['Türkçe', 'TÜR', 'Türkçe'] };
+  S.blkMode = 'fixed';
+  S.blk = { 'Matematik|4': { mode: 'fixed', pats: ['2+2'] } };
+  S.cards = [
+    { id: 'k1', classId: 'c1', subj: 'MAT', hours: 4, pattern: '2+2', teacherId: 't1', kind: 'zorunlu' },
+    { id: 'k2', classId: 'c1', subj: 'TUR', hours: 2, pattern: '2', teacherId: 't2', kind: 'zorunlu' }
+  ];
+  S.rules.find(r => r.type === 'tc_day').level = 'HARD';
+  S.rules.push({ id: 'rf1', type: 'forbid', on: true, level: 'HARD', a: 'MAT', periods: [6] });
+  S.place = {
+    'k1:0': { d: 0, p: 0, lock: true },
+    'k1:1': { d: 2, p: 0, lock: false },
+    'k2:0': { d: 1, p: 2, lock: false }
+  };
+  S.last = { status: 'ok', ms: 420, qualityScore: 98.5, note: 'Tamamlandı' };
+
+  const saved1 = {
+    id: 'sp_1',
+    name: '1. Program (2+2 Sabit)',
+    note: 'Ayşe Cuma 1 kapalı',
+    savedAt: new Date().toISOString(),
+    placed: 3,
+    total: 3,
+    locked: 1,
+    place: JSON.parse(JSON.stringify(S.place)),
+    cardPatterns: { k1: '2+2', k2: '2' },
+    cfg: EP.capturePlanSnapshotCfg(S),
+    last: JSON.parse(JSON.stringify(S.last))
+  };
+
+  // Şimdi tamamen farklı özelliklerle 2. bir program oluştur (öğretmenler, müsaitlik, bloklar, görevlendirmeler, kurallar değişsin)
+  S.teachers = [
+    { id: 't1', name: 'Ayşe Matematik', branch: 'Matematik', dmax: 5, wmax: 25, wantFreeDays: 2, av: { '0-0': 1, '0-1': 1 } },
+    { id: 't3', name: 'Cem Fen', branch: 'Fen Bilimleri', dmax: 7, wmax: 30, wantFreeDays: 0, av: {} }
+  ];
+  S.subjects.FEN = ['Fen Bilimleri', 'FEN', 'Fen Bilimleri'];
+  S.blkMode = 'auto';
+  S.blk = { 'Matematik|4': { mode: 'auto', pats: ['2+1+1', '2+2'] } };
+  S.cards = [
+    { id: 'k1', classId: 'c1', subj: 'MAT', hours: 4, pattern: '2+1+1', teacherId: 't1', kind: 'zorunlu' },
+    { id: 'k3', classId: 'c1', subj: 'FEN', hours: 2, pattern: '1+1', teacherId: 't3', kind: 'zorunlu' }
+  ];
+  S.rules = S.rules.filter(r => r.id !== 'rf1');
+  S.rules.find(r => r.type === 'tc_day').level = 'PREFERENCE';
+  S.place = {
+    'k1:0': { d: 1, p: 0, lock: false },
+    'k1:1': { d: 2, p: 1, lock: false },
+    'k1:2': { d: 3, p: 1, lock: false },
+    'k3:0': { d: 0, p: 2, lock: false },
+    'k3:1': { d: 4, p: 2, lock: false }
+  };
+
+  const saved2 = {
+    id: 'sp_2',
+    name: '2. Program (Fen + Esnek Blok)',
+    note: 'Pazartesi kapalı',
+    savedAt: new Date().toISOString(),
+    placed: 5,
+    total: 5,
+    locked: 0,
+    place: JSON.parse(JSON.stringify(S.place)),
+    cardPatterns: { k1: '2+1+1', k3: '1+1' },
+    cfg: EP.capturePlanSnapshotCfg(S),
+    last: { status: 'ok', ms: 510, qualityScore: 96.2, note: 'Tamamlandı' }
+  };
+
+  // SQLite / JSON proje deposu üzerinden tam kayıt roundtrip kontrolü
+  const { SqliteProjectStore } = await import('../../apps/desktop-electron/src/sqlite-store.js');
+  const os = await import('node:os');
+  const tmpDb = path.join(os.default.tmpdir(), `ep-sp-test-${Date.now()}.db`);
+  const store = new SqliteProjectStore(tmpDb);
+  store.saveSavedPlan('proj1', saved1);
+  store.saveSavedPlan('proj1', saved2);
+  const loadedPlans = store.listSavedPlans('proj1');
+  const fromDb1 = loadedPlans.find(p => p.id === 'sp_1');
+  const fromDb2 = loadedPlans.find(p => p.id === 'sp_2');
+  assert.ok(fromDb1 && fromDb1.cfg && fromDb2 && fromDb2.cfg, 'SQLite deposu cfg nesnesini eksiksiz saklamalı');
+
+  // 1. Programı geri çağır -> tüm öğretmenler, müsaitlik, dersler/bloklar, görevlendirmeler, kurallar ve 3/3 yerleşim geri gelmeli!
+  const res1 = EP.applyPlanSnapshotCfg(S, fromDb1);
+  assert.equal(res1.restoredFullCfg, true);
+  assert.equal(res1.evicted.length, 0, 'Kendi müsaitliğiyle geri yüklendiği için hiçbir ders silinmemeli');
+  assert.equal(S.teachers.length, 2);
+  assert.equal(S.teachers[1].id, 't2');
+  assert.equal(S.teachers[0].av['0-0'], undefined, 'Sonradan kapatılan Pazartesi saati 1. programda açık olmalı');
+  assert.equal(S.teachers[0].av['4-0'], 1);
+  assert.equal(S.blkMode, 'fixed');
+  assert.equal(S.cards.length, 2);
+  assert.equal(S.cards[0].pattern, '2+2');
+  assert.equal(S.cards[1].subj, 'TUR');
+  assert.equal(S.rules.find(r => r.type === 'tc_day').level, 'HARD');
+  assert.ok(S.rules.some(r => r.id === 'rf1' && r.type === 'forbid'));
+  assert.equal(Object.keys(S.place).length, 3);
+  assert.equal(EP.occ(S).un.length, 0);
+
+  // 2. Programı geri çağır -> 2. programın tüm özellikleri geri gelmeli!
+  const res2 = EP.applyPlanSnapshotCfg(S, fromDb2);
+  assert.equal(res2.evicted.length, 0);
+  assert.equal(S.teachers[1].id, 't3');
+  assert.equal(S.teachers[0].av['0-0'], 1);
+  assert.equal(S.blkMode, 'auto');
+  assert.equal(S.cards[0].pattern, '2+1+1');
+  assert.equal(S.cards[1].subj, 'FEN');
+  assert.equal(S.rules.find(r => r.type === 'tc_day').level, 'PREFERENCE');
+  assert.ok(!S.rules.some(r => r.id === 'rf1'));
+  assert.equal(Object.keys(S.place).length, 5);
+  assert.equal(EP.occ(S).un.length, 0);
+
+  // İki farklı yapılandırmalı kayıtlı program yan yana karşılaştırılabilmeli
+  const diff = EP.diffSchedules(S, fromDb1, fromDb2);
+  assert.equal(diff.cmp.a.total, 3);
+  assert.equal(diff.cmp.b.total, 5);
+  assert.ok(diff.blockMoves.length > 0);
+});
+
+test('Dağıtımdan sonra Öğretmenler (veya Sınıflar/Derslikler) menüsünden gün/saat kapatıldığında o saatteki dersler dağıtılamayan derslere (occ.un) düşer', () => {
+  const EP = loadUiNamespace();
+  const S = EP.blank();
+  S.school.D = 5; S.school.P = 6;
+  S.teachers = [
+    { id: 't1', name: 'Ali Öğr', branch: 'Matematik', dmax: 6, wmax: 30, av: {} },
+    { id: 't2', name: 'Veli Eş Öğr', branch: 'Bilişim', dmax: 6, wmax: 30, av: {} }
+  ];
+  S.classes = [{ id: 'c1', name: '7/A', grade: 7, closed: [] }];
+  S.rooms = [{ id: 'rLab', name: 'BT Lab', type: 'lab_computer', buildingId: S.buildings[0].id, capacity: 35, closed: [] }];
+  S.subjects = {
+    MAT: ['Matematik', 'MAT', 'Matematik'],
+    BIL: ['Bilişim', 'BİL', 'Bilişim']
+  };
+  S.cards = [
+    { id: 'kMat', classId: 'c1', subj: 'MAT', hours: 3, pattern: '2+1', teacherId: 't1', kind: 'zorunlu', bmode: 'fixed', bpats: ['2+1'] },
+    { id: 'kBil', classId: 'c1', subj: 'BIL', hours: 2, pattern: '1+1', teacherId: 't1', coTeacherId: 't2', roomId: 'rLab', kind: 'zorunlu', bmode: 'fixed', bpats: ['1+1'] }
+  ];
+  // kMat:0 -> Pzt 1-2. ders (2 saatlik blok), kMat:1 -> Salı 3. ders, kBil:0 -> Çar 2. ders, kBil:1 -> Per 1. ders
+  S.place = {
+    'kMat:0': { d: 0, p: 0, lock: false },
+    'kMat:1': { d: 1, p: 2, lock: false },
+    'kBil:0': { d: 2, p: 1, lock: false },
+    'kBil:1': { d: 3, p: 0, lock: false, roomId: 'rLab' }
+  };
+  assert.equal(EP.occ(S).un.length, 0, 'Başlangıçta tüm 4 blok yerleşmiş olmalı');
+
+  // 1) Öğretmen t1 için Salı 3. ders (1-2) kapatıldığında kMat:1 dağıtılamayanlara düşmeli
+  S.teachers[0].av['1-2'] = 1;
+  const ev1 = EP.evictClosedPlacements(S);
+  assert.equal(ev1.length, 1);
+  assert.equal(ev1[0].bid, 'kMat:1');
+  assert.equal(S.place['kMat:1'], undefined);
+  assert.equal(EP.occ(S).un.length, 1, 'Kapatılan saatteki ders occ(S).un (dağıtılamayan dersler) listesine düşmeli');
+
+  // 2) Öğretmen t1 için Pazartesi 2. ders (0-1) kapatıldığında, 0-0..0-1 aralığını kaplayan 2 saatlik kMat:0 bloğu da düşmeli
+  S.teachers[0].av['0-1'] = 1;
+  const ev2 = EP.evictClosedPlacements(S);
+  assert.equal(ev2.length, 1);
+  assert.equal(ev2[0].bid, 'kMat:0');
+  assert.equal(EP.occ(S).un.length, 2);
+
+  // 3) 2. eş öğretmen (coTeacherId = t2) Çarşamba 2. ders (2-1) kapattığında kBil:0 düşmeli
+  S.teachers[1].av['2-1'] = 1;
+  const ev3 = EP.evictClosedPlacements(S);
+  assert.equal(ev3.length, 1);
+  assert.equal(ev3[0].bid, 'kBil:0');
+  assert.equal(EP.occ(S).un.length, 3);
+
+  // 4) Derslik (rLab) Perşembe 1. ders (3-0) kapandığında kilitli kBil:1 hem lockedInClosed ile tespit edilmeli hem de silindiğinde tümü dağıtılamayanlara düşmeli
+  S.place['kBil:1'].lock = true;
+  S.rooms[0].closed = ['3-0'];
+  const lkRoom = EP.lockedInClosed(S, 'room', 'rLab');
+  assert.equal(lkRoom.length, 1);
+  assert.equal(lkRoom[0].k, 'kBil:1');
+  const ev4 = EP.evictClosedPlacements(S);
+  assert.equal(ev4.length, 1);
+  assert.equal(EP.occ(S).un.length, 4);
+});

@@ -75,7 +75,7 @@
     return {
       v: 3,
       schemaVersion: 3,
-      appVersion: '2.9.11',
+      appVersion: '2.9.12',
       id: uid(),
       revision: 1,
       updatedAt: new Date().toISOString(),
@@ -461,7 +461,7 @@
     const cleanUiState = sanitizeExportProject(S);
     return {
       schemaVersion: 3,
-      appVersion: '2.9.11',
+      appVersion: '2.9.12',
       id: S.id || uid(),
       revision: Number(S.revision || 1),
       updatedAt: new Date().toISOString(),
@@ -1297,28 +1297,160 @@
     c.closed = [...cl];
   }
 
-  /* ---------- Kilit Etkisi & Neden Açıklayıcılar ---------- */
+  /* ---------- Kayıtlı Dağıtım Tam Yapılandırma Snapshot / Geri Yükleme ---------- */
+  const PLAN_CFG_KEYS = ['teachers', 'classes', 'rooms', 'buildings', 'subjects', 'cards', 'rules', 'blk', 'blkMode', 'duty', 'custom', 'customClubs', 'rehSlot'];
+  const PLAN_SCHOOL_TIMING_KEYS = ['D', 'P', 'type', 'educationMode', 'start', 'morningStart', 'afternoonStart', 'len', 'brk', 'lunchAfter', 'lunchLen', 'customTimes'];
+
+  function capturePlanSnapshotCfg(S) {
+    if (!S || typeof S !== 'object') return null;
+    const cfg = {};
+    for (const k of PLAN_CFG_KEYS) {
+      if (S[k] !== undefined) cfg[k] = JSON.parse(JSON.stringify(S[k]));
+    }
+    if (S.school && typeof S.school === 'object') {
+      const st = {};
+      for (const sk of PLAN_SCHOOL_TIMING_KEYS) {
+        if (S.school[sk] !== undefined) st[sk] = JSON.parse(JSON.stringify(S.school[sk]));
+      }
+      cfg.schoolTiming = st;
+    }
+    return cfg;
+  }
+
+  function applyPlanSnapshotCfg(S, sp) {
+    if (!S || !sp || typeof sp !== 'object') return { restoredFullCfg: false, evicted: [] };
+    let restoredFullCfg = false;
+    if (sp.cfg && typeof sp.cfg === 'object') {
+      restoredFullCfg = true;
+      for (const k of PLAN_CFG_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(sp.cfg, k) && sp.cfg[k] !== undefined) {
+          S[k] = JSON.parse(JSON.stringify(sp.cfg[k]));
+        }
+      }
+      if (sp.cfg.schoolTiming && typeof sp.cfg.schoolTiming === 'object') {
+        S.school = S.school || {};
+        for (const sk of PLAN_SCHOOL_TIMING_KEYS) {
+          if (Object.prototype.hasOwnProperty.call(sp.cfg.schoolTiming, sk) && sp.cfg.schoolTiming[sk] !== undefined) {
+            S.school[sk] = JSON.parse(JSON.stringify(sp.cfg.schoolTiming[sk]));
+          }
+        }
+      }
+      if (Array.isArray(S.rules)) ensureCoreRules(S.rules);
+    } else if (sp.cardPatterns && typeof sp.cardPatterns === 'object') {
+      for (const c of (S.cards || [])) {
+        if (sp.cardPatterns[c.id]) c.pattern = sp.cardPatterns[c.id];
+      }
+    }
+    S.place = JSON.parse(JSON.stringify(sp.place || {}));
+    const evicted = evictClosedPlacements(S);
+    const prevLast = sp.last && typeof sp.last === 'object' ? JSON.parse(JSON.stringify(sp.last)) : null;
+    S.last = Object.assign({}, prevLast || {}, {
+      status: evicted.length ? 'partial' : ((prevLast && prevLast.status) || 'ok'),
+      ms: (prevLast && prevLast.ms) || 0,
+      note: `Kayıtlı dağıtım yüklendi: ${sp.name || 'Program'}`
+    });
+    S.lastSolvedHash = scheduleInputHash(S);
+    S.pendingChangeMenus = [];
+    S.dismissedChangeHash = '';
+    return { restoredFullCfg, evicted };
+  }
+
+  /* ---------- Kilit Etkisi, Kapalı Saatten Boşa Düşürme & Neden Açıklayıcılar ---------- */
   function lockedIds(S) { return Object.keys(S.place || {}).filter(k => S.place[k].lock); }
 
   function lockedInClosed(S, kind, id) {
     const cm = cardMap(S), out = [];
+    const GN = EP.GUN || ['Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi'];
     for (const k in S.place) {
-      const pl = S.place[k]; if (!pl.lock) continue;
+      const pl = S.place[k]; if (!pl || !pl.lock) continue;
       const cd = cm.get(k.split(':')[0]); if (!cd) continue;
-      const isT = kind !== 'cls';
-      if (isT ? cd.teacherId !== id : cd.classId !== id) continue;
-      const e = isT ? S.teachers.find(x => x.id === id) : S.classes.find(x => x.id === id);
+      if (kind === 'cls') {
+        if (cd.classId !== id) continue;
+      } else if (kind === 'room') {
+        if ((pl.roomId || cd.roomId || '') !== id) continue;
+      } else {
+        if (cd.teacherId !== id && cd.coTeacherId !== id) continue;
+      }
+      const e = kind === 'cls'
+        ? (S.classes || []).find(x => x.id === id)
+        : kind === 'room'
+          ? (S.rooms || []).find(x => x.id === id)
+          : (S.teachers || []).find(x => x.id === id);
       if (!e) continue;
       const len = parsePat(cd.pattern, cd.hours)[+k.split(':')[1]] || 1;
       for (let q = 0; q < len; q++) {
         const kk = pl.d + '-' + (pl.p + q);
-        if (isT ? (e.av || {})[kk] === 1 : (e.closed || []).includes(kk)) {
-          out.push({ k, txt: `${cName(S, cd.classId)} ${SS(S, cd.subj)} · ${EP.GUN[pl.d]} ${pl.p + 1}. ders` });
+        const isClosed = (kind === 'cls' || kind === 'room') ? (e.closed || []).includes(kk) : (e.av || {})[kk] === 1;
+        if (isClosed) {
+          out.push({ k, txt: `${cName(S, cd.classId)} ${SS(S, cd.subj)} · ${GN[pl.d] || ''} ${pl.p + 1}. ders` });
           break;
         }
       }
     }
     return out;
+  }
+
+  function evictClosedPlacements(S) {
+    if (!S || !S.place) return [];
+    const D = +S.school.D || 5, P = +S.school.P || 7;
+    const cm = cardMap(S);
+    const tMap = new Map((S.teachers || []).map(t => [t.id, t]));
+    const cMap = new Map((S.classes || []).map(c => [c.id, c]));
+    const rMap = new Map((S.rooms || []).map(r => [r.id, r]));
+    const GN = EP.GUN || ['Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi'];
+    const toEvict = new Map();
+
+    const markEvict = (bid, cd, pl, reason) => {
+      if (toEvict.has(bid)) return;
+      const short = cd ? `${cName(S, cd.classId)} ${SS(S, cd.subj)}` : bid;
+      const where = pl && pl.d != null && pl.p != null ? `${GN[pl.d] || ''} ${pl.p + 1}. ders` : '';
+      toEvict.set(bid, {
+        bid,
+        cardId: cd ? cd.id : '',
+        classId: cd ? cd.classId : '',
+        teacherId: cd ? (cd.teacherId || '') : '',
+        short,
+        where,
+        reason
+      });
+    };
+
+    for (const [bid, pl] of Object.entries(S.place)) {
+      const [cid, idxStr] = bid.split(':');
+      const cd = cm.get(cid);
+      if (!pl || !cd) { markEvict(bid, cd, pl, 'missing'); continue; }
+      const parts = parsePat(cd.pattern, cd.hours);
+      const bIdx = Number(idxStr);
+      if (!Number.isInteger(bIdx) || bIdx < 0 || bIdx >= parts.length) { markEvict(bid, cd, pl, 'pattern'); continue; }
+      const len = parts[bIdx] || 1;
+      if (pl.d < 0 || pl.d >= D || pl.p < 0 || pl.p + len > P) { markEvict(bid, cd, pl, 'bounds'); continue; }
+
+      const cls = cMap.get(cd.classId);
+      if (!cls) { markEvict(bid, cd, pl, 'no_class'); continue; }
+      const clsClosed = new Set(cls.closed || []);
+      const t1 = cd.teacherId ? tMap.get(cd.teacherId) : null;
+      const t2 = (cd.coTeacherId && cd.coTeacherId !== cd.teacherId) ? tMap.get(cd.coTeacherId) : null;
+      const rid = pl.roomId || cd.roomId || '';
+      const rm = rid ? rMap.get(rid) : null;
+      const rmClosed = rm ? new Set(rm.closed || []) : null;
+
+      for (let q = 0; q < len; q++) {
+        const kk = pl.d + '-' + (pl.p + q);
+        if (clsClosed.has(kk)) { markEvict(bid, cd, pl, 'class_closed'); break; }
+        if (t1 && (t1.av || {})[kk] === 1) { markEvict(bid, cd, pl, 'teacher_closed'); break; }
+        if (t2 && (t2.av || {})[kk] === 1) { markEvict(bid, cd, pl, 'coteacher_closed'); break; }
+        if (rmClosed && rmClosed.has(kk)) { markEvict(bid, cd, pl, 'room_closed'); break; }
+      }
+    }
+
+    const { bad } = placedCore(S);
+    for (const bid of bad) {
+      markEvict(bid, cm.get(bid.split(':')[0]), S.place[bid], 'rule_conflict');
+    }
+
+    const evicted = [...toEvict.values()];
+    for (const it of evicted) delete S.place[it.bid];
+    return evicted;
   }
 
   function lockImpact(S, fixedIds, ents) {
@@ -3027,8 +3159,7 @@
     t.av = t.av || {};
     for (let p = 0; p < P; p++) t.av[d + '-' + p] = 1;
     t.wantFreeDays = 0;
-    const { bad } = placedCore(S);
-    bad.forEach(b => delete S.place[b]);
+    evictClosedPlacements(S);
     return true;
   }
 
@@ -4877,7 +5008,7 @@
     autoTimes, times, cardMap, tName, tShort, cName, loads, openOf, classHours, classOpen,
     buildModel, placedCore, occ, SCOPE, ttkbInfoFor, modeFor, tMode, tcRulesFor, tcHours, tcViolation, tcAll,
     rehberOf, clsStat, pickTeacher, pickTeacherBalanced, assignCards, assignCardsBalanced, setRehber, rehberAuto, findClassSubjCard, newCard, applyTemplate, closeExtra,
-    lockedIds, lockedInClosed, lockImpact, impactFor, whyText, whyAt, precheck, quality, editInfoFor,
+    lockedIds, lockedInClosed, evictClosedPlacements, capturePlanSnapshotCfg, applyPlanSnapshotCfg, PLAN_CFG_KEYS, lockImpact, impactFor, whyText, whyAt, precheck, quality, editInfoFor,
     isRehberCard, scheduleInputHash, assignmentAlerts, balanceLoadSuggestions,
     parseBulkTeachers, parseBulkClasses,
     schoolWeeklyMax, syncTeachersWithSchoolLimits, addMissingMandatoryForClasses, autoFillElectives, autoFillAndAssignElectives, collectClassGaps,

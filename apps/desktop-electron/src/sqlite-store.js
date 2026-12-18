@@ -244,7 +244,9 @@ export class SqliteProjectStore {
       total: Number(entry.total || 0),
       locked: Number(entry.locked || 0),
       place: entry.place && typeof entry.place === 'object' ? entry.place : {},
-      cardPatterns: entry.cardPatterns && typeof entry.cardPatterns === 'object' ? entry.cardPatterns : {}
+      cardPatterns: entry.cardPatterns && typeof entry.cardPatterns === 'object' ? entry.cardPatterns : {},
+      cfg: entry.cfg && typeof entry.cfg === 'object' ? entry.cfg : null,
+      last: entry.last && typeof entry.last === 'object' ? entry.last : null
     };
     if (this.db) {
       this.db.prepare(`
@@ -268,7 +270,7 @@ export class SqliteProjectStore {
         clean.placed,
         clean.total,
         clean.locked,
-        JSON.stringify({ place: clean.place, cardPatterns: clean.cardPatterns })
+        JSON.stringify({ place: clean.place, cardPatterns: clean.cardPatterns, cfg: clean.cfg, last: clean.last })
       );
     } else {
       const list = (this.state.savedPlans[pid] || []).filter(x => x.id !== clean.id);
@@ -303,7 +305,9 @@ export class SqliteProjectStore {
           total: r.total,
           locked: r.locked,
           place: p.place || {},
-          cardPatterns: p.cardPatterns || {}
+          cardPatterns: p.cardPatterns || {},
+          cfg: p.cfg || null,
+          last: p.last || null
         };
       });
     }
