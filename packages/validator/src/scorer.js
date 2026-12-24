@@ -129,8 +129,19 @@ export function compareEvaluations(a, b) {
   if (a.validation.metrics.hardViolationCount !== b.validation.metrics.hardViolationCount) {
     return b.validation.metrics.hardViolationCount - a.validation.metrics.hardViolationCount;
   }
-  if (a.validation.metrics.assignedBlocks !== b.validation.metrics.assignedBlocks) {
-    return a.validation.metrics.assignedBlocks - b.validation.metrics.assignedBlocks;
+  const aComplete = Boolean(a.validation.isComplete);
+  const bComplete = Boolean(b.validation.isComplete);
+  if (aComplete !== bComplete) return aComplete ? 1 : -1;
+  if (!aComplete) {
+    const aHoursRatio = a.validation.metrics.totalHours > 0 ? a.validation.metrics.assignedHours / a.validation.metrics.totalHours : 0;
+    const bHoursRatio = b.validation.metrics.totalHours > 0 ? b.validation.metrics.assignedHours / b.validation.metrics.totalHours : 0;
+    if (Math.abs(aHoursRatio - bHoursRatio) > 1e-9) return aHoursRatio - bHoursRatio;
+    const aBlkRatio = a.validation.metrics.totalBlocks > 0 ? a.validation.metrics.assignedBlocks / a.validation.metrics.totalBlocks : 0;
+    const bBlkRatio = b.validation.metrics.totalBlocks > 0 ? b.validation.metrics.assignedBlocks / b.validation.metrics.totalBlocks : 0;
+    if (Math.abs(aBlkRatio - bBlkRatio) > 1e-9) return aBlkRatio - bBlkRatio;
+    if (a.validation.metrics.assignedBlocks !== b.validation.metrics.assignedBlocks) {
+      return a.validation.metrics.assignedBlocks - b.validation.metrics.assignedBlocks;
+    }
   }
   if (a.qualityScore !== b.qualityScore) {
     return a.qualityScore - b.qualityScore;

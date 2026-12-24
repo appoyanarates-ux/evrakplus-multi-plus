@@ -78,6 +78,9 @@ def _extract_constraint_maps(constraints, lunch_after):
     tc_diff_soft_w = 0
     tc_gap_hard = False
     tc_gap_soft_w = 0
+    tc_max_hard = 0
+    tc_max_lim = 0
+    tc_max_soft_w = 0
     heavy_set = set()
     heavy_hard = False
     heavy_soft_w = 0
@@ -129,6 +132,13 @@ def _extract_constraint_maps(constraints, lunch_after):
                 tc_gap_hard = True
             else:
                 tc_gap_soft_w = max(tc_gap_soft_w, _soft_level_weight(lvl, 580, 260, 90))
+        elif ctype == "teacher_class_daily_max_hours":
+            mh = max(1, int(params.get("maxHours") or 2))
+            if lvl == "HARD":
+                tc_max_hard = mh if tc_max_hard == 0 else min(tc_max_hard, mh)
+            else:
+                tc_max_lim = mh if tc_max_lim == 0 else min(tc_max_lim, mh)
+                tc_max_soft_w = max(tc_max_soft_w, _soft_level_weight(lvl, 250, 115, 50))
         elif ctype == "heavy_subjects_morning":
             for sk in (params.get("subjectKeys") or []):
                 if sk:
@@ -148,6 +158,8 @@ def _extract_constraint_maps(constraints, lunch_after):
         tc_diff_soft_w = 0
     if tc_gap_hard:
         tc_gap_soft_w = 0
+    if tc_max_hard > 0:
+        tc_max_soft_w = 0
     if heavy_hard:
         heavy_soft_w = 0
     return {
@@ -163,6 +175,9 @@ def _extract_constraint_maps(constraints, lunch_after):
         "tc_diff_soft_w": tc_diff_soft_w,
         "tc_gap_hard": tc_gap_hard,
         "tc_gap_soft_w": tc_gap_soft_w,
+        "tc_max_hard": tc_max_hard,
+        "tc_max_lim": tc_max_lim,
+        "tc_max_soft_w": tc_max_soft_w,
         "heavy_set": heavy_set,
         "heavy_hard": heavy_hard,
         "heavy_soft_w": heavy_soft_w,
@@ -180,20 +195,26 @@ def _add_teacher_class_constraints(model, D, P, blocks_list, x_vars, cmaps, pena
     tc_diff_soft_w = int(cmaps.get("tc_diff_soft_w") or 0) if penalties is not None else 0
     tc_gap_hard = bool(cmaps.get("tc_gap_hard"))
     tc_gap_soft_w = int(cmaps.get("tc_gap_soft_w") or 0) if penalties is not None else 0
+    tc_max_hard = int(cmaps.get("tc_max_hard") or 0)
+    tc_max_lim = int(cmaps.get("tc_max_lim") or 0)
+    tc_max_soft_w = int(cmaps.get("tc_max_soft_w") or 0) if penalties is not None else 0
 
-    if not (tc_diff_hard or tc_diff_soft_w > 0 or tc_gap_hard or tc_gap_soft_w > 0):
+    if not (tc_diff_hard or tc_diff_soft_w > 0 or tc_gap_hard or tc_gap_soft_w > 0 or tc_max_hard > 0 or (tc_max_soft_w > 0 and tc_max_lim > 0)):
         return
 
     tc_indices = defaultdict(list)
     tc_aid_pat_cnt = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+    tc_aid_pat_hrs = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
     for bi, b in enumerate(blocks_list):
         cid = b["classId"]
         aid = b.get("assignmentId", f"b_{bi}")
         pi = b.get("patIndex", 0)
+        blen = int(b["length"])
         t_ids = [t for t in ([b.get("teacherId")] + list(b.get("coTeacherIds", []))) if t]
         for tid in t_ids:
             tc_indices[(tid, cid)].append(bi)
             tc_aid_pat_cnt[(tid, cid)][aid][pi] += 1
+            tc_aid_pat_hrs[(tid, cid)][aid][pi] += blen
 
     pair_seq = 0
     for (tid, cid), bi_list in tc_indices.items():
@@ -201,9 +222,36 @@ def _add_teacher_class_constraints(model, D, P, blocks_list, x_vars, cmaps, pena
             max(pat_map.values()) if pat_map else 0
             for pat_map in tc_aid_pat_cnt[(tid, cid)].values()
         )
-        if max_total_blocks < 2:
+        max_total_hours = sum(
+            max(pat_map.values()) if pat_map else 0
+            for pat_map in tc_aid_pat_hrs[(tid, cid)].values()
+        )
+        eff_max_lim = tc_max_hard if tc_max_hard > 0 else tc_max_lim
+        need_max_h = (tc_max_hard > 0 or (tc_max_soft_w > 0 and tc_max_lim > 0)) and eff_max_lim > 0 and max_total_hours > eff_max_lim
+        if max_total_blocks < 2 and not need_max_h:
             continue
         pair_seq += 1
+
+        if need_max_h:
+            for d in range(D):
+                day_terms = []
+                for bi in bi_list:
+                    blen = int(blocks_list[bi]["length"])
+                    for (dd, _pp), xv in x_vars[bi].items():
+                        if dd == d:
+                            day_terms.append((blen, xv))
+                if not day_terms:
+                    continue
+                if tc_max_hard > 0:
+                    model.Add(sum(blen * xv for blen, xv in day_terms) <= tc_max_hard)
+                elif penalties is not None and tc_max_soft_w > 0 and tc_max_lim > 0:
+                    ub_h = max(1, max_total_hours - tc_max_lim)
+                    ex_h = model.NewIntVar(0, ub_h, f"{tag}_tcm_{pair_seq}_{d}")
+                    model.Add(ex_h >= sum(blen * xv for blen, xv in day_terms) - tc_max_lim)
+                    penalties.append(ex_h * tc_max_soft_w)
+
+        if max_total_blocks < 2:
+            continue
 
         if tc_diff_hard or tc_diff_soft_w > 0:
             hard_cap = max(1, (max_total_blocks + D - 1) // D)
@@ -592,6 +640,9 @@ def _stream_fast_constructive(data, start_t0, emit_live=True):
     tc_diff_soft_seed = cmaps["tc_diff_soft_w"]
     tc_gap_hard_seed = cmaps["tc_gap_hard"]
     tc_gap_soft_seed = cmaps["tc_gap_soft_w"]
+    tc_max_hard_seed = cmaps["tc_max_hard"]
+    tc_max_lim_seed = cmaps["tc_max_lim"]
+    tc_max_soft_seed = cmaps["tc_max_soft_w"]
 
     aid_block_cnt = defaultdict(int)
     tc_total_cnt = defaultdict(int)
@@ -655,6 +706,7 @@ def _stream_fast_constructive(data, start_t0, emit_live=True):
     c_subj_days = defaultdict(set)
     pg_fixed_dp = {}
 
+    cls_closed_map = {cid: set(c.get("closedSlots", [])) for cid, c in classes.items()}
     r_closed_map = {rid: set(r.get("closedSlots", [])) for rid, r in rooms.items()}
     t_pref_free = {tid: set(t.get("preferredFreeSlots", [])) for rid_k, (tid, t) in enumerate(teachers.items())}
     t_avoid_days = {tid: set(int(x) for x in (t.get("avoidDays") or [])) for tid, t in teachers.items()}
@@ -729,6 +781,8 @@ def _stream_fast_constructive(data, start_t0, emit_live=True):
                 next_bi = t_owner.get((tid, d, p + length))
                 if next_bi is not None and next_bi != bi and blocks[next_bi]["classId"] == cid:
                     return False, None
+            if tc_max_hard_seed > 0 and tc_day_hrs[(tid, cid, d)] + length > tc_max_hard_seed:
+                return False, None
 
         er = elig_rooms[bi]
         if rooms and (b.get("roomId") or b.get("requiredRoomType") or classes.get(cid, {}).get("homeRoomId")):
@@ -786,6 +840,21 @@ def _stream_fast_constructive(data, start_t0, emit_live=True):
                 sc -= 6.0
             elif c_day_load[(cid, d)] > 0:
                 sc += 5.0
+            if length == 2:
+                c_cl = cls_closed_map.get(cid, ())
+                seg_a = p
+                while seg_a > 0 and f"{d}-{seg_a - 1}" not in c_cl and (cid, d, seg_a - 1) not in c_busy_full and not (lunch_hard and lunch_after > 0 and seg_a == lunch_after):
+                    seg_a -= 1
+                seg_b = p + length - 1
+                while seg_b + 1 < P and f"{d}-{seg_b + 1}" not in c_cl and (cid, d, seg_b + 1) not in c_busy_full and not (lunch_hard and lunch_after > 0 and seg_b + 1 == lunch_after):
+                    seg_b += 1
+                tot_free = seg_b - seg_a + 1
+                left_free = p - seg_a
+                right_free = seg_b - (p + length - 1)
+                if 1 + (left_free // 2) + (right_free // 2) < (tot_free // 2):
+                    sc += 18.0
+                elif (left_free % 2) == 1:
+                    sc += 3.5
         for k in range(length):
             if (p + k) in sf_map:
                 sc += sf_map[p + k]
@@ -795,6 +864,12 @@ def _stream_fast_constructive(data, start_t0, emit_live=True):
         for tid in t_ids:
             if d in t_avoid_days.get(tid, ()):
                 sc += 12
+            if tc_max_soft_seed > 0 and tc_max_lim_seed > 0:
+                prev_ch = tc_day_hrs[(tid, cid, d)]
+                ex_b = max(0, prev_ch - tc_max_lim_seed)
+                ex_a = max(0, prev_ch + length - tc_max_lim_seed)
+                if ex_a > ex_b:
+                    sc += (ex_a - ex_b) * 32.0
             if t_day_load[(tid, d)] > 0:
                 adj = ((tid, d, p - 1) in t_busy) or ((tid, d, p + length) in t_busy)
                 sc += -14 if adj else 8
@@ -819,6 +894,7 @@ def _stream_fast_constructive(data, start_t0, emit_live=True):
     aid_day_cnt = defaultdict(int)
     c_subj_day_cnt = defaultdict(int)
     tc_day_cnt = defaultdict(int)
+    tc_day_hrs = defaultdict(int)
 
     def apply_place(bi, d, p, rid):
         b = blocks[bi]
@@ -855,6 +931,7 @@ def _stream_fast_constructive(data, start_t0, emit_live=True):
         for tid in t_ids:
             t_day_load[(tid, d)] += length
             tc_day_cnt[(tid, cid, d)] += 1
+            tc_day_hrs[(tid, cid, d)] += length
 
     def remove_place(bi):
         b = blocks[bi]
@@ -892,6 +969,7 @@ def _stream_fast_constructive(data, start_t0, emit_live=True):
         for tid in t_ids:
             t_day_load[(tid, d)] -= length
             tc_day_cnt[(tid, cid, d)] -= 1
+            tc_day_hrs[(tid, cid, d)] -= length
         return old
 
     t_total_load = defaultdict(int)
@@ -1939,12 +2017,24 @@ def solve_with_pattern_choices(data, t0, time_budget, seed_placements=None):
     _add_teacher_class_constraints(model, D, P, vblocks, x_vars, cmaps, penalties=penalties, tag="c")
 
     auto_free_pat = bool(options.get("autoFreeDayForOpenTeachers"))
+    pat_assigned_h = defaultdict(int)
+    for a in data.get("assignments", []):
+        ah = int(a.get("hours") or 0)
+        for tid_a in [x for x in ([a.get("teacherId")] + list(a.get("coTeacherIds", []))) if x]:
+            pat_assigned_h[tid_a] += ah
     for tid, t in teachers.items():
+        pref_free_p = set(t.get("preferredFreeSlots", []))
+        avoid_days_p = set(int(x) for x in (t.get("avoidDays") or []))
+        t_closed_p = set(t.get("closedSlots", []))
+        open_days_p = max(1, sum(1 for d_i in range(D) if any(f"{d_i}-{p_i}" not in t_closed_p for p_i in range(P))))
+        ah_t = pat_assigned_h.get(tid, 0)
         dmax = int(t.get("dmax") or P)
         cmax = int(t.get("cmax") or 0)
         want_free = max(0, min(D - 1, int(t.get("wantFreeDays") or 0)))
         if want_free == 0 and auto_free_pat and D > 1:
             want_free = 1
+        exp_d_p = max(1, min(open_days_p, D - want_free)) if want_free > 0 else open_days_p
+        bal_ceil_p = max(1, (ah_t + exp_d_p - 1) // exp_d_p) if ah_t > 0 else P
         wday_list = []
         for d in range(D):
             occ_p = []
@@ -1958,6 +2048,11 @@ def solve_with_pattern_choices(data, t0, time_budget, seed_placements=None):
                     s_var = model.NewBoolVar(f"ctocc_{tid}_{d}_{p}")
                     model.Add(s_var == sum(vlist))
                     occ_p.append(s_var)
+                if occ_p[-1] is not None:
+                    if f"{d}-{p}" in pref_free_p:
+                        penalties.append(occ_p[-1] * 24)
+                    if d in avoid_days_p:
+                        penalties.append(occ_p[-1] * 10)
             active_occ = [v for v in occ_p if v is not None]
             if active_occ and dmax < P:
                 model.Add(sum(active_occ) <= dmax)
@@ -1969,13 +2064,21 @@ def solve_with_pattern_choices(data, t0, time_budget, seed_placements=None):
             wday_v, day_gaps = _build_day_envelope(model, f"ct_{tid}_{d}", occ_p)
             if wday_v is not None:
                 wday_list.append(wday_v)
+                if ah_t >= 6 and len(active_occ) >= 2:
+                    shr_p = model.NewIntVar(0, 2, f"ctshr_{tid}_{d}")
+                    model.Add(shr_p >= 2 * wday_v - sum(active_occ))
+                    penalties.append(shr_p * 20)
+                if ah_t >= 4 and len(active_occ) > bal_ceil_p:
+                    obal_p = model.NewIntVar(0, P, f"ctobal_{tid}_{d}")
+                    model.Add(obal_p >= sum(active_occ) - bal_ceil_p)
+                    penalties.append(obal_p * 14)
             for gvar in day_gaps:
                 penalties.append(gvar * 400)
         if want_free > 0 and wday_list and D > 1:
             tmax = max(1, D - want_free)
             ex_d = model.NewIntVar(0, D, f"ctexd_{tid}")
             model.Add(ex_d >= sum(wday_list) - tmax)
-            penalties.append(ex_d * 250)
+            penalties.append(ex_d * 260)
 
     for cid, cls in classes.items():
         dmax = int(cls.get("dmax") or P)
@@ -2107,21 +2210,10 @@ def solve_instance(data):
         "improveMode": improve_mode
     })
 
-    # Canli blok yerlestirme akisi: 0/N -> ... -> N/N anlik sayac degisimi + CP-SAT warm-start / kismi yedek tohumu
+    # Canli blok yerlestirme akisi: 0/N -> ... -> N/N anlik sayac degisimi + tam tohum bulunursa CP-SAT warm-start
     seed_placements = {}
     if not improve_mode and len(blocks) > 0:
         seed_placements = _stream_fast_constructive(data, t0, emit_live=stream_progress)
-        if len(seed_placements) < len(blocks) and len(blocks) >= 10 and time_limit >= 3.0:
-            climb_budget = min(1.6, max(0.6, time_limit * 0.15))
-            climb_pl, _ = solve_max_partial(
-                data,
-                partial_time_limit=climb_budget,
-                emit_live=stream_progress,
-                seed_placements=seed_placements,
-                start_t0=t0
-            )
-            if len(climb_pl) > len(seed_placements):
-                seed_placements = climb_pl
 
     # Sabit blok paritesi matematiksel olarak sigmiyorsa (ornegin 7 saatlik 5 gunde 16x2 sa) bosa bekleme
     if not improve_mode and not data.get("patternCandidates") and len(blocks) > 0:
@@ -2146,7 +2238,16 @@ def solve_instance(data):
                 "infeasibleDiagnostics": diag
             }
 
-    use_seed_hints = len(blocks) > 0 and len(seed_placements) >= max(1, int(len(blocks) * 0.65))
+    # Yalnizca %100 tam ve tutarli baslangic tohumu oldugunda CP-SAT repair_hint'e tam ipucu ver (kismi cikmaz tohumla kilitleme!)
+    use_seed_hints = len(blocks) > 0 and len(seed_placements) == len(blocks)
+    all_blocks_hinted = len(blocks) > 0 and all(
+        bool(
+            bb.get("lockedPlacement")
+            or (options.get("useHints", True) and bb.get("hintPlacement"))
+            or (use_seed_hints and seed_placements.get(bb["blockId"]))
+        )
+        for bb in blocks
+    )
 
     cmaps = _extract_constraint_maps(constraints, lunch_after)
     diff_day_active = cmaps["diff_hard"]
@@ -2281,12 +2382,15 @@ def solve_instance(data):
                 out["infeasibleDiagnostics"] = diag
             return out
 
-        # Tam ve tutarli warm-start ipucu (hem secili hem rakip degiskenler)
+        # Tam ve tutarli warm-start ipucu: tum bloklarda ipucu varsa rakip degiskenleri 0 ipucuyla kapat; kismi ipucunda yalnizca 1 ipucu ver
         if hint_pl:
             h_dp = (int(hint_pl["day"]), int(hint_pl["period"]))
             if h_dp in b_vars:
-                for dp_key, var in b_vars.items():
-                    model.AddHint(var, 1 if dp_key == h_dp else 0)
+                if all_blocks_hinted:
+                    for dp_key, var in b_vars.items():
+                        model.AddHint(var, 1 if dp_key == h_dp else 0)
+                else:
+                    model.AddHint(b_vars[h_dp], 1)
 
         # Her blok tam olarak bir yere yerlesmeli
         model.AddExactlyOne(list(b_vars.values()))
@@ -2544,6 +2648,18 @@ def solve_instance(data):
             for cnt in cmap.values():
                 if cnt <= D:
                     teacher_min_days[tb] = max(teacher_min_days[tb], cnt)
+    if cmaps["tc_max_hard"] > 0:
+        mh_cap = int(cmaps["tc_max_hard"])
+        t_cls_hrs = defaultdict(lambda: defaultdict(int))
+        for b in blocks:
+            blen_h = int(b["length"])
+            for tb in [t for t in ([b.get("teacherId")] + list(b.get("coTeacherIds", []))) if t]:
+                t_cls_hrs[tb][b["classId"]] += blen_h
+        for tb, hmap in t_cls_hrs.items():
+            for hrs in hmap.values():
+                req_d = (hrs + mh_cap - 1) // mh_cap
+                if req_d <= D:
+                    teacher_min_days[tb] = max(teacher_min_days[tb], req_d)
 
     for tid, t in teachers.items():
         pref_free = set(t.get("preferredFreeSlots", []))
@@ -2587,7 +2703,7 @@ def solve_instance(data):
         can_optimize_days = assigned_h > 0 and D > 1 and min_needed_days < D
         if want_free == 0 and closed_days_cnt == 0 and auto_free_open and can_optimize_days:
             want_free = min(1, max_feasible_free)
-        compact_days = bool(t.get("compactDays")) or improve_mode
+        compact_days = bool(t.get("compactDays"))
 
         if auto_free_open and can_optimize_days:
             exp_days = max(1, min(open_days_cnt, min_needed_days))
@@ -2685,18 +2801,18 @@ def solve_instance(data):
                 model.Add(empty_duty + wday_by_d[dd] >= 1)
                 penalties.append(empty_duty * (45 if improve_mode else 35))
 
-        # Cift ceza binmesini (double-penalty) onleyerek once birincil want_free hedefini, ardindan mumkunse ek bos gunleri odullendir
+        # Cift ceza binmesini (double-penalty) onleyerek once birincil want_free hedefini, ardindan (kullanici Maksimum bos gun / compactDays actiysa) ek bos gunleri odullendir
         if want_free > 0 and working_day_vars and D > 1:
             target_max_days = max(1, D - want_free)
             excess_days = model.NewIntVar(0, D, f"exday_{tid}")
             model.Add(excess_days >= sum(working_day_vars) - target_max_days)
             penalties.append(excess_days * free_day_weight)
-            if (auto_free_open or improve_mode) and can_optimize_days and target_max_days > min_needed_days:
+            if (auto_free_open or compact_days) and can_optimize_days and target_max_days > min_needed_days:
                 bonus_w = 55 if auto_free_open else 28
                 extra_work_days = model.NewIntVar(0, D, f"mxday_{tid}")
                 model.Add(extra_work_days >= sum(working_day_vars) - min_needed_days)
                 penalties.append(extra_work_days * bonus_w)
-        elif (auto_free_open or improve_mode) and can_optimize_days and working_day_vars:
+        elif (auto_free_open or compact_days) and can_optimize_days and working_day_vars:
             max_free_weight = (195 if improve_mode else 155) if auto_free_open else 55
             extra_work_days = model.NewIntVar(0, D, f"mxday_{tid}")
             model.Add(extra_work_days >= sum(working_day_vars) - min_needed_days)
@@ -2741,7 +2857,16 @@ def solve_instance(data):
                     model.Add(ex_cg >= sum(c_gaps) - cgl)
                     penalties.append(ex_cg * 140)
 
-    # En kisitli bloklardan (kilitli -> paralel -> dar adayli -> uzun bloklu) baslayan arama stratejisi
+    # En kisitli bloklardan (kilitli -> paralel -> dar adayli -> uzun bloklu) baslayan ve 2+ saatlik bloklarda parite koruyan arama stratejisi
+    cls_closed_lookup = {cid_k: set(c_obj.get("closedSlots", [])) for cid_k, c_obj in classes.items()}
+
+    def _seg_parity_offset(cid_k, d_k, p_k):
+        c_cl = cls_closed_lookup.get(cid_k, ())
+        seg_s = p_k
+        while seg_s > 0 and f"{d_k}-{seg_s - 1}" not in c_cl and not (lunch_hard and lunch_after > 0 and seg_s == lunch_after):
+            seg_s -= 1
+        return (p_k - seg_s) % 2
+
     ordered_bis = sorted(
         range(len(blocks)),
         key=lambda bi: (
@@ -2752,7 +2877,13 @@ def solve_instance(data):
     )
     decision_vars = []
     for bi in ordered_bis:
-        for dp in sorted(x_vars[bi].keys()):
+        blen_i = int(blocks[bi]["length"])
+        cid_i = blocks[bi]["classId"]
+        if blen_i >= 2:
+            ordered_dps = sorted(x_vars[bi].keys(), key=lambda dp: (dp[0], _seg_parity_offset(cid_i, dp[0], dp[1]), dp[1]))
+        else:
+            ordered_dps = sorted(x_vars[bi].keys())
+        for dp in ordered_dps:
             decision_vars.append(x_vars[bi][dp])
     if decision_vars:
         model.AddDecisionStrategy(decision_vars, cp_model.CHOOSE_FIRST, cp_model.SELECT_MAX_VALUE)
@@ -2869,10 +3000,15 @@ def solve_instance(data):
     if status_code not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         zc_list = None
         if want_partial or seed_placements:
-            if seed_placements and len(seed_placements) > 0:
+            rem_for_partial = (time_limit - (time.time() - t0)) if time_limit > 0 else 2.0
+            if want_partial and len(seed_placements) < len(blocks) and rem_for_partial >= 0.8:
+                partial_limit = min(2.0, max(0.8, rem_for_partial))
+                climb_pl, zc_list = solve_max_partial(data, partial_time_limit=partial_limit, seed_placements=seed_placements)
+                partial_pl = climb_pl if len(climb_pl) >= len(seed_placements) else dict(seed_placements)
+            elif seed_placements and len(seed_placements) > 0:
                 partial_pl = dict(seed_placements)
             else:
-                partial_limit = min(2.5, max(1.0, time_limit * 0.2 if time_limit > 0 else 2.0))
+                partial_limit = min(2.0, max(0.8, time_limit * 0.2 if time_limit > 0 else 1.5))
                 partial_pl, zc_list = solve_max_partial(data, partial_time_limit=partial_limit, seed_placements=seed_placements)
             if partial_pl:
                 result["partialPlacements"] = partial_pl

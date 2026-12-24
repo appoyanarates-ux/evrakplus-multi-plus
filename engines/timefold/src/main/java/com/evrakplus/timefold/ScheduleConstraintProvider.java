@@ -23,6 +23,7 @@ public class ScheduleConstraintProvider implements ConstraintProvider {
             subjectPairDiffDay(cf),
             teacherClassDiffDaysHard(cf),
             teacherClassNoAdjacentHard(cf),
+            teacherClassDailyMaxHoursHard(cf),
             parallelGroupSync(cf),
             teacherDailyMax(cf),
             teacherConsecutiveMax(cf),
@@ -34,6 +35,7 @@ public class ScheduleConstraintProvider implements ConstraintProvider {
             subjectPairDiffDaySoft(cf),
             teacherClassDiffDaysSoft(cf),
             teacherClassNoAdjacentSoft(cf),
+            teacherClassDailyMaxHoursSoft(cf),
             softSlotAndHeavyMorning(cf),
             teacherFreeDaysTarget(cf),
             teacherPreferredFree(cf),
@@ -114,6 +116,27 @@ public class ScheduleConstraintProvider implements ConstraintProvider {
             .filter((a, b) -> a.isTcGapHard() && a.getTeacherId() != null && !a.getTeacherId().isEmpty() && a.isAdjacentTo(b))
             .penalize(HardMediumSoftScore.ONE_HARD)
             .asConstraint("teacherClassNoAdjacentHard");
+    }
+
+    private Constraint teacherClassDailyMaxHoursHard(ConstraintFactory cf) {
+        return cf.forEach(LessonBlock.class)
+            .filter(b -> b.isTcMaxHard() && b.getTcMaxHours() > 0 && b.getTeacherId() != null && !b.getTeacherId().isEmpty())
+            .groupBy(b -> b.getTeacherId() + "|" + b.getClassId(),
+                     b -> b.getTimeslot().getDay(),
+                     ConstraintCollectors.toList())
+            .filter((tcKey, day, list) -> {
+                int lim = list.get(0).getTcMaxHours();
+                int sum = 0;
+                for (LessonBlock b : list) sum += b.getLength();
+                return sum > lim;
+            })
+            .penalize(HardMediumSoftScore.ONE_HARD, (tcKey, day, list) -> {
+                int lim = list.get(0).getTcMaxHours();
+                int sum = 0;
+                for (LessonBlock b : list) sum += b.getLength();
+                return sum - lim;
+            })
+            .asConstraint("teacherClassDailyMaxHoursHard");
     }
 
     private Constraint parallelGroupSync(ConstraintFactory cf) {
@@ -242,6 +265,29 @@ public class ScheduleConstraintProvider implements ConstraintProvider {
                 && a.getTeacherId() != null && !a.getTeacherId().isEmpty() && a.isAdjacentTo(b))
             .penalize(HardMediumSoftScore.ONE_SOFT, (a, b) -> a.getTcGapSoftWeight())
             .asConstraint("teacherClassNoAdjacentSoft");
+    }
+
+    private Constraint teacherClassDailyMaxHoursSoft(ConstraintFactory cf) {
+        return cf.forEach(LessonBlock.class)
+            .filter(b -> !b.isTcMaxHard() && b.getTcMaxSoftWeight() > 0 && b.getTcMaxHours() > 0
+                && b.getTeacherId() != null && !b.getTeacherId().isEmpty())
+            .groupBy(b -> b.getTeacherId() + "|" + b.getClassId(),
+                     b -> b.getTimeslot().getDay(),
+                     ConstraintCollectors.toList())
+            .filter((tcKey, day, list) -> {
+                int lim = list.get(0).getTcMaxHours();
+                int sum = 0;
+                for (LessonBlock b : list) sum += b.getLength();
+                return sum > lim;
+            })
+            .penalize(HardMediumSoftScore.ONE_SOFT, (tcKey, day, list) -> {
+                int lim = list.get(0).getTcMaxHours();
+                int w = list.get(0).getTcMaxSoftWeight();
+                int sum = 0;
+                for (LessonBlock b : list) sum += b.getLength();
+                return (sum - lim) * w;
+            })
+            .asConstraint("teacherClassDailyMaxHoursSoft");
     }
 
     private Constraint softSlotAndHeavyMorning(ConstraintFactory cf) {

@@ -84,6 +84,7 @@ public class Main {
         boolean lunchHard = false;
         boolean tcDiffHard = false;
         boolean tcGapHard = false;
+        int tcMaxHard = 0;
         boolean heavyHard = false;
         int heavyLateStart = Math.max(1, P - 2);
         Set<String> heavySubjects = new HashSet<>();
@@ -97,6 +98,10 @@ public class Main {
             if ("block_no_across_lunch".equals(type) && "HARD".equals(level)) lunchHard = true;
             if ("teacher_class_diff_days".equals(type) && "HARD".equals(level)) tcDiffHard = true;
             if ("teacher_class_no_adjacent".equals(type) && "HARD".equals(level)) tcGapHard = true;
+            if ("teacher_class_daily_max_hours".equals(type) && "HARD".equals(level)) {
+                int mh = Math.max(1, c.path("params").path("maxHours").asInt(2));
+                tcMaxHard = tcMaxHard > 0 ? Math.min(tcMaxHard, mh) : mh;
+            }
             if ("heavy_subjects_morning".equals(type) && "HARD".equals(level) && P >= 5) {
                 heavyHard = true;
                 for (JsonNode sk : c.path("params").path("subjectKeys")) heavySubjects.add(sk.asText());
@@ -171,20 +176,22 @@ public class Main {
             int lockPer = locked ? b.path("lockedPlacement").get("period").asInt() : -1;
 
             List<Integer> validSlots = new ArrayList<>();
-            for (int d = 0; d < D; d++) {
-                for (int p = 0; p + len <= P; p++) {
-                    if (locked && (d != lockDay || p != lockPer)) continue;
-                    if (lunchHard && b.path("forbidAcrossLunch").asBoolean(true) && lunchAfter > 0
-                        && p < lunchAfter && p + len > lunchAfter) continue;
-                    boolean ok = true;
-                    boolean enforceHeavy = classHeavyFitHard.contains(cid) && heavySubjects.contains(b.get("subjectKey").asText());
-                    for (int k = 0; k < len; k++) {
-                        if (closed.contains(d + "-" + (p + k)) || forbidP.contains(p + k) || (enforceHeavy && (p + k) >= heavyLateStart)) {
-                            ok = false;
-                            break;
+            if (!(tcMaxHard > 0 && !tids.isEmpty() && len > tcMaxHard)) {
+                for (int d = 0; d < D; d++) {
+                    for (int p = 0; p + len <= P; p++) {
+                        if (locked && (d != lockDay || p != lockPer)) continue;
+                        if (lunchHard && b.path("forbidAcrossLunch").asBoolean(true) && lunchAfter > 0
+                            && p < lunchAfter && p + len > lunchAfter) continue;
+                        boolean ok = true;
+                        boolean enforceHeavy = classHeavyFitHard.contains(cid) && heavySubjects.contains(b.get("subjectKey").asText());
+                        for (int k = 0; k < len; k++) {
+                            if (closed.contains(d + "-" + (p + k)) || forbidP.contains(p + k) || (enforceHeavy && (p + k) >= heavyLateStart)) {
+                                ok = false;
+                                break;
+                            }
                         }
+                        if (ok) validSlots.add(d * P + p);
                     }
-                    if (ok) validSlots.add(d * P + p);
                 }
             }
 
@@ -376,8 +383,8 @@ public class Main {
         }
         constraintCounts.put("subjectPairDiffDay", cPairs);
 
-        // 4b. Ayni ogretmen - ayni sinif farkli gun ve art arda gelmeme (en az 1 saat ara)
-        if (tcDiffHard || tcGapHard) {
+        // 4b. Ayni ogretmen - ayni sinif farkli gun, art arda gelmeme ve gunluk azami ders saati
+        if (tcDiffHard || tcGapHard || tcMaxHard > 0) {
             Map<String, List<Integer>> tcGroups = new HashMap<>();
             for (int i = 0; i < B; i++) {
                 JsonNode bi = blocks.get(i);
@@ -393,6 +400,21 @@ public class Main {
             }
             for (List<Integer> idxs : tcGroups.values()) {
                 if (idxs.size() < 2) continue;
+                if (tcMaxHard > 0) {
+                    int totHrs = 0;
+                    for (int idx : idxs) totHrs += lengths[idx];
+                    if (totHrs > tcMaxHard) {
+                        for (int d = 0; d < D; d++) {
+                            BoolVar[] onDay = new BoolVar[idxs.size()];
+                            int[] weights = new int[idxs.size()];
+                            for (int k = 0; k < idxs.size(); k++) {
+                                onDay[k] = model.arithm(dayVars[idxs.get(k)], "=", d).reify();
+                                weights[k] = lengths[idxs.get(k)];
+                            }
+                            model.scalar(onDay, weights, "<=", tcMaxHard).post();
+                        }
+                    }
+                }
                 if (tcDiffHard) {
                     int cap = Math.max(1, (idxs.size() + D - 1) / D);
                     if (cap == 1) {

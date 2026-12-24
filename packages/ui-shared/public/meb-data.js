@@ -13,7 +13,7 @@
       const D = m.D, P = m.P, N = D * P, blocks = m.blocks, classes = m.classes, teachers = m.teachers, rules = m.rules, B = blocks.length, nC = classes.length, nT = teachers.length, nSj = m.nSj, nL = Math.max(1, m.nL);
       const cOcc = new Int32Array(Math.max(1, nC) * N).fill(-1), tOcc = new Int32Array(Math.max(1, nT) * N).fill(-1);
       const tDay = new Int16Array(Math.max(1, nT) * D), lDay = new Int16Array(nL * D), csd = new Int16Array(Math.max(1, nC) * Math.max(1, nSj) * D);
-      const tcCnt = new Int16Array(Math.max(1, nT) * Math.max(1, nC) * D), tcTot = new Int16Array(Math.max(1, nT) * Math.max(1, nC));
+      const tcCnt = new Int16Array(Math.max(1, nT) * Math.max(1, nC) * D), tcHrs = new Int16Array(Math.max(1, nT) * Math.max(1, nC) * D), tcTot = new Int16Array(Math.max(1, nT) * Math.max(1, nC));
       const pos = new Int32Array(B).fill(-1), lb = new Int16Array(nL);
       for (const b of blocks) { lb[b.l]++; if (b.t >= 0) tcTot[b.t * nC + b.c]++; }
       const partners = Array.from({ length: Math.max(1, nSj) }, () => []);
@@ -69,6 +69,7 @@
             if (p > 0) { const pv = tOcc[tb + s - 1]; if (pv !== -1 && pv !== i && blocks[pv].c === b.c) return false; }
             if (p + L < P) { const nx = tOcc[tb + s + L]; if (nx !== -1 && nx !== i && blocks[nx].c === b.c) return false; }
           }
+          if (rules.tcMaxHard > 0 && tcHrs[(b.t * nC + b.c) * D + d] + L > rules.tcMaxHard) return false;
         }
         if (rules.diff && lb[b.l] <= D && lDay[b.l * D + d] > 0) return false;
         if (b.sj >= 0 && b.sj < partners.length) {
@@ -102,6 +103,7 @@
             if (p > 0) { const pv = tOcc[tb + s - 1]; if (pv !== -1 && pv !== i && blocks[pv].c === b.c) return 'tc_gap'; }
             if (p + L < P) { const nx = tOcc[tb + s + L]; if (nx !== -1 && nx !== i && blocks[nx].c === b.c) return 'tc_gap'; }
           }
+          if (rules.tcMaxHard > 0 && tcHrs[(b.t * nC + b.c) * D + d] + L > rules.tcMaxHard) return 'tc_max_h';
         }
         if (rules.diff && lb[b.l] <= D && lDay[b.l * D + d] > 0) return 'diff';
         if (b.sj >= 0 && b.sj < partners.length) {
@@ -114,7 +116,7 @@
       function place(i, s) {
         const b = blocks[i], d = (s / P) | 0;
         for (let k = 0; k < b.len; k++) { cOcc[b.c * N + s + k] = i; if (b.t >= 0) tOcc[b.t * N + s + k] = i; }
-        if (b.t >= 0) { tDay[b.t * D + d] += b.len; tcCnt[(b.t * nC + b.c) * D + d]++; }
+        if (b.t >= 0) { tDay[b.t * D + d] += b.len; tcCnt[(b.t * nC + b.c) * D + d]++; tcHrs[(b.t * nC + b.c) * D + d] += b.len; }
         lDay[b.l * D + d]++;
         if (b.sj >= 0) csd[(b.c * nSj + b.sj) * D + d]++;
         pos[i] = s;
@@ -124,7 +126,7 @@
         const s = pos[i]; if (s < 0) return;
         const b = blocks[i], d = (s / P) | 0;
         for (let k = 0; k < b.len; k++) { cOcc[b.c * N + s + k] = -1; if (b.t >= 0) tOcc[b.t * N + s + k] = -1; }
-        if (b.t >= 0) { tDay[b.t * D + d] -= b.len; tcCnt[(b.t * nC + b.c) * D + d]--; }
+        if (b.t >= 0) { tDay[b.t * D + d] -= b.len; tcCnt[(b.t * nC + b.c) * D + d]--; tcHrs[(b.t * nC + b.c) * D + d] -= b.len; }
         lDay[b.l * D + d]--;
         if (b.sj >= 0) csd[(b.c * nSj + b.sj) * D + d]--;
         pos[i] = -1;
@@ -157,14 +159,21 @@
         const balPen = (W.bal > 0 && wd > 1) ? (maxD - minD) * W.bal : 0;
         const lonelyPen = wh >= 6 ? lonely * 3 : 0;
         let tcPen = 0;
-        const tdW = rules.tcDaySoft || 0, tgW = rules.tcGapSoft || 0, dfW = rules.diffSoft || 0, lnW = rules.noLunchSoft || 0;
+        const tdW = rules.tcDaySoft || 0, tgW = rules.tcGapSoft || 0, tmW = rules.tcMaxSoft || 0, tmLim = rules.tcMaxLim || 0, dfW = rules.diffSoft || 0, lnW = rules.noLunchSoft || 0;
         const hvW = rules.heavySoft || 0, hvLate = rules.heavyLate || P, hvSet = rules.heavySjSet || null;
-        if (tdW > 0 || tgW > 0) {
+        if (tdW > 0 || tgW > 0 || (tmW > 0 && tmLim > 0)) {
           for (let d = 0; d < D; d++) {
-            if (tdW > 0) {
+            if (tdW > 0 || (tmW > 0 && tmLim > 0)) {
               for (let c = 0; c < nC; c++) {
-                const cnt = tcCnt[(t * nC + c) * D + d];
-                if (cnt > 1) tcPen += (cnt - 1) * tdW;
+                const idx = (t * nC + c) * D + d;
+                if (tdW > 0) {
+                  const cnt = tcCnt[idx];
+                  if (cnt > 1) tcPen += (cnt - 1) * tdW;
+                }
+                if (tmW > 0 && tmLim > 0) {
+                  const hrs = tcHrs[idx];
+                  if (hrs > tmLim) tcPen += (hrs - tmLim) * tmW;
+                }
               }
             }
             if (tgW > 0 && tDay[t * D + d] > 1) {
@@ -207,6 +216,12 @@
         if (b.t >= 0) {
           const av = teachers[b.t].av, tb = b.t * N;
           for (let k = 0; k < b.len; k++) if (av[s + k] === 2) x += 8;
+          if (rules.tcMaxSoft > 0 && rules.tcMaxLim > 0) {
+            const prevH = tcHrs[(b.t * nC + b.c) * D + d];
+            const exBefore = Math.max(0, prevH - rules.tcMaxLim);
+            const exAfter = Math.max(0, prevH + b.len - rules.tcMaxLim);
+            if (exAfter > exBefore) x += (exAfter - exBefore) * rules.tcMaxSoft;
+          }
           if (tDay[b.t * D + d] > 0) {
             const adj = (p > 0 && tOcc[tb + s - 1] !== -1) || (p + b.len < P && tOcc[tb + s + b.len] !== -1);
             x += adj ? -W.tg : W.tg * 0.6;
@@ -399,6 +414,17 @@
             const p0 = st - d * P, tb = b.t * N;
             if (p0 > 0) { const pv = tOcc[tb + st - 1]; if (pv >= 0 && blocks[pv].c === b.c) set.add(pv); }
             if (p0 + b.len < P) { const nx = tOcc[tb + st + b.len]; if (nx >= 0 && blocks[nx].c === b.c) set.add(nx); }
+          }
+          if (b.t >= 0 && rules.tcMaxHard > 0 && b.len <= rules.tcMaxHard && tcHrs[(b.t * nC + b.c) * D + d] + b.len > rules.tcMaxHard) {
+            const L = byC[b.c];
+            let curH = tcHrs[(b.t * nC + b.c) * D + d];
+            for (let a = 0; a < L.length && curH + b.len > rules.tcMaxHard; a++) {
+              const j = L[a];
+              if (j !== u && blocks[j].t === b.t && pos[j] >= 0 && ((pos[j] / P) | 0) === d && !set.has(j)) {
+                set.add(j);
+                curH -= blocks[j].len;
+              }
+            }
           }
           return set;
         }

@@ -30,6 +30,13 @@ export function generateDzn(solverInput) {
   const lunchHard = constraints.some(c => c.type === 'block_no_across_lunch' && c.level === 'HARD');
   const tcDiffHard = constraints.some(c => c.type === 'teacher_class_diff_days' && c.level === 'HARD');
   const tcGapHard = constraints.some(c => c.type === 'teacher_class_no_adjacent' && c.level === 'HARD');
+  let tcMaxHard = 0;
+  for (const c of constraints) {
+    if (c.type === 'teacher_class_daily_max_hours' && c.level === 'HARD') {
+      const mh = Math.max(1, Math.floor(Number(c.params?.maxHours || 2)));
+      tcMaxHard = tcMaxHard > 0 ? Math.min(tcMaxHard, mh) : mh;
+    }
+  }
 
   const forbidMap = new Map();
   const pairRules = [];
@@ -70,6 +77,9 @@ export function generateDzn(solverInput) {
   for (let i = 0; i < B; i++) {
     const b = blocks[i];
     const len = Number(b.length || 1);
+    if (tcMaxHard > 0 && (b.teacherId || (b.coTeacherIds && b.coTeacherIds.length)) && len > tcMaxHard) {
+      return { infeasible: true, reason: `Blok ${b.blockId} uzunlugu (${len}) gunluk azami siniri (${tcMaxHard}) asiyor.` };
+    }
     lengths.push(len);
     teacherOf.push(b.teacherId && teacherIdx.has(b.teacherId) ? teacherIdx.get(b.teacherId) : 0);
     classOf.push(classIdx.get(b.classId) || 1);
@@ -158,7 +168,14 @@ export function generateDzn(solverInput) {
   });
   const tcDiffPairs = [];
   const tcGapPairs = [];
+  const tcMaxGroups = [];
   for (const list of tcGroups.values()) {
+    if (tcMaxHard > 0) {
+      const totHrs = list.reduce((s, idx) => s + Number(blocks[idx].length || 1), 0);
+      if (totHrs > tcMaxHard) {
+        tcMaxGroups.push(`{${list.map(idx => idx + 1).join(',')}}`);
+      }
+    }
     if (list.length < 2) continue;
     if (tcDiffHard && list.length <= D) {
       for (let a = 0; a < list.length; a++) {
@@ -204,7 +221,10 @@ export function generateDzn(solverInput) {
     `numTcDiffPairs = ${tcDiffPairs.length};`,
     `tcDiffPairs = ${formatPairs(tcDiffPairs)};`,
     `numTcGapPairs = ${tcGapPairs.length};`,
-    `tcGapPairs = ${formatPairs(tcGapPairs)};`
+    `tcGapPairs = ${formatPairs(tcGapPairs)};`,
+    `tcMaxHard = ${tcMaxHard};`,
+    `numTcMaxGroups = ${tcMaxGroups.length};`,
+    `tcMaxGroups = [${tcMaxGroups.join(', ')}];`
   ];
 
   return { infeasible: false, dzn: lines.join('\n') + '\n' };

@@ -741,7 +741,7 @@
     $('#mX').addEventListener('click', () => { M.innerHTML = ''; });
   }
 
-  const APP_VER = (bridge && bridge.appVersion) || '2.9.12';
+  const APP_VER = (bridge && bridge.appVersion) || '2.9.13';
   let updateInfo = null;
   let updateProgress = null;
   const isMember = () => Boolean(authUser && (authUser.loggedIn || authUser.entitlementValid));
@@ -2924,36 +2924,251 @@
     })()}`;
   }
 
+  function getFreeDayUiSelection(plan) {
+    S.ui.bgSel = (S.ui.bgSel && typeof S.ui.bgSel === 'object') ? S.ui.bgSel : null;
+    S.ui.bgCnt = (S.ui.bgCnt && typeof S.ui.bgCnt === 'object') ? S.ui.bgCnt : {};
+    S.ui.bgDay = (S.ui.bgDay && typeof S.ui.bgDay === 'object') ? S.ui.bgDay : {};
+    if (!S.ui.bgSel) {
+      S.ui.bgSel = {};
+      for (const r of plan.rows) {
+        if (r.eligible && (r.category === 'safe' || r.category === 'solver_flex')) {
+          S.ui.bgSel[r.teacherId] = true;
+        }
+      }
+    }
+    return { selMap: S.ui.bgSel, cntMap: S.ui.bgCnt, dayMap: S.ui.bgDay };
+  }
+
+  function vBosGunHesapBody(plan) {
+    if (!S.teachers.length) return '<div class="empty">Önce Öğretmenler adımında öğretmen ekleyin.</div>';
+    if (!S.classes.length) return '<div class="empty">Önce Sınıflar ve Şubeler adımında sınıf/şube ekleyin.</div>';
+
+    const ss = plan.schoolSummary;
+    const { selMap, cntMap, dayMap } = getFreeDayUiSelection(plan);
+    const flt = S.ui.bgFilter || 'all';
+    const qq = (S.ui.bgSearchQ || '').toLocaleLowerCase('tr').trim();
+
+    const catCounts = {
+      all: plan.rows.length,
+      eligible: plan.rows.filter(r => r.eligible).length,
+      safe: plan.rows.filter(r => r.category === 'safe').length,
+      active: plan.rows.filter(r => r.category === 'active').length,
+      full: plan.rows.filter(r => !r.eligible).length
+    };
+
+    const selectedRows = plan.rows.filter(r => Boolean(selMap[r.teacherId]));
+    const selectedEligibleRows = selectedRows.filter(r => r.eligible);
+    const selectedTotalDays = selectedEligibleRows.reduce((acc, r) => {
+      const c = Math.max(1, Math.min(r.teacherMaxFree, Number(cntMap[r.teacherId]) || r.defaultCount || 1));
+      return acc + c;
+    }, 0);
+
+    const kpiHtml = `<div class="kpis" style="margin-bottom:14px">
+      <div class="kpi">
+        <div class="l">Okul &amp; Sınıf Ders Yükü</div>
+        <div class="v">${ss.classCount} Şube · ${ss.totalClassAssignedHours} sa</div>
+        <div class="s">Açık sınıf kapasitesi: ${ss.totalClassOpenHours} sa${ss.unassignedCardHours ? ` · <b style="color:var(--err)">${ss.unassignedCardHours} sa öğretmensiz</b>` : ' · Tüm kartlar atanmış'}</div>
+      </div>
+      <div class="kpi">
+        <div class="l">Öğretmen Ders Yükü &amp; Arzı</div>
+        <div class="v">${ss.activeTeacherCount}/${ss.teacherCount} Öğr. · ${ss.totalTeacherLoad} sa</div>
+        <div class="s">Toplam açık müsaitlik: ${ss.totalTeacherOpenHours} sa · Net marj: <b>${ss.schoolNetSlackHours >= 0 ? '+' : ''}${ss.schoolNetSlackHours} sa</b></div>
+      </div>
+      <div class="kpi">
+        <div class="l">Boş Gün Alabilecek Öğretmen</div>
+        <div class="v" style="color:var(--ok)">${ss.eligibleTeacherCount} / ${ss.teacherCount}</div>
+        <div class="s">${ss.safeTeacherCount} yeni güvenli · ${ss.alreadyActiveCount} tanımlı · ${ss.fullTeacherCount} tam dolu</div>
+      </div>
+      <div class="kpi">
+        <div class="l">Hesaplanan Boş Gün Kapasitesi</div>
+        <div class="v" style="color:var(--pri)">${ss.totalSchoolSafeFreeDays} gün</div>
+        <div class="s">Okul dengeli toplam (Bireysel tavan toplamı: ${ss.totalIndividualMaxFreeDays} öğretmen-gün)</div>
+      </div>
+    </div>`;
+
+    const dayCards = `<div class="card" style="margin-bottom:14px;padding:12px 16px">
+      <div class="row" style="justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+        <div>
+          <b>Günlük Sınıf Ders Talebi ve Öğretmen Arz Dengesi (${ss.daysPerWeek} Gün × ${ss.periodsPerDay} Ders)</b>
+          <div class="small muted">Sınıf sayısı (${ss.classCount}), sınıfların ders saatleri ve öğretmenlerin haftalık yüklerine göre gün bazlı boş gün verilebilirlik marjı</div>
+        </div>
+        <span class="pill ${ss.unassignedCardCount ? 'warn' : 'ok'}">${ss.unassignedCardCount ? `Önce ${ss.unassignedCardCount} boşta dersi atamanız önerilir` : 'Görevlendirmeler boş gün hesabına hazır ✓'}</span>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px">
+        ${plan.dayStats.map(ds => {
+          const okCls = ds.slack >= 6 ? 'ok' : ds.slack >= 0 ? 'warn' : 'err';
+          return `<div class="card" style="background:var(--soft);border:0;padding:9px 11px">
+            <div class="row" style="justify-content:space-between"><b>${esc(ds.name)}</b><span class="pill ${okCls}">${ds.slack >= 0 ? '+' : ''}${ds.slack} sa marj</span></div>
+            <div class="small muted" style="margin-top:4px">Sınıf talebi: <b>${ds.classDemand} sa</b> · Öğr. arzı: <b>${ds.teacherSupply} sa</b></div>
+            <div class="small muted">Kapalı öğr.: <b>${ds.closedTeachers}</b> · Ek kapatılabilir: <b>~${ds.extraClosableTeachers} öğr.</b></div>
+          </div>`;
+        }).join('')}
+      </div>
+    </div>`;
+
+    const filterRows = plan.rows.filter(r => {
+      if (flt === 'eligible' && !r.eligible) return false;
+      if (flt === 'safe' && r.category !== 'safe') return false;
+      if (flt === 'active' && r.category !== 'active') return false;
+      if (flt === 'full' && r.eligible) return false;
+      return true;
+    });
+
+    const tableRows = filterRows.map(r => {
+      const checked = Boolean(selMap[r.teacherId]);
+      const chosenCnt = r.teacherMaxFree > 0
+        ? Math.max(1, Math.min(r.teacherMaxFree, Number(cntMap[r.teacherId]) || r.defaultCount || 1))
+        : 0;
+      const chosenMode = dayMap[r.teacherId] || 'solver';
+      const qStr = `${r.name} ${r.branch} ${r.classNames.join(' ')}`.toLocaleLowerCase('tr');
+      const loadCls = r.load > r.openTotal ? 'err' : (r.load === 0 ? 'warn' : 'ok');
+      const clsPreview = r.classCount === 0
+        ? '<span class="muted">Atama yok</span>'
+        : `<b>${r.classCount} şube</b> <span class="small muted">(${esc(r.classNames.slice(0, 5).join(', '))}${r.classNames.length > 5 ? ` +${r.classNames.length - 5}` : ''})</span>`;
+
+      let capBadge = '';
+      if (!r.eligible) {
+        capBadge = `<span class="pill ${r.load <= 0 ? 'warn' : 'err'}">0 boş gün</span>`;
+      } else if (r.schoolSafeFree > 0) {
+        capBadge = `<span class="pill ok">Önerilen: ${r.schoolSafeFree} gün</span>` + (r.teacherMaxFree > r.schoolSafeFree ? ` <span class="pill">Tavan: ${r.teacherMaxFree}</span>` : '');
+      } else {
+        capBadge = `<span class="pill warn">Esnek: 1–${r.teacherMaxFree} gün</span>`;
+      }
+
+      const curStatusParts = [];
+      if (r.closedDays.length) curStatusParts.push(`<span class="tag" style="background:var(--errBg);color:var(--err)">Kapalı: ${r.closedDays.map(d => esc(GUN[d] || '')).join(', ')}</span>`);
+      if (r.wantFreeDays > 0) curStatusParts.push(`<span class="tag" style="background:var(--okBg);color:var(--ok)">Çözücü hedefi: ${r.wantFreeDays} gün</span>`);
+
+      const recNames = r.recommendedDays.map(x => x.name).join(', ');
+      const countSelect = r.eligible
+        ? `<select data-bgcnt="${r.teacherId}" style="min-height:32px;font-size:12.5px;font-weight:600;width:118px">
+            ${Array.from({ length: r.teacherMaxFree }, (_, idx) => idx + 1).map(n => `<option value="${n}" ${n === chosenCnt ? 'selected' : ''}>${n} boş gün${n === r.schoolSafeFree ? ' ★' : ''}</option>`).join('')}
+          </select>`
+        : '<span class="small muted">—</span>';
+
+      const daySelect = r.eligible
+        ? `<select data-bgday="${r.teacherId}" style="min-height:32px;font-size:12.5px;min-width:190px;max-width:235px">
+            <option value="solver" ${chosenMode === 'solver' ? 'selected' : ''}>Çözücü Seçsin (Esnek — Önerilen)</option>
+            ${r.recommendedDays.length ? `<option value="auto_close" ${chosenMode === 'auto_close' ? 'selected' : ''}>Önerilen Günü Kapat (${esc(recNames)})</option>` : ''}
+            ${r.dayOptions.filter(x => x.capOk && !x.alreadyClosed).map(x => `<option value="day:${x.d}" ${chosenMode === 'day:' + x.d ? 'selected' : ''}>${esc(x.name)} Kapat (${x.daySlack >= 0 ? '+' : ''}${x.daySlack} sa marj${x.isDuty ? ' · Nöbet!' : ''})</option>`).join('')}
+          </select>`
+        : `<span class="small muted">${esc(r.reason)}</span>`;
+
+      return `<tr class="bg-calc-row" data-q="${esc(qStr)}" ${qq && !qStr.includes(qq) ? 'style="display:none"' : ''}>
+        <td style="width:36px;text-align:center"><input type="checkbox" data-bgsel="${r.teacherId}" ${checked ? 'checked' : ''} ${!r.eligible && !r.closedDays.length && !r.wantFreeDays ? 'disabled' : ''}></td>
+        <td>
+          <b>${esc(r.name)}</b>
+          <div class="small muted">${esc(r.branch)}${r.dutyDayName ? ` · Nöbet: ${esc(r.dutyDayName)}` : ''}</div>
+        </td>
+        <td>${clsPreview}<div class="small muted">${r.cardCount} ders kartı</div></td>
+        <td><span class="pill ${loadCls}">${r.load} / ${r.openTotal} sa</span><div class="small muted">Günlük üst: ${r.dmax} sa · En az ${r.minWorkDays} gün</div></td>
+        <td>
+          <div class="row" style="gap:4px;flex-wrap:wrap">${capBadge}</div>
+          ${curStatusParts.length ? `<div class="row" style="gap:4px;margin-top:4px;flex-wrap:wrap">${curStatusParts.join('')}</div>` : ''}
+          <div class="small muted" style="margin-top:3px">${esc(r.reason)}</div>
+        </td>
+        <td>${countSelect}</td>
+        <td>${daySelect}</td>
+        <td style="white-space:nowrap">
+          <div class="row" style="gap:5px">
+            ${r.eligible ? `<button class="btn sm pri" data-act="bgTransferOne" data-id="${r.teacherId}" title="Bu öğretmenin seçili boş gün sayısını ve yöntemini aktar">Aktar</button>` : ''}
+            ${(r.wantFreeDays > 0 || r.closedDays.length > 0) ? `<button class="btn sm ghost" data-act="bgResetOne" data-id="${r.teacherId}" title="Boş gün hedefini sıfırla">Sıfırla</button>` : ''}
+            <button class="btn sm ghost" data-act="goFix" data-go="teachers" data-id="${r.teacherId}" title="Öğretmen müsaitlik tablosuna git">Müsaitlik →</button>
+          </div>
+        </td>
+      </tr>`;
+    }).join('');
+
+    return kpiHtml + dayCards + `<div class="card" style="padding:14px 16px">
+      <div class="row" style="justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:12px">
+        <div>
+          <h2 style="font-size:16px">Öğretmen Bazlı Boş Gün Hesaplama, Seçme ve Aktarma</h2>
+          <p class="small muted" style="margin-top:3px">Öğretmenin haftalık ders yükü, girdiği sınıflar, okulun günlük sınıf ders talebi ve aktif kurallar (farklı gün, aynı sınıfta günlük üst sınır vb.) birlikte hesaplandı. İstediğiniz öğretmenleri seçip boş gün sayısını (1–4) <b>Çözücü Hedefi (Esnek)</b> veya <b>Kapalı Gün (Müsaitlik)</b> olarak tek tıkla aktarın.</p>
+        </div>
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <button class="btn sm pri" data-act="bgTransferBulk" data-v="solver" ${selectedEligibleRows.length ? '' : 'disabled'} title="Seçili öğretmenlerin boş gün sayısını çözücüye esnek hedef olarak aktarır (çakışma riski oluşturmaz)">✓ Seçilenleri Çözücüye Aktar (${selectedEligibleRows.length} öğr · ${selectedTotalDays} gün)</button>
+          <button class="btn sm" data-act="bgTransferBulk" data-v="respect_row" ${selectedEligibleRows.length ? '' : 'disabled'} title="Her satırdaki Gün / Aktarım Tercihi kutusunda seçtiğiniz yönteme göre (Çözücü veya Gün Kapatma) aktarır">Seçilenleri Satır Tercihiyle Aktar (${selectedEligibleRows.length})</button>
+          <button class="btn sm" data-act="bgTransferBulk" data-v="close" ${selectedEligibleRows.length ? '' : 'disabled'} title="Seçili öğretmenlerin önerilen/seçilen boş günlerini 3. Öğretmenler müsaitlik tablosunda doğrudan kapatır">Seçilenlerin Boş Gününü Kapat (${selectedEligibleRows.length})</button>
+          <button class="btn sm sug-pill" data-act="bgTransferAndGoSolve" ${selectedEligibleRows.length ? '' : 'disabled'} title="Seçilenleri esnek çözücü hedefi olarak aktarır ve doğrudan 7. Dağıtım ve Program ekranına geçer">Aktar ve Dağıtıma Geç →</button>
+          <button class="btn sm ghost" data-act="bgTransferBulk" data-v="reset" ${selectedRows.length ? '' : 'disabled'}>Seçilenlerin Hedefini Sıfırla</button>
+        </div>
+      </div>
+
+      <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          <input id="bgSearchQ" value="${esc(S.ui.bgSearchQ || '')}" placeholder="Öğretmen, branş veya şube ara…" style="width:230px;min-height:34px">
+          <div class="tabs" style="display:inline-flex">
+            <button data-act="bgFilter" data-v="all" class="${flt === 'all' ? 'on' : ''}">Tümü (${catCounts.all})</button>
+            <button data-act="bgFilter" data-v="eligible" class="${flt === 'eligible' ? 'on' : ''}">Boş Gün Alabilen (${catCounts.eligible})</button>
+            <button data-act="bgFilter" data-v="safe" class="${flt === 'safe' ? 'on' : ''}">Yeni Güvenli (${catCounts.safe})</button>
+            <button data-act="bgFilter" data-v="active" class="${flt === 'active' ? 'on' : ''}">Tanımlı (${catCounts.active})</button>
+            <button data-act="bgFilter" data-v="full" class="${flt === 'full' ? 'on' : ''}">0 Boş Gün (${catCounts.full})</button>
+          </div>
+        </div>
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <button class="btn sm ghost" data-act="bgSelPreset" data-v="eligible">Tüm Uygunları Seç (${catCounts.eligible})</button>
+          <button class="btn sm ghost" data-act="bgSelPreset" data-v="safe">Sadece Güvenlileri Seç (${catCounts.safe})</button>
+          <button class="btn sm ghost" data-act="bgSelPreset" data-v="none">Seçimi Temizle</button>
+        </div>
+      </div>
+
+      <div class="scroll">
+        <table class="tbl">
+          <thead>
+            <tr>
+              <th style="width:36px;text-align:center">Seç</th>
+              <th>Öğretmen / Branş</th>
+              <th>Girdiği Şubeler</th>
+              <th>Ders Yükü / Kapasite</th>
+              <th>Hesaplanan Boş Gün &amp; Gerekçe</th>
+              <th>Boş Gün Sayısı</th>
+              <th>Gün / Aktarım Tercihi</th>
+              <th>İşlem</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${tableRows || '<tr><td colspan="8" class="muted" style="text-align:center;padding:18px">Bu filtrede gösterilecek öğretmen bulunamadı.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+  }
+
   function vDersler() {
     const T = EP.typeOf(S), tab = S.ui.dtab || 'sinif';
     const gaps = getClassGaps();
     const alertCnt = getAlerts().filter(a => a.lvl === 'warn').length;
     const eksikTot = gaps.unassignedCount + gaps.missingZorCount + gaps.missingSecClasses + alertCnt;
-    const head = H('Ders Görevlendirmeleri', 'Sınıf bazında, öğretmen bazında, ders bazında (TTKB) veya sınıf bazında eksik/boşta dersler olarak tüm görevlendirmeleri yönetin. TTKB 9 Sayılı Karar aylık karşılığı dersler otomatik önerilir; son karar her zaman sizdedir.',
+    const freePlan = EP.calculateFreeDayPlan(S);
+    const eligibleFreeCnt = freePlan.schoolSummary.eligibleTeacherCount;
+    const head = H('Ders Görevlendirmeleri', 'Sınıf bazında, öğretmen bazında, ders bazında (TTKB), eksik/boşta dersler veya okul/sınıf/öğretmen ders yüküne göre boş gün hesaplama ve aktarma görünümünden tüm görevlendirmeleri yönetin.',
       `<label class="f">Otomatik öğretmen atama<select data-ui="amode"><option value="brans_ek" ${S.ui.amode === 'brans_ek' ? 'selected' : ''}>Ana branş → TTKB → Branş dışı</option><option value="brans_ttkb" ${S.ui.amode === 'brans_ttkb' ? 'selected' : ''}>Ana branş + TTKB aylık karşılığı</option><option value="brans" ${S.ui.amode === 'brans' ? 'selected' : ''}>Yalnızca ana branş</option><option value="off" ${S.ui.amode === 'off' ? 'selected' : ''}>Kapalı (elle seçerim)</option></select></label><button class="btn pri" data-act="autoAssign">Boştaki derslere ata</button>`);
-    const tabs = `<div class="tabs" style="margin-bottom:12px;display:inline-flex">
+    const tabs = `<div class="tabs" style="margin-bottom:12px;display:inline-flex;flex-wrap:wrap">
       <button data-act="dtab" data-v="sinif" class="${tab === 'sinif' ? 'on' : ''}">Sınıf bazında</button>
       <button data-act="dtab" data-v="ogretmen" class="${tab === 'ogretmen' ? 'on' : ''}">Öğretmen bazında</button>
       <button data-act="dtab" data-v="ders" class="${tab === 'ders' ? 'on' : ''}">Ders bazında (TTKB)</button>
       <button data-act="dtab" data-v="tum" class="${tab === 'tum' ? 'on' : ''}">Tüm ders kartları</button>
       <button data-act="dtab" data-v="eksik" class="${tab === 'eksik' ? 'on' : ''}">Sınıf Bazında Eksik ve Boşta${eksikTot ? ` (${eksikTot})` : ' ✓'}</button>
+      <button data-act="dtab" data-v="bosgun" class="${tab === 'bosgun' ? 'on' : ''}">Boş Gün Hesaplama &amp; Aktarma (${eligibleFreeCnt})</button>
     </div>`;
 
     const secUnassignedCnt = S.cards.filter(c => c.kind === 'secmeli' && !c.teacherId).length;
     const autoBar = `<div class="card" style="margin-bottom:14px;padding:12px 16px">
       <div class="row" style="justify-content:space-between;align-items:center;gap:10px">
         <div>
-          <b style="font-size:14px">Otomatik Branş &amp; Seçmeli Atama</b>
-          <div class="small muted" style="margin-top:2px">Öğretmenlerin haftalık yüklerini branşlarına göre sıfırdan eşit dağıtın, kalan dersleri boşta kalan öğretmenlere otomatik atayın veya sınıfların seçmeli derslerini otomatik doldurup atayın.</div>
+          <b style="font-size:14px">Otomatik Branş, Seçmeli &amp; Boş Gün Kapasite Araçları</b>
+          <div class="small muted" style="margin-top:2px">Öğretmenlerin haftalık yüklerini branşlarına göre eşit dağıtın, seçmeli dersleri tamamlayın veya okul ve sınıf yüklerine göre kaç gün boş gün verilebileceğini hesaplayıp aktarın.</div>
         </div>
         <div class="row" style="gap:8px;flex-wrap:wrap">
           <button class="btn sm pri" data-act="autoAssignScratch" ${!S.cards.length || !S.teachers.length ? 'disabled' : ''} title="Tüm ders atamalarını sıfırlar ve her branşın derslerini o branştaki öğretmenlere eşit saat olacak şekilde baştan dağıtır">Branşa Göre Sıfırdan Eşit Dağıt</button>
           <button class="btn sm" data-act="autoAssignRemaining" ${!S.cards.length || !S.teachers.length ? 'disabled' : ''} title="Mevcut atamalara dokunmadan öğretmensiz kalan dersleri branşlarına göre kalan / daha az yüklü öğretmenlere eşit atar">Kalan Dersleri Branşa Göre Eşit Ata${gaps.unassignedCount ? ` (${gaps.unassignedCount})` : ''}</button>
           <button class="btn sm sug-pill" data-act="autoFillAssignSec" ${!S.classes.length ? 'disabled' : ''} title="Seçmeli saati eksik şubelere okul türüne göre otomatik seçmeli ders ekler ve tüm boşta seçmeli dersleri branş öğretmenlerine eşit atar">Seçmeli Dersleri Otomatik Dağıt &amp; Ata${gaps.missingSecHours ? ` (${gaps.missingSecHours} sa)` : secUnassignedCnt ? ` (${secUnassignedCnt} boşta)` : ''}</button>
+          ${tab !== 'bosgun' ? `<button class="btn sm" data-act="dtab" data-v="bosgun" ${!S.teachers.length ? 'disabled' : ''} title="Okulun, sınıfların ve öğretmenlerin ders yüklerine göre boş gün sayısını hesapla, seç ve aktar">Boş Gün Hesapla &amp; Aktar (${eligibleFreeCnt} öğr. · ${freePlan.schoolSummary.totalSchoolSafeFreeDays} gün)</button>` : ''}
         </div>
       </div>
     </div>`;
 
+    if (tab === 'bosgun') return head + tabs + autoBar + vBosGunHesapBody(freePlan);
     if (tab === 'eksik') return head + tabs + autoBar + vEksikBostaBody();
     if (tab === 'ders') return head + tabs + autoBar + ttkbCourseLookupTab(true);
     if (tab === 'tum') return head + tabs + autoBar + vKartBody();
@@ -2961,6 +3176,8 @@
     if (tab === 'ogretmen') {
       if (!S.teachers.length) return head + tabs + autoBar + '<div class="empty">Önce Öğretmenler adımında öğretmen ekleyin.</div>';
       const L = getLoads(), t = S.teachers.find(x => x.id === S.ui.tsel) || S.teachers[0];
+      const freeRowMap = new Map(freePlan.rows.map(r => [r.teacherId, r]));
+      const tFreeRow = freeRowMap.get(t.id);
       const tq = (S.ui.tAssignQ || '').toLocaleLowerCase('tr').trim();
       const cardCntByT = {};
       for (const cd of S.cards) if (cd.teacherId) cardCntByT[cd.teacherId] = (cardCntByT[cd.teacherId] || 0) + 1;
@@ -2968,8 +3185,10 @@
         const op = getOpenTot(x), ld = L[x.id] || 0, cls = ld > op ? 'err' : ld === op && ld ? 'warn' : 'ok';
         const q = (x.name + ' ' + (x.branch || '')).toLocaleLowerCase('tr');
         const cnt = cardCntByT[x.id] || 0;
+        const fr = freeRowMap.get(x.id);
+        const freeHint = fr && fr.eligible ? ` · Maks. ${fr.teacherMaxFree} boş gün` : '';
         return `<div class="tl tassign-item ${x.id === t.id ? 'on' : ''}" data-act="tsel" data-id="${x.id}" data-drop-t="${x.id}" data-q="${esc(q)}" ${tq && !q.includes(tq) ? 'style="display:none"' : ''}>
-          <div><b>${esc(x.name)}</b><small>${esc(x.branch || 'Branş yok')} · ${cnt} kart</small></div>
+          <div><b>${esc(x.name)}</b><small>${esc(x.branch || 'Branş yok')} · ${cnt} kart${freeHint}</small></div>
           <span class="pill ${cls}">${ld}/${op} sa</span>
         </div>`;
       }).join('');
@@ -2986,11 +3205,12 @@
           <div class="tlist">${tList}</div>
         </div>
         <div class="card">
-          <div class="row" style="justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+          <div class="row" style="justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
             <div><h2>${esc(t.name)}</h2><p class="small muted" style="margin-top:2px">${esc(t.branch || 'Branş yok')}${brTeachersCnt > 1 ? ` (${brTeachersCnt} öğretmen)` : ''}${(t.extra || []).length ? ' · Branş dışı tanımlı: ' + (t.extra || []).map(k => SS(k)).join(', ') : ''}</p></div>
-            <div class="row" style="gap:6px;align-items:center">
+            <div class="row" style="gap:6px;align-items:center;flex-wrap:wrap">
               ${t.branch && brCards.length ? `<button class="btn sm" data-act="autoAssignBranchScratch" data-br="${esc(t.branch)}" title="${esc(t.branch)} branşındaki ${brCards.length} dersi sıfırdan ${brTeachersCnt} öğretmene eşit dağıtır">${esc(t.branch)}: Sıfırdan Eşit Dağıt</button>` : ''}
               ${t.branch && brUnassigned ? `<button class="btn sm pri" data-act="autoAssignBranchRemaining" data-br="${esc(t.branch)}" title="${esc(t.branch)} branşındaki ${brUnassigned} boşta dersi kalan öğretmenlere eşit atar">${esc(t.branch)}: Kalanları Ata (${brUnassigned})</button>` : ''}
+              ${tFreeRow ? `<button class="btn sm ghost" data-act="dtab" data-v="bosgun" title="${esc(tFreeRow.reason)}">${tFreeRow.eligible ? `Boş Gün Kapasitesi: ${tFreeRow.schoolSafeFree || tFreeRow.teacherMaxFree} gün (Tavan ${tFreeRow.teacherMaxFree}) →` : 'Boş Gün: 0 gün →'}</button>` : ''}
               <span class="pill ${((L[t.id] || 0) > opT) ? 'err' : 'ok'}">${L[t.id] || 0} / ${opT} saat</span>
             </div>
           </div>
@@ -3043,6 +3263,7 @@
       : r.type === 'lunch' ? `Blok dersler öğle arasından (${S.school.lunchAfter}. ders sonrası) bölünmesin.`
       : r.type === 'tc_day' ? 'Bir öğretmenin aynı sınıftaki farklı derslerini (branş, seçmeli, branş dışı) mümkün oldukça farklı günlere yayar; gün içi tekrarı en aza indirir.'
       : r.type === 'tc_gap' ? 'Öğretmen aynı sınıfa aynı gün birden fazla ayrı dersle girecekse peş peşe koymaz; araya en az 1 ders saati (başka sınıf veya ara) bırakır.'
+      : r.type === 'tc_max_h' ? `Bir öğretmen bir sınıfa bir günde (branş ve branş dışı tüm dersleri toplamı) en fazla ${Math.max(1, +r.max || 2)} saat derse girebilir.`
       : r.type === 'heavy_morning' ? `Temel akademik / sayısal dersleri (Matematik, Türkçe/Edebiyat, Fen, Fizik, Kimya, Biyoloji, Yabancı Dil vb.) günün ilk ${Math.max(1, P - 2)} ders saatine önceliklendirir; son saatlere yığılmayı azaltır.`
       : r.type === 'forbid' ? `${SN(r.a)} şu derslere gelmesin: ${(r.periods || []).map(p => (+p + 1) + '.').join(', ') || '—'}`
       : `${SN(r.a)} ile ${SN(r.b)} aynı sınıfta aynı güne düşmesin.`;
@@ -3050,16 +3271,18 @@
       : r.type === 'lunch' ? 'Öğle arası blok koruması'
       : r.type === 'tc_day' ? 'Aynı sınıfa günde tek giriş (farklı dersleri yay)'
       : r.type === 'tc_gap' ? 'Aynı sınıfta iki ayrı ders art arda gelmesin (en az 1 saat ara)'
+      : r.type === 'tc_max_h' ? `Bir öğretmenin bir sınıfta günlük azami ders saati (en fazla ${Math.max(1, +r.max || 2)} saat)`
       : r.type === 'heavy_morning' ? 'Ana dersleri sabah ve öğle öncesine önceliklendir'
       : r.type === 'forbid' ? 'Saat yasağı'
       : 'Aynı gün olmasın';
-    const defLvl = r => r.type === 'heavy_morning' ? 'PREFERENCE' : (r.type === 'lunch' || r.type === 'pair' || r.type === 'tc_day' || r.type === 'tc_gap') ? 'HIGH' : 'HARD';
-    const isCoreRule = r => r.type === 'diff' || r.type === 'lunch' || r.type === 'tc_day' || r.type === 'tc_gap' || r.type === 'heavy_morning';
+    const defLvl = r => r.type === 'heavy_morning' ? 'PREFERENCE' : (r.type === 'lunch' || r.type === 'pair' || r.type === 'tc_day' || r.type === 'tc_gap' || r.type === 'tc_max_h') ? 'HIGH' : 'HARD';
+    const isCoreRule = r => r.type === 'diff' || r.type === 'lunch' || r.type === 'tc_day' || r.type === 'tc_gap' || r.type === 'tc_max_h' || r.type === 'heavy_morning';
     return H('Kural ve Kısıt Yönetimi', '4 seviyeli kısıt önceliklerini (Zorunlu · Yüksek · Normal · Tercih) ve özel dağıtım kurallarını tek tıkla yönetin.') +
       `<div class="card"><div class="diag">${S.rules.filter(r => r.type !== 'tclass').map(r => `<div class="msg ${r.on ? '' : 'info'}" style="align-items:center">
         <button class="sw ${r.on ? 'on' : ''}" data-act="ruleTog" data-id="${r.id}"></button>
         <div><b>${title(r)}</b><div class="small">${esc(desc(r))}</div></div>
-        <div class="row" style="gap:6px">
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          ${r.type === 'tc_max_h' ? `<label class="row small" style="gap:5px;white-space:nowrap">En fazla <select data-rule="${r.id}" data-f="max" aria-label="Günlük azami ders saati" style="min-height:34px;font-size:12.5px;font-weight:700">${Array.from({ length: Math.max(P || 7, +r.max || 2) }, (_, idx) => idx + 1).map(n => `<option value="${n}" ${(+r.max || 2) === n ? 'selected' : ''}>${n} saat</option>`).join('')}</select></label>` : ''}
           <select data-rule="${r.id}" data-f="level" style="min-height:34px;font-size:12.5px">
             ${[['HARD', 'Zorunlu (Kesin)'], ['HIGH', 'Yüksek Öncelik'], ['NORMAL', 'Normal'], ['PREFERENCE', 'Tercih']].map(([k, l]) => `<option value="${k}" ${(r.level || defLvl(r)) === k ? 'selected' : ''}>${l}</option>`).join('')}
           </select>
@@ -4022,7 +4245,10 @@
     const isImprove = kind === 'improve';
     if (isImprove && !plNow) { toast('Önce programı dağıtın; ardından İyileştir ile kaliteyi yükseltebilirsiniz.'); return; }
     const beforeMetrics = isImprove ? snapScheduleMetrics(S.place) : null;
-    const baseQuality = (isImprove && S.last && S.last.qualityScore != null) ? S.last.qualityScore : null;
+    const curSolveHash = typeof EP.scheduleInputHash === 'function' ? EP.scheduleInputHash(S) : '';
+    const baseQuality = (isImprove && S.last && S.last.qualityScore != null && (!S.last.inputHash || S.last.inputHash === curSolveHash))
+      ? S.last.qualityScore
+      : null;
     closePop(); sel = '';
     running = 'native';
     nativeStopMode = null;
@@ -4103,30 +4329,40 @@
         const score = best.evaluation?.qualityScore ?? 0;
         const hardV = best.evaluation?.validation?.hardViolationCount ?? 0;
         const baseQ = res.baselineQualityScore != null ? res.baselineQualityScore : baseQuality;
+        const noQualityGainOnValid = Boolean(
+          isImprove &&
+          baseQ != null &&
+          baseQ > 0 &&
+          plNow >= tot &&
+          score < baseQ
+        );
 
-        if (isImprove && (res.improved === false || best.isBaseline)) {
+        if (isImprove && (res.improved === false || best.isBaseline || noQualityGainOnValid)) {
+          const keepScore = (baseQ != null && baseQ > score) ? baseQ : score;
           S.last = Object.assign({}, S.last || {}, {
             status: plNow >= tot && hardV === 0 ? 'ok' : 'partial',
             ms: res.elapsedMs || (Date.now() - t0),
-            qualityScore: score,
-            note: `Maksimum kalitede (${score}/100 · ${beforeMetrics ? beforeMetrics.gaps : 0} pencere · ${beforeMetrics ? beforeMetrics.freeDays : 0} boş gün)`
+            qualityScore: keepScore,
+            inputHash: curSolveHash,
+            note: `Maksimum kalitede (${keepScore}/100 · ${beforeMetrics ? beforeMetrics.gaps : 0} pencere · ${beforeMetrics ? beforeMetrics.freeDays : 0} boş gün)`
           });
           syncActiveAltTabFromState();
           save();
           render();
-          toast(`Mevcut program zaten maksimum kalitede: ${score}/100 (${beforeMetrics ? beforeMetrics.gaps : 0} pencere, ${beforeMetrics ? beforeMetrics.freeDays : 0} boş gün).`);
+          toast(`Mevcut program zaten maksimum kalitede: ${keepScore}/100 (${beforeMetrics ? beforeMetrics.gaps : 0} pencere, ${beforeMetrics ? beforeMetrics.freeDays : 0} boş gün).`);
           return;
         }
 
         snap();
         const count = EP.applyV3SolutionToState(S, best, true, v3Proj);
         const finalTot = EP.buildModel(S).blocks.length;
+        const afterSolveHash = typeof EP.scheduleInputHash === 'function' ? EP.scheduleInputHash(S) : curSolveHash;
         const engineTag = best.engine && best.engine !== 'mevcut' ? ` · ${best.engine.toUpperCase()}` : '';
 
         if (isImprove && beforeMetrics) {
           const afterMetrics = snapScheduleMetrics(S.place);
           const parts = [
-            baseQ != null && baseQ !== score ? `Kalite ${baseQ} → ${score}/100` : `Kalite ${score}/100`,
+            baseQ != null && baseQ > 0 && score >= baseQ && baseQ !== score ? `Kalite ${baseQ} → ${score}/100` : `Kalite ${score}/100`,
             beforeMetrics.gaps !== afterMetrics.gaps ? `Pencere ${beforeMetrics.gaps} → ${afterMetrics.gaps}` : `${afterMetrics.gaps} pencere`,
             beforeMetrics.freeDays !== afterMetrics.freeDays ? `Boş gün ${beforeMetrics.freeDays} → ${afterMetrics.freeDays}` : `${afterMetrics.freeDays} boş gün`
           ];
@@ -4134,6 +4370,7 @@
             status: count >= finalTot && hardV === 0 ? 'ok' : 'partial',
             ms: res.elapsedMs || (Date.now() - t0),
             qualityScore: score,
+            inputHash: afterSolveHash,
             note: `İyileştirildi (${parts.join(' · ')})${engineTag}`
           };
           if (count < finalTot) S.ui.dtool = 'sug';
@@ -4147,6 +4384,7 @@
           status: count >= finalTot && hardV === 0 ? 'ok' : 'partial',
           ms: res.elapsedMs || (Date.now() - t0),
           qualityScore: score,
+          inputHash: afterSolveHash,
           note: count >= finalTot && hardV === 0 ? ((stopWhenComplete ? 'Tamamlandı (otomatik bitirildi)' : 'Tamamlandı') + engineTag) : `${finalTot - count} blok yerleşemedi`
         };
         if (count < finalTot) S.ui.dtool = 'sug';
@@ -5976,6 +6214,74 @@
       } break;
       case 'stab': S.ui.stab = a.dataset.v; saveUi(); render(); break;
       case 'dtab': S.ui.dtab = a.dataset.v; saveUi(); render(); break;
+      case 'bgFilter': S.ui.bgFilter = a.dataset.v || 'all'; saveUi(); render(); break;
+      case 'bgSelPreset': {
+        const plan = EP.calculateFreeDayPlan(S);
+        getFreeDayUiSelection(plan);
+        const mode = a.dataset.v || 'eligible';
+        S.ui.bgSel = {};
+        if (mode !== 'none') {
+          for (const r of plan.rows) {
+            if (mode === 'eligible' && r.eligible) S.ui.bgSel[r.teacherId] = true;
+            else if (mode === 'safe' && r.category === 'safe') S.ui.bgSel[r.teacherId] = true;
+          }
+        }
+        saveUi();
+        render();
+      } break;
+      case 'bgTransferOne': {
+        const plan = EP.calculateFreeDayPlan(S);
+        const { cntMap, dayMap } = getFreeDayUiSelection(plan);
+        const row = plan.rows.find(r => r.teacherId === id);
+        if (!row || !row.eligible) break;
+        snap();
+        const cnt = Math.max(1, Math.min(row.teacherMaxFree, Number(cntMap[id]) || row.defaultCount || 1));
+        const mode = dayMap[id] || 'solver';
+        const res = EP.transferSelectedFreeDays(S, [{ teacherId: id, count: cnt, mode }], 'respect_row');
+        commit();
+        if (res.closedDaysCount > 0) {
+          const dNames = (res.details[0] && res.details[0].closedDays || []).join(', ');
+          toast(`${row.name}: ${dNames || res.closedDaysCount + ' gün'} boş gün olarak kapatılıp müsaitliğe aktarıldı.${res.evictedCount ? ` (${res.evictedCount} yerleşik ders boşa alındı)` : ''}`);
+        } else {
+          toast(`${row.name}: ${cnt} boş gün esnek çözücü hedefi olarak aktarıldı.`);
+        }
+      } break;
+      case 'bgResetOne': {
+        const t = S.teachers.find(x => x.id === id);
+        if (!t) break;
+        snap();
+        const res = EP.transferSelectedFreeDays(S, [{ teacherId: id, mode: 'reset', openClosedDays: false }], 'reset');
+        commit();
+        toast(res.resetCount ? `${t.name}: otomatik boş gün hedefi sıfırlandı.` : `${t.name}: sıfırlanacak esnek boş gün hedefi yok (kapalı günleri Müsaitlik ekranından açabilirsiniz).`);
+      } break;
+      case 'bgTransferBulk':
+      case 'bgTransferAndGoSolve': {
+        const plan = EP.calculateFreeDayPlan(S);
+        const { selMap, cntMap, dayMap } = getFreeDayUiSelection(plan);
+        const actionMode = act === 'bgTransferAndGoSolve' ? 'solver' : (a.dataset.v || 'solver');
+        const chosen = plan.rows
+          .filter(r => Boolean(selMap[r.teacherId]))
+          .map(r => ({
+            teacherId: r.teacherId,
+            count: Math.max(1, Math.min(Math.max(1, r.teacherMaxFree), Number(cntMap[r.teacherId]) || r.defaultCount || 1)),
+            mode: dayMap[r.teacherId] || 'solver',
+            openClosedDays: false
+          }));
+        if (!chosen.length) { toast('Lütfen listeden en az bir öğretmen seçin.'); break; }
+        snap();
+        const res = EP.transferSelectedFreeDays(S, chosen, actionMode);
+        if (act === 'bgTransferAndGoSolve') step = 'auto_schedule';
+        commit();
+        if (actionMode === 'reset') {
+          toast(`${res.resetCount} öğretmenin esnek boş gün hedefi sıfırlandı.`);
+        } else {
+          const parts = [];
+          if (res.solverTargetsCount) parts.push(`${res.solverTargetsCount} öğretmene esnek çözücü boş gün hedefi`);
+          if (res.closedDaysCount) parts.push(`${res.closedDaysCount} kapalı boş gün müsaitliğe`);
+          if (res.evictedCount) parts.push(`${res.evictedCount} çakışan ders boşa alındı`);
+          toast(res.transferred ? `Aktarıldı: ${parts.join(' · ')}.` : 'Seçili öğretmenler için aktarılacak uygun boş gün bulunamadı.');
+        }
+      } break;
       case 'htab': S.ui.htab = a.dataset.v; saveUi(); render(); break;
       case 'ttkbPickCourse': S.ui.ttkbCourse = a.dataset.name || ''; saveUi(); render(); break;
       case 'ttkbCardModal': openCourseEligibleModal(id); break;
@@ -6665,6 +6971,23 @@
       }
       return;
     }
+    if (el.dataset.bgsel) {
+      const plan = EP.calculateFreeDayPlan(S);
+      getFreeDayUiSelection(plan);
+      if (el.checked) S.ui.bgSel[el.dataset.bgsel] = true;
+      else delete S.ui.bgSel[el.dataset.bgsel];
+      saveUi(); render(); return;
+    }
+    if (el.dataset.bgcnt) {
+      S.ui.bgCnt = (S.ui.bgCnt && typeof S.ui.bgCnt === 'object') ? S.ui.bgCnt : {};
+      S.ui.bgCnt[el.dataset.bgcnt] = Math.max(1, Math.min(4, Number(el.value) || 1));
+      saveUi(); render(); return;
+    }
+    if (el.dataset.bgday) {
+      S.ui.bgDay = (S.ui.bgDay && typeof S.ui.bgDay === 'object') ? S.ui.bgDay : {};
+      S.ui.bgDay[el.dataset.bgday] = el.value || 'solver';
+      saveUi(); render(); return;
+    }
     if (el.dataset.ui) {
       S.ui[el.dataset.ui] = el.type === 'checkbox' ? el.checked : el.value;
       if (el.dataset.ui === 'time') S.ui.time = +el.value;
@@ -6853,6 +7176,12 @@
       S.ui.tAssignQ = e.target.value;
       const q = e.target.value.toLocaleLowerCase('tr').trim();
       document.querySelectorAll('.tassign-item').forEach(r => { r.style.display = !q || r.dataset.q.includes(q) ? '' : 'none'; });
+      return;
+    }
+    if (e.target.id === 'bgSearchQ') {
+      S.ui.bgSearchQ = e.target.value;
+      const q = e.target.value.toLocaleLowerCase('tr').trim();
+      document.querySelectorAll('.bg-calc-row').forEach(r => { r.style.display = !q || (r.dataset.q || '').includes(q) ? '' : 'none'; });
       return;
     }
     if (e.target.id === 'ttkbCourseQ') {

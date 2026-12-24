@@ -9,7 +9,7 @@ import {
   killProcessTree,
   pythonUtf8Env
 } from '../../packages/multi-solver/src/base-adapter.js';
-import { evaluateSolution } from '../../packages/validator/src/index.js';
+import { evaluateSolution, compareEvaluations } from '../../packages/validator/src/index.js';
 import { applyChosenPatternsToInput } from '../../packages/core-schema/src/solver-io.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -82,6 +82,7 @@ export class OrToolsAdapter extends BaseSolverAdapter {
         'teacher_class_limit',
         'teacher_class_diff_days',
         'teacher_class_no_adjacent',
+        'teacher_class_daily_max_hours',
         'heavy_subjects_morning',
         'parallel_group_sync',
         'building_transition'
@@ -241,7 +242,9 @@ export class OrToolsAdapter extends BaseSolverAdapter {
             message: `Ara çözüm #${msg.solutionsFound} (${assigned}/${effTotal} blok · kalite: ${ev.qualityScore})`
           };
           if (ev.validation.isHardValid) {
-            this.bestSolution = { placements: msg.placements, evaluation: ev, chosenPatterns: msg.chosenPatterns || null, effectiveInput: msg.chosenPatterns ? effIn : undefined };
+            if (!this.bestSolution || compareEvaluations(ev, this.bestSolution.evaluation) >= 0) {
+              this.bestSolution = { placements: msg.placements, evaluation: ev, chosenPatterns: msg.chosenPatterns || null, effectiveInput: msg.chosenPatterns ? effIn : undefined };
+            }
           }
           if (callbacks.onProgress) callbacks.onProgress(this.getProgress());
           if (callbacks.onIntermediateSolution && this.bestSolution) {
@@ -331,11 +334,17 @@ export class OrToolsAdapter extends BaseSolverAdapter {
           return;
         }
 
-        const placements = finalPayload.placements || {};
-        const chosenPatterns = finalPayload.chosenPatterns || null;
-        const effectiveInput = chosenPatterns ? applyChosenPatternsToInput(solverInput, chosenPatterns) : solverInput;
+        let placements = finalPayload.placements || {};
+        let chosenPatterns = finalPayload.chosenPatterns || null;
+        let effectiveInput = chosenPatterns ? applyChosenPatternsToInput(solverInput, chosenPatterns) : solverInput;
+        let evaluation = evaluateSolution(effectiveInput, placements, finalPayload.status);
+        if (this.bestSolution?.evaluation?.validation?.isHardValid && compareEvaluations(this.bestSolution.evaluation, evaluation) > 0) {
+          placements = this.bestSolution.placements;
+          chosenPatterns = this.bestSolution.chosenPatterns || null;
+          effectiveInput = this.bestSolution.effectiveInput || (chosenPatterns ? applyChosenPatternsToInput(solverInput, chosenPatterns) : solverInput);
+          evaluation = this.bestSolution.evaluation;
+        }
         const effTotalBlocks = effectiveInput.blocks.length;
-        const evaluation = evaluateSolution(effectiveInput, placements, finalPayload.status);
         this.statistics = finalPayload.statistics || {};
         const optGap = (finalPayload.objectiveValue != null && finalPayload.bestBound != null && finalPayload.objectiveValue > 0)
           ? Math.round(Math.abs(finalPayload.objectiveValue - finalPayload.bestBound) / finalPayload.objectiveValue * 10000) / 100
@@ -353,7 +362,9 @@ export class OrToolsAdapter extends BaseSolverAdapter {
           message: evaluation.validation.verifiedStatus
         };
         if (evaluation.validation.isHardValid) {
-          this.bestSolution = { placements, evaluation, chosenPatterns, effectiveInput: chosenPatterns ? effectiveInput : undefined };
+          if (!this.bestSolution || compareEvaluations(evaluation, this.bestSolution.evaluation) >= 0) {
+            this.bestSolution = { placements, evaluation, chosenPatterns, effectiveInput: chosenPatterns ? effectiveInput : undefined };
+          }
         }
         if (callbacks.onProgress) callbacks.onProgress(this.getProgress());
 

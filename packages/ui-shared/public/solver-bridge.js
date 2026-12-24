@@ -75,7 +75,7 @@
     return {
       v: 3,
       schemaVersion: 3,
-      appVersion: '2.9.12',
+      appVersion: '2.9.13',
       id: uid(),
       revision: 1,
       updatedAt: new Date().toISOString(),
@@ -100,6 +100,7 @@
         { id: uid(), type: 'lunch', on: true, level: 'HIGH', weight: 100 },
         { id: uid(), type: 'tc_day', on: true, level: 'HIGH', weight: 100 },
         { id: uid(), type: 'tc_gap', on: true, level: 'HIGH', weight: 100 },
+        { id: uid(), type: 'tc_max_h', on: true, level: 'HIGH', max: 2, weight: 100 },
         { id: uid(), type: 'heavy_morning', on: true, level: 'PREFERENCE', weight: 15 }
       ]),
       place: {},
@@ -275,6 +276,7 @@
       else if (r.type === 'subject_pair_diff_day') rules.push({ id: r.id || uid(), type: 'pair', on: r.enabled !== false, level: r.level || 'HIGH', a: r.params?.subjectA || '', b: r.params?.subjectB || '' });
       else if (r.type === 'teacher_class_diff_days') rules.push({ id: r.id || uid(), type: 'tc_day', on: r.enabled !== false, level: r.level || 'HIGH', weight: r.weight || 100 });
       else if (r.type === 'teacher_class_no_adjacent') rules.push({ id: r.id || uid(), type: 'tc_gap', on: r.enabled !== false, level: r.level || 'HIGH', weight: r.weight || 100 });
+      else if (r.type === 'teacher_class_daily_max_hours') rules.push({ id: r.id || uid(), type: 'tc_max_h', on: r.enabled !== false, level: r.level || 'HIGH', max: Math.max(1, Math.floor(Number(r.params?.maxHours || r.max || 2))), weight: r.weight || 100 });
       else if (r.type === 'heavy_subjects_morning') rules.push({ id: r.id || uid(), type: 'heavy_morning', on: r.enabled !== false, level: r.level || 'PREFERENCE', weight: r.weight || 15 });
     }
     ensureCoreRules(rules);
@@ -380,7 +382,7 @@
 
   function defaultRuleLevel(type) {
     if (type === 'heavy_morning') return 'PREFERENCE';
-    return (type === 'lunch' || type === 'pair' || type === 'tc_day' || type === 'tc_gap') ? 'HIGH' : 'HARD';
+    return (type === 'lunch' || type === 'pair' || type === 'tc_day' || type === 'tc_gap' || type === 'tc_max_h') ? 'HIGH' : 'HARD';
   }
   function isRuleHard(r) {
     return Boolean(r && r.on && (r.level || defaultRuleLevel(r.type)) === 'HARD');
@@ -391,6 +393,15 @@
     if (!rules.some(r => r.type === 'lunch')) rules.push({ id: uid(), type: 'lunch', on: true, level: 'HIGH', weight: 100 });
     if (!rules.some(r => r.type === 'tc_day')) rules.push({ id: uid(), type: 'tc_day', on: true, level: 'HIGH', weight: 100 });
     if (!rules.some(r => r.type === 'tc_gap')) rules.push({ id: uid(), type: 'tc_gap', on: true, level: 'HIGH', weight: 100 });
+    const tcMaxEx = rules.find(r => r.type === 'tc_max_h');
+    if (!tcMaxEx) {
+      const gapIdx = rules.findIndex(r => r.type === 'tc_gap');
+      const entry = { id: uid(), type: 'tc_max_h', on: true, level: 'HIGH', max: 2, weight: 100 };
+      if (gapIdx >= 0) rules.splice(gapIdx + 1, 0, entry);
+      else rules.push(entry);
+    } else if (!(+tcMaxEx.max >= 1)) {
+      tcMaxEx.max = 2;
+    }
     if (!rules.some(r => r.type === 'heavy_morning')) rules.push({ id: uid(), type: 'heavy_morning', on: true, level: 'PREFERENCE', weight: 15 });
     return rules;
   }
@@ -415,7 +426,7 @@
     const constraintsV3 = [];
     for (const r of (S.rules || [])) {
       if (!r.on) continue;
-      const lvl = r.level || (r.type === 'lunch' || r.type === 'pair' || r.type === 'tc_day' || r.type === 'tc_gap' ? 'HIGH' : 'HARD');
+      const lvl = r.level || defaultRuleLevel(r.type);
       if (r.type === 'diff') {
         constraintsV3.push({ id: r.id, type: 'subject_diff_days', level: lvl, weight: lvlWeight(lvl), enabled: true, params: {} });
       } else if (r.type === 'lunch') {
@@ -428,6 +439,9 @@
         constraintsV3.push({ id: r.id, type: 'teacher_class_diff_days', level: lvl, weight: lvlWeight(lvl), enabled: true, params: {} });
       } else if (r.type === 'tc_gap') {
         constraintsV3.push({ id: r.id, type: 'teacher_class_no_adjacent', level: lvl, weight: lvlWeight(lvl), enabled: true, params: {} });
+      } else if (r.type === 'tc_max_h') {
+        const maxH = Math.max(1, Math.floor(Number(r.max || 2)));
+        constraintsV3.push({ id: r.id, type: 'teacher_class_daily_max_hours', level: lvl, weight: lvlWeight(lvl), enabled: true, params: { maxHours: maxH } });
       } else if (r.type === 'heavy_morning' && P >= 5) {
         const hKeys = heavySubjectKeys(S);
         if (hKeys.length > 0) {
@@ -454,6 +468,8 @@
     }
 
     const diffHard = constraintsV3.some(x => x.type === 'subject_diff_days' && x.level === 'HARD');
+    const tcMaxHardRuleV3 = constraintsV3.find(x => x.type === 'teacher_class_daily_max_hours' && x.level === 'HARD');
+    const tcMaxHardVal = tcMaxHardRuleV3 ? Math.max(1, Number(tcMaxHardRuleV3.params?.maxHours || 2)) : 0;
     const tOpenDaysMap = new Map((S.teachers || []).map(t => [t.id, openOf(S, t).per.filter(v => v > 0).length]));
     const cOpenDaysMap = new Map((S.classes || []).map(cl => [cl.id, classOpen(S, cl).per.filter(v => v > 0).length]));
     const preChosenPatterns = {};
@@ -461,7 +477,7 @@
     const cleanUiState = sanitizeExportProject(S);
     return {
       schemaVersion: 3,
-      appVersion: '2.9.12',
+      appVersion: '2.9.13',
       id: S.id || uid(),
       revision: Number(S.revision || 1),
       updatedAt: new Date().toISOString(),
@@ -540,9 +556,13 @@
       subjects: subjectsV3,
       assignments: (S.cards || []).map(c => {
         const eff = effCfg(S, c);
-        const candPats = Array.isArray(c.candidatePatterns) && c.candidatePatterns.length > 0
+        let candPats = Array.isArray(c.candidatePatterns) && c.candidatePatterns.length > 0
           ? c.candidatePatterns.map(String)
           : (eff.mode === 'auto' ? eff.pats.slice() : []);
+        if (tcMaxHardVal > 0 && (c.teacherId || c.coTeacherId) && candPats.length > 1 && !lockedCardIds.has(c.id)) {
+          const fitMax = candPats.filter(p => p.split('+').every(x => (+x || 0) <= tcMaxHardVal));
+          if (fitMax.length > 0) candPats = fitMax;
+        }
         let activePat = c.pattern || candPats[0] || ((eff.own || !eff.def) ? eff.pats[0] : patFor(c.hours || 1));
         if (candPats.length > 0 && !candPats.includes(activePat)) {
           activePat = candPats[0];
@@ -783,7 +803,7 @@
       cards.push({ id: cd.id, c: ci.get(cd.classId), t: ti.has(cd.teacherId) ? ti.get(cd.teacherId) : -1, l, sj: SK.indexOf(cd.subj), pats, ch });
     }
     const ex = EP.CX.expand({ P, cards }, cards.map(c => c.ch));
-    const rules = { diff: false, diffSoft: 0, noLunch: false, noLunchSoft: 0, forbid: {}, pairs: [], tcDayHard: false, tcDaySoft: 0, tcGapHard: false, tcGapSoft: 0, heavySoft: 0, heavyLate: Math.max(1, P - 2), heavySjSet: null };
+    const rules = { diff: false, diffSoft: 0, noLunch: false, noLunchSoft: 0, forbid: {}, pairs: [], tcDayHard: false, tcDaySoft: 0, tcGapHard: false, tcGapSoft: 0, tcMaxHard: 0, tcMaxSoft: 0, tcMaxLim: 0, heavySoft: 0, heavyLate: Math.max(1, P - 2), heavySjSet: null };
     const softLvlW = (lv, hi, nm, pr) => lv === 'HIGH' ? hi : lv === 'PREFERENCE' ? pr : nm;
     for (const r of S.rules || []) {
       if (!r.on) continue;
@@ -805,6 +825,14 @@
       if (r.type === 'tc_gap') {
         if (lv === 'HARD') rules.tcGapHard = true;
         else rules.tcGapSoft = Math.max(rules.tcGapSoft, softLvlW(lv, 36, 18, 7));
+      }
+      if (r.type === 'tc_max_h') {
+        const mh = Math.max(1, Math.floor(Number(r.max || 2)));
+        if (lv === 'HARD') rules.tcMaxHard = rules.tcMaxHard > 0 ? Math.min(rules.tcMaxHard, mh) : mh;
+        else {
+          rules.tcMaxLim = rules.tcMaxLim > 0 ? Math.min(rules.tcMaxLim, mh) : mh;
+          rules.tcMaxSoft = Math.max(rules.tcMaxSoft, softLvlW(lv, 30, 15, 6));
+        }
       }
       if (r.type === 'heavy_morning' && P >= 5) {
         const sjMask = new Uint8Array(Math.max(1, SK.length));
@@ -1559,6 +1587,7 @@
     if (w === 'pair') return 'birlikte yazılmayacak ders kuralı';
     if (w === 'tc_day') return 'öğretmen bu sınıfa aynı gün başka bir dersle zaten giriyor';
     if (w === 'tc_gap') return 'öğretmenin aynı sınıftaki diğer dersiyle arasında en az 1 saat boşluk olmalı';
+    if (w === 'tc_max_h') return `öğretmenin bu sınıftaki günlük azami ders saati sınırı (${(m && m.rules && m.rules.tcMaxHard) || 2} sa) aşılıyor`;
     if (w.startsWith('tch:')) {
       const j = +w.slice(4), cd = cardMap(S).get(m.bid[j].split(':')[0]);
       return 'öğretmenin bu saatte ' + (cd ? cName(S, cd.classId) + ' ' + SS(S, cd.subj) : 'başka') + ' dersi var';
@@ -1730,7 +1759,9 @@
     // Öğretmen - Sınıf Tüm Dersler (Branş + Branş Dışı) Gün Yayılımı & Kapalı Gün Uyumu Kontrolü
     const tcDayRule = (S.rules || []).find(r => r.type === 'tc_day' && r.on);
     const tcGapRule = (S.rules || []).find(r => r.type === 'tc_gap' && r.on);
-    if (tcDayRule || (tcGapRule && isRuleHard(tcGapRule))) {
+    const tcMaxRule = (S.rules || []).find(r => r.type === 'tc_max_h' && r.on);
+    const tcMaxVal = tcMaxRule ? Math.max(1, Math.floor(Number(tcMaxRule.max || 2))) : 0;
+    if (tcDayRule || (tcGapRule && isRuleHard(tcGapRule)) || (tcMaxRule && isRuleHard(tcMaxRule))) {
       const tcCards = new Map();
       for (const cd of S.cards) {
         const tids = [cd.teacherId, cd.coTeacherId].filter(Boolean);
@@ -1748,16 +1779,43 @@
         if (!t || !cls) continue;
         let minBlkCnt = 0;
         let minHrsCnt = 0;
+        let overBlockCard = null;
+        let overBlockMinLen = 0;
         for (const cd of list) {
-          minBlkCnt += Math.min(...effPats(S, cd).map(p => p.split('+').length));
+          const pats = effPats(S, cd);
+          minBlkCnt += Math.min(...pats.map(p => p.split('+').length));
           minHrsCnt += (+cd.hours || 0);
+          if (tcMaxRule && isRuleHard(tcMaxRule)) {
+            const minMaxPiece = Math.min(...pats.map(p => Math.max(...p.split('+').map(Number))));
+            if (minMaxPiece > tcMaxVal && !overBlockCard) {
+              overBlockCard = cd;
+              overBlockMinLen = minMaxPiece;
+            }
+          }
         }
-        if (minBlkCnt < 2) continue;
         const tOp = openOf(S, t), cOp = classOpen(S, cls);
         const jointDays = [];
         for (let d = 0; d < D; d++) {
           if (tOp.per[d] > 0 && cOp.per[d] > 0) jointDays.push(d);
         }
+        if (tcMaxRule && isRuleHard(tcMaxRule)) {
+          if (overBlockCard) {
+            out.push({
+              lvl: 'err',
+              msg: `${esc(t.name)} öğretmeninin ${esc(cls.name)} sınıfındaki ${esc(SN(S, overBlockCard.subj))} dersi ${overBlockMinLen} saatlik blok içeriyor; ancak “Bir öğretmenin bir sınıfta günlük azami ders saati” kuralı Zorunlu olarak en fazla ${tcMaxVal} saat seçili.`,
+              sug: `Blok düzenini en fazla ${tcMaxVal} saatlik parçalara bölün veya Kural ve Kısıt Yönetimi’nde sınırı en az ${overBlockMinLen} saat / Yüksek Öncelik yapın.`,
+              go: 'constraints'
+            });
+          } else if (minHrsCnt > jointDays.length * tcMaxVal) {
+            out.push({
+              lvl: 'err',
+              msg: `${esc(t.name)} öğretmeninin ${esc(cls.name)} sınıfında haftalık toplam ${minHrsCnt} saat dersi var, ancak ortak açık gün sayısı ${jointDays.length} ve Zorunlu günlük azami sınır ${tcMaxVal} saat (en fazla ${jointDays.length * tcMaxVal} saat sığabilir).`,
+              sug: `${esc(t.name)} öğretmenine kapalı gün açın, Kural ve Kısıt Yönetimi’nde sınırı ${Math.ceil(minHrsCnt / Math.max(1, jointDays.length))} saate çıkarın veya kuralı Yüksek Öncelik yapın.`,
+              go: 'constraints'
+            });
+          }
+        }
+        if (minBlkCnt < 2) continue;
         if (tcDayRule && isRuleHard(tcDayRule) && minBlkCnt <= D && minBlkCnt > jointDays.length) {
           out.push({
             lvl: 'err',
@@ -2065,23 +2123,92 @@
       push({ key: 'diff', title: 'Farklı Gün Kuralı (Aynı Dersin Blokları)', desc: 'Çok bloklu bir dersin blokları farklı günlere yayılır.', on: Boolean(r && r.on), level: lv, unit: 'ders', checked, satisfied: sat, forced, items });
     }
 
-    /* 4) Aynı sınıfa günde tek giriş (tc_day) + 5) art arda gelmeme (tc_gap) */
+    /* 4) Aynı sınıfa günde tek giriş (tc_day) + 5) art arda gelmeme (tc_gap) + 5b) günlük azami ders saati (tc_max_h) */
     {
-      const r1 = ruleOf('tc_day'), r2 = ruleOf('tc_gap');
+      const r1 = ruleOf('tc_day'), r2 = ruleOf('tc_gap'), r3 = ruleOf('tc_max_h');
+      const maxH = Math.max(1, Math.floor(Number((r3 && r3.max) || 2)));
       const pairs = new Map();
-      m.bid.forEach((id, i) => { const b = m.blocks[i]; if (b.t < 0) return; const k = b.t + '|' + b.c; (pairs.get(k) || pairs.set(k, { t: b.t, c: b.c, n: 0, xs: [] }).get(k)).n++; });
-      for (const x of pl) if (x.b.t >= 0) pairs.get(x.b.t + '|' + x.b.c).xs.push(x);
+      const ensurePair = (tiIdx, ciIdx) => {
+        const k = tiIdx + '|' + ciIdx;
+        let g = pairs.get(k);
+        if (!g) { g = { t: tiIdx, c: ciIdx, n: 0, totAssignedHrs: 0, forcedBlkExcess: 0, xs: [] }; pairs.set(k, g); }
+        return g;
+      };
+      const tIdxById = new Map((S.teachers || []).map((t, idx) => [t.id, idx]));
+      m.bid.forEach((id, i) => {
+        const b = m.blocks[i];
+        const card = cm.get(id.split(':')[0]);
+        const tIndices = [];
+        if (b.t >= 0) tIndices.push(b.t);
+        if (card && card.coTeacherId) {
+          const coIdx = tIdxById.get(card.coTeacherId);
+          if (coIdx != null && coIdx !== b.t) tIndices.push(coIdx);
+        }
+        for (const tiIdx of tIndices) {
+          const g = ensurePair(tiIdx, b.c);
+          g.n++;
+          g.totAssignedHrs += b.len;
+          if (b.len > maxH) {
+            const minMaxPiece = card ? Math.min(...effPats(S, card).map(p => Math.max(...p.split('+').map(Number)))) : b.len;
+            if (minMaxPiece > maxH) g.forcedBlkExcess += (b.len - maxH);
+          }
+        }
+      });
+      for (const x of pl) {
+        const tIndices = [];
+        if (x.b.t >= 0) tIndices.push(x.b.t);
+        if (x.card && x.card.coTeacherId) {
+          const coIdx = tIdxById.get(x.card.coTeacherId);
+          if (coIdx != null && coIdx !== x.b.t) tIndices.push(coIdx);
+        }
+        for (const tiIdx of tIndices) ensurePair(tiIdx, x.b.c).xs.push(x);
+      }
       const classes = S.classes, teachers = S.teachers;
       const dayOpenT = (t, d) => { for (let p = 0; p < P; p++) if (((t.av || {})[d + '-' + p]) !== 1) return true; return false; };
       const dayOpenC = (c, d) => { const cl = new Set(c.closed || []); for (let p = 0; p < P; p++) if (!cl.has(d + '-' + p)) return true; return false; };
       let ck1 = 0, sat1 = 0, forced1 = 0; const it1 = [];
       let ck2 = 0, sat2 = 0; const it2 = [];
+      let ck3 = 0, sat3 = 0, forced3 = 0; const it3 = [];
       for (const [, g] of pairs) {
-        if (g.n < 2 || g.xs.length < 2) continue;
+        if (!g.xs.length) continue;
         const t = teachers[g.t], c = classes[g.c];
+        if (!t || !c) continue;
         let joint = 0; for (let d = 0; d < D; d++) if (dayOpenT(t, d) && dayOpenC(c, d)) joint++;
-        const minRep = Math.max(0, g.xs.length - Math.max(1, joint));
         const byD = {}; g.xs.forEach(x => (byD[x.d] = byD[x.d] || []).push(x));
+
+        // 5b) Bir öğretmenin bir sınıfta günlük azami ders saati (en fazla X saat)
+        ck3++;
+        const placedPairHrs = g.xs.reduce((s, x) => s + x.len, 0);
+        const overDays = Object.keys(byD)
+          .map(d => ({ d: +d, hrs: byD[d].reduce((s, x) => s + x.len, 0), xs: byD[d] }))
+          .filter(e => e.hrs > maxH)
+          .sort((a, b) => a.d - b.d);
+        if (!overDays.length) {
+          sat3++;
+        } else {
+          const capForcedExcess = Math.max(0, placedPairHrs - Math.max(1, joint) * maxH);
+          const minForcedExcess = Math.max(capForcedExcess, g.forcedBlkExcess);
+          const actualExcess = overDays.reduce((s, e) => s + (e.hrs - maxH), 0);
+          const isForced3 = lvOf(r3) !== 'HARD' && minForcedExcess > 0 && actualExcess <= minForcedExcess;
+          if (isForced3) forced3++;
+          const reason3 = isForced3
+            ? (g.forcedBlkExcess >= actualExcess
+              ? ` — mecburi (tekil blok uzunluğu ${maxH} saatten büyük)`
+              : ` — mecburi (toplam ${placedPairHrs} saat, ortak açık gün ${joint})`)
+            : (lvOf(r3) !== 'HARD' && minForcedExcess > 0
+              ? ` — ${minForcedExcess} sa mecburi, ${actualExcess - minForcedExcess} sa esnetildi`
+              : (lvOf(r3) === 'HARD' ? ' — sınır ihlali' : ' — esnetildi'));
+          it3.push({
+            text: `${t.name} → ${c.name}: ${overDays.map(e => `${GN[e.d]} ${e.hrs} saat (${e.xs.map(x => `${sjName(x.card)} ${x.len} sa`).join(' + ')})`).join('; ')} (sınır: en fazla ${maxH} saat)${reason3}`,
+            teacherId: t.id,
+            classId: c.id,
+            day: overDays[0].d,
+            forced: isForced3
+          });
+        }
+
+        if (g.n < 2 || g.xs.length < 2) continue;
+        const minRep = Math.max(0, g.xs.length - Math.max(1, joint));
         const rep = g.xs.length - Object.keys(byD).length;
         ck1++;
         if (rep === 0) sat1++;
@@ -2103,6 +2230,7 @@
       }
       push({ key: 'tc_day', title: 'Aynı Sınıfa Günde Tek Giriş (Dersleri Farklı Günlere Yay)', desc: 'Öğretmenin aynı sınıftaki tüm dersleri (branş + branş dışı) farklı günlere yayılır. Kapalı günler nedeniyle matematiksel olarak kaçınılmaz tekrarlar "mecburi" sayılır.', on: Boolean(r1 && r1.on), level: lvOf(r1), unit: 'öğretmen-sınıf', checked: ck1, satisfied: sat1, forced: forced1, items: it1 });
       push({ key: 'tc_gap', title: 'Aynı Sınıfta Art Arda Ders Olmasın (En Az 1 Saat Ara)', desc: 'Aynı gün aynı sınıfa ikinci kez giriliyorsa iki ders arasında en az 1 ders saati ara bulunur.', on: Boolean(r2 && r2.on), level: lvOf(r2), unit: 'tekrar giriş', checked: ck2, satisfied: sat2, items: it2 });
+      push({ key: 'tc_max_h', title: `Bir Öğretmenin Bir Sınıfta Günlük Azami Ders Saati (En Fazla ${maxH} Saat)`, desc: `Bir öğretmenin aynı sınıfta bir günde (branş ve branş dışı tüm dersleri toplamı) en fazla ${maxH} saat derse girmesi.`, on: Boolean(r3 && r3.on), level: lvOf(r3), unit: 'öğretmen-sınıf', checked: ck3, satisfied: sat3, forced: forced3, items: it3 });
     }
 
     /* 6) Öğle arası blok koruması */
@@ -2909,21 +3037,26 @@
     const D = +S.school.D || 5;
     const diffOn = (S.rules || []).some(r => r.type === 'diff' && isRuleHard(r));
     const tcDayHardOn = (S.rules || []).some(r => r.type === 'tc_day' && isRuleHard(r));
+    const tcMaxRule = (S.rules || []).find(r => r.type === 'tc_max_h' && isRuleHard(r));
+    const tcMaxVal = tcMaxRule ? Math.max(1, Math.floor(Number(tcMaxRule.max || 2))) : 0;
     const loadsMap = loads(S);
     const minDaysMap = new Map();
     const tcCountMap = new Map();
-    if (diffOn || tcDayHardOn) {
+    const tcHoursMap = new Map();
+    if (diffOn || tcDayHardOn || tcMaxVal > 0) {
       for (const cd of (S.cards || [])) {
         if (!cd.teacherId && !cd.coTeacherId) continue;
         const n = Math.min(...effPats(S, cd).map(p => p.split('+').length));
+        const h = +cd.hours || 0;
         if (diffOn && n <= D && n > 1) {
           if (cd.teacherId && n > (minDaysMap.get(cd.teacherId) || 1)) minDaysMap.set(cd.teacherId, n);
           if (cd.coTeacherId && n > (minDaysMap.get(cd.coTeacherId) || 1)) minDaysMap.set(cd.coTeacherId, n);
         }
-        if (tcDayHardOn) {
+        if (tcDayHardOn || tcMaxVal > 0) {
           for (const tid of [cd.teacherId, cd.coTeacherId].filter(Boolean)) {
             const k = tid + '|' + cd.classId;
-            tcCountMap.set(k, (tcCountMap.get(k) || 0) + n);
+            if (tcDayHardOn) tcCountMap.set(k, (tcCountMap.get(k) || 0) + n);
+            if (tcMaxVal > 0) tcHoursMap.set(k, (tcHoursMap.get(k) || 0) + h);
           }
         }
       }
@@ -2932,6 +3065,15 @@
           if (tot <= D && tot > 1) {
             const tid = k.split('|')[0];
             if (tot > (minDaysMap.get(tid) || 1)) minDaysMap.set(tid, tot);
+          }
+        }
+      }
+      if (tcMaxVal > 0) {
+        for (const [k, hrs] of tcHoursMap.entries()) {
+          const req = Math.ceil(hrs / tcMaxVal);
+          if (req <= D && req > 1) {
+            const tid = k.split('|')[0];
+            if (req > (minDaysMap.get(tid) || 1)) minDaysMap.set(tid, req);
           }
         }
       }
@@ -2950,19 +3092,29 @@
     if (ctx && ctx.minDaysMap) return ctx.minDaysMap.get(t.id) || 1;
     const diffOn = (S.rules || []).some(r => r.type === 'diff' && isRuleHard(r));
     const tcDayHardOn = (S.rules || []).some(r => r.type === 'tc_day' && isRuleHard(r));
-    if (!diffOn && !tcDayHardOn) return 1;
+    const tcMaxRule = (S.rules || []).find(r => r.type === 'tc_max_h' && isRuleHard(r));
+    const tcMaxVal = tcMaxRule ? Math.max(1, Math.floor(Number(tcMaxRule.max || 2))) : 0;
+    if (!diffOn && !tcDayHardOn && !(tcMaxVal > 0)) return 1;
     const D = +S.school.D || 5;
     let need = 1;
     const byCls = new Map();
+    const byClsHrs = new Map();
     for (const cd of (S.cards || [])) {
       if (cd.teacherId !== t.id && cd.coTeacherId !== t.id) continue;
       const n = Math.min(...effPats(S, cd).map(p => p.split('+').length));
       if (diffOn && n <= D && n > need) need = n;
       if (tcDayHardOn) byCls.set(cd.classId, (byCls.get(cd.classId) || 0) + n);
+      if (tcMaxVal > 0) byClsHrs.set(cd.classId, (byClsHrs.get(cd.classId) || 0) + (+cd.hours || 0));
     }
     if (tcDayHardOn) {
       for (const tot of byCls.values()) {
         if (tot <= D && tot > need) need = tot;
+      }
+    }
+    if (tcMaxVal > 0) {
+      for (const hrs of byClsHrs.values()) {
+        const req = Math.ceil(hrs / tcMaxVal);
+        if (req <= D && req > need) need = req;
       }
     }
     return need;
@@ -3502,6 +3654,7 @@
       classDemand: classDemand[d],
       teacherSupply: teacherSupply[d],
       slack: baseSlack[d],
+      simSlackAfterSafe: simSlack[d],
       closedTeachers: schoolClosedByDay[d]
     }));
 
@@ -3512,6 +3665,543 @@
       alreadyList,
       ineligibleList,
       recommendedCount: safeList.length + solverOnlyList.length
+    };
+  }
+
+  /**
+   * 5. Ders Görevlendirmeleri sayfası için okulun toplam ders yükü, şube sayısı,
+   * şubelerin ders yükleri, öğretmenlerin ders yükleri ve aktif kurallara göre
+   * her öğretmenin kaç gün boş gün (0..4) alabileceğini ve hangi günlerin uygun olduğunu hesaplar.
+   */
+  function calculateFreeDayPlan(S) {
+    const GUN = (EP && EP.GUN) || ['Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi'];
+    const D = Math.max(1, +S.school.D || 5);
+    const P = Math.max(1, +S.school.P || 7);
+    const maxPossibleFree = Math.min(4, Math.max(0, D - 1));
+    const fCtx = buildFreeDayContext(S);
+    const L = fCtx.loadsMap;
+    const teachers = S.teachers || [];
+    const classes = S.classes || [];
+    const cards = S.cards || [];
+    const cm = cardMap(S);
+    const clsNameMap = new Map(classes.map(c => [c.id, c.name || c.id]));
+
+    // 1. Sınıf sayısı, sınıf ders yükleri ve günlük sınıf ders talebi
+    const clsHrsMap = {};
+    let unassignedCardHours = 0;
+    let unassignedCardCount = 0;
+    for (const cd of cards) {
+      const h = +cd.hours || 0;
+      clsHrsMap[cd.classId] = (clsHrsMap[cd.classId] || 0) + h;
+      if (!cd.teacherId) {
+        unassignedCardHours += h;
+        unassignedCardCount++;
+      }
+    }
+
+    const classDemandHard = new Array(D).fill(0);
+    const classOpenByDay = new Array(D).fill(0);
+    let totalClassAssignedHours = 0;
+    let totalClassOpenHours = 0;
+    for (const c of classes) {
+      const h = clsHrsMap[c.id] || 0;
+      const op = classOpen(S, c);
+      totalClassAssignedHours += h;
+      totalClassOpenHours += op.tot;
+      for (let d = 0; d < D; d++) {
+        classOpenByDay[d] += op.per[d];
+        const outD = op.tot - op.per[d];
+        classDemandHard[d] += Math.max(0, h - outD);
+      }
+    }
+    const avgClassDayLoad = D > 0 ? Math.ceil(totalClassAssignedHours / D) : 0;
+    const classDemand = Array.from({ length: D }, (_, d) => Math.max(classDemandHard[d], Math.min(classOpenByDay[d], avgClassDayLoad)));
+
+    // 2. Öğretmen ders yükleri, girdikleri şubeler, kilitli günler ve arz hesabı
+    const teacherOpenMap = fCtx.openMap;
+    const teacherClosedMap = fCtx.closedDaysMap;
+    const teacherClassesMap = new Map();
+    const teacherCardCountMap = new Map();
+    const teacherLockedDaysMap = new Map();
+    const teacherSupply = new Array(D).fill(0);
+    const schoolClosedByDay = new Array(D).fill(0);
+    const branchClosedByDay = {};
+    const classClosedByDay = {};
+
+    for (const cd of cards) {
+      if (cd.teacherId) {
+        if (!teacherClassesMap.has(cd.teacherId)) teacherClassesMap.set(cd.teacherId, new Set());
+        teacherClassesMap.get(cd.teacherId).add(cd.classId);
+        teacherCardCountMap.set(cd.teacherId, (teacherCardCountMap.get(cd.teacherId) || 0) + 1);
+      }
+      if (cd.coTeacherId && cd.coTeacherId !== cd.teacherId) {
+        if (!teacherClassesMap.has(cd.coTeacherId)) teacherClassesMap.set(cd.coTeacherId, new Set());
+        teacherClassesMap.get(cd.coTeacherId).add(cd.classId);
+        teacherCardCountMap.set(cd.coTeacherId, (teacherCardCountMap.get(cd.coTeacherId) || 0) + 1);
+      }
+    }
+    for (const [bid, pl] of Object.entries(S.place || {})) {
+      if (!pl || !pl.lock) continue;
+      const cd = cm.get(bid.split(':')[0]);
+      if (!cd) continue;
+      for (const tid of [cd.teacherId, cd.coTeacherId].filter(Boolean)) {
+        if (!teacherLockedDaysMap.has(tid)) teacherLockedDaysMap.set(tid, new Set());
+        teacherLockedDaysMap.get(tid).add(pl.d);
+      }
+    }
+
+    let totalTeacherLoad = 0;
+    let totalTeacherOpenHours = 0;
+    let activeTeacherCount = 0;
+    for (const t of teachers) {
+      const op = teacherOpenMap.get(t.id) || openOf(S, t);
+      const clDays = teacherClosedMap.get(t.id) || [];
+      const ld = L[t.id] || 0;
+      totalTeacherLoad += ld;
+      totalTeacherOpenHours += op.tot;
+      if (ld > 0) {
+        activeTeacherCount++;
+        for (let d = 0; d < D; d++) teacherSupply[d] += Math.min(ld, op.per[d]);
+      }
+      const br = t.branch || 'Diğer';
+      if (!branchClosedByDay[br]) branchClosedByDay[br] = new Array(D).fill(0);
+      const tCls = teacherClassesMap.get(t.id) || new Set();
+      for (const d of clDays) {
+        schoolClosedByDay[d]++;
+        branchClosedByDay[br][d]++;
+        for (const cid of tCls) {
+          if (!classClosedByDay[cid]) classClosedByDay[cid] = new Array(D).fill(0);
+          classClosedByDay[cid][d]++;
+        }
+      }
+    }
+
+    const baseSlack = Array.from({ length: D }, (_, d) => teacherSupply[d] - classDemand[d]);
+    const simSlack = baseSlack.slice();
+    const simSchoolClosed = schoolClosedByDay.slice();
+    const simBranchClosed = {};
+    for (const [br, arr] of Object.entries(branchClosedByDay)) simBranchClosed[br] = arr.slice();
+    const simClassClosed = {};
+    for (const [cid, arr] of Object.entries(classClosedByDay)) simClassClosed[cid] = arr.slice();
+
+    // 3. Her öğretmen için bireysel boş gün tavanını ve girdiği sınıfların yoğunluğunu hazırla
+    const rawItems = teachers.map((t, orderIdx) => {
+      const ld = L[t.id] || 0;
+      const op = teacherOpenMap.get(t.id) || openOf(S, t);
+      const clDays = (teacherClosedMap.get(t.id) || []).slice();
+      const wantFree = Math.max(0, Math.min(maxPossibleFree, Number(t.wantFreeDays || 0)));
+      const dmax = Math.max(1, Math.min(P, +t.dmax || P));
+      const mf = teacherMaxFreeDays(S, t, fCtx);
+      // Kullanıcının daha önce kapattığı tam günleri açmadan ve açarak toplam olası tavanı ayrı ayrı değerlendir
+      const teacherMaxFree = ld > 0
+        ? (mf.fitsCurrent ? Math.min(maxPossibleFree, mf.maxTotalFree) : 0)
+        : 0;
+      const minWorkDays = ld > 0 ? Math.max(1, D - teacherMaxFree) : 0;
+      const tClsSet = teacherClassesMap.get(t.id) || new Set();
+      const classIds = [...tClsSet];
+      const classNames = classIds.map(cid => clsNameMap.get(cid) || cid).sort((a, b) => String(a).localeCompare(String(b), 'tr'));
+      let enteredClassesLoadSum = 0;
+      let enteredClassesCapSum = 0;
+      for (const cid of classIds) {
+        const cObj = classes.find(x => x.id === cid);
+        enteredClassesLoadSum += clsHrsMap[cid] || 0;
+        enteredClassesCapSum += cObj ? classOpen(S, cObj).tot : D * P;
+      }
+      const classFillRatio = enteredClassesCapSum > 0 ? Math.min(1, enteredClassesLoadSum / enteredClassesCapSum) : 0;
+      const exempt = typeof EP.isDutyExempt === 'function' ? EP.isDutyExempt(S, t) : Boolean(t.dutyExempt);
+      const dutyObj = (!exempt && typeof EP.dutyOf === 'function') ? EP.dutyOf(t) : null;
+      const dutyDay = (!exempt && dutyObj && Number.isInteger(dutyObj.d) && dutyObj.d >= 0 && dutyObj.d < D) ? dutyObj.d : -1;
+
+      return {
+        orderIdx,
+        teacherId: t.id,
+        teacher: t,
+        name: t.name || 'Öğretmen',
+        branch: t.branch || 'Diğer',
+        load: ld,
+        cardCount: teacherCardCountMap.get(t.id) || 0,
+        classIds,
+        classCount: classIds.length,
+        classNames,
+        classFillRatio,
+        openTotal: op.tot,
+        openPerDay: op.per.slice(),
+        dmax,
+        closedDays: clDays,
+        wantFreeDays: wantFree,
+        dutyDay,
+        dutyDayName: dutyDay >= 0 ? (GUN[dutyDay] || `Gün ${dutyDay + 1}`) : '',
+        minWorkDays,
+        teacherMaxFree,
+        fitsCurrent: mf.fitsCurrent
+      };
+    });
+
+    // 4. Okul çapında çok turlu (1..4 boş gün) arz-talep simülasyonu: önce herkese 1. güvenli boş gün, sonra kapasite kalırsa 2., 3., 4. boş gün!
+    const allocatedExtraDays = new Map(teachers.map(t => [t.id, []]));
+    const simOrdered = rawItems
+      .filter(it => it.load > 0 && it.teacherMaxFree > it.closedDays.length)
+      .sort((a, b) => a.load - b.load || b.teacherMaxFree - a.teacherMaxFree || a.classCount - b.classCount);
+
+    for (let round = 1; round <= maxPossibleFree; round++) {
+      for (const it of simOrdered) {
+        const curExtra = allocatedExtraDays.get(it.teacherId) || [];
+        const totalSoFar = it.closedDays.length + curExtra.length;
+        if (totalSoFar >= it.teacherMaxFree) continue;
+
+        const lockedDays = teacherLockedDaysMap.get(it.teacherId) || new Set();
+        const takenSet = new Set([...it.closedDays, ...curExtra]);
+        const usedCapLoss = curExtra.reduce((acc, d0) => acc + it.openPerDay[d0], 0);
+        const av = (it.teacher && it.teacher.av) || {};
+        const br = it.branch;
+        if (!simBranchClosed[br]) simBranchClosed[br] = new Array(D).fill(0);
+
+        // Ortalama günlük yük kaybı: öğretmenin haftalık yükünün çalışacağı günlere oranı kadar o günkü arz eksilir
+        const avgDailySupplyLoss = Math.max(1, Math.ceil(it.load / Math.max(1, D - totalSoFar)));
+
+        let best = null;
+        for (let d = 0; d < D; d++) {
+          if (takenSet.has(d) || lockedDays.has(d)) continue;
+          const remCap = it.openTotal - usedCapLoss - it.openPerDay[d];
+          if (remCap < it.load) continue;
+          // Kalan açık günlerin dmax toplamı da öğretmenin yüküne yetmeli
+          let remDmaxCap = 0;
+          for (let dk = 0; dk < D; dk++) {
+            if (dk === d || takenSet.has(dk)) continue;
+            remDmaxCap += Math.min(it.dmax, it.openPerDay[dk]);
+          }
+          if (remDmaxCap < it.load) continue;
+
+          const supplyLoss = Math.min(avgDailySupplyLoss, it.openPerDay[d]);
+          const slackAfter = simSlack[d] - supplyLoss;
+          // Girdiği sınıflar %100 doluysa (ör. 35/35) o gün okulda en az 2 saatlik güvenlik marjı bırak
+          const minSafeSlack = it.classFillRatio >= 0.97 ? 2 : 0;
+          if (slackAfter < minSafeSlack) continue;
+          if (it.dutyDay === d) continue;
+
+          const brClosed = simBranchClosed[br][d] || 0;
+          let sharedClsClosed = 0;
+          for (const cid of it.classIds) sharedClsClosed += (simClassClosed[cid] && simClassClosed[cid][d]) || 0;
+
+          let closedSlots = 0, prefFreeSlots = 0;
+          for (let p = 0; p < P; p++) {
+            const v = av[d + '-' + p] || 0;
+            if (v === 1) closedSlots++;
+            else if (v === 2) prefFreeSlots++;
+          }
+
+          let cost = 0;
+          cost -= Math.min(45, Math.max(0, slackAfter)) * 2;
+          cost += brClosed * 45;
+          cost += sharedClsClosed * 18;
+          cost += simSchoolClosed[d] * 12;
+          cost -= closedSlots * 14;
+          cost -= prefFreeSlots * 10;
+          if (d === 0 || d === D - 1) cost -= 2;
+
+          if (!best || cost < best.cost) {
+            best = { d, supplyLoss, slackAfter, brClosed, sharedClsClosed, cost };
+          }
+        }
+
+        if (best) {
+          curExtra.push(best.d);
+          allocatedExtraDays.set(it.teacherId, curExtra);
+          simSlack[best.d] -= best.supplyLoss;
+          simSchoolClosed[best.d]++;
+          simBranchClosed[br][best.d]++;
+          for (const cid of it.classIds) {
+            if (!simClassClosed[cid]) simClassClosed[cid] = new Array(D).fill(0);
+            simClassClosed[cid][best.d]++;
+          }
+        }
+      }
+    }
+
+    // 5. Her öğretmen satırı için önerilen gün sıralaması, açıklama ve kategori oluştur
+    let eligibleTeacherCount = 0;
+    let safeTeacherCount = 0;
+    let alreadyActiveCount = 0;
+    let fullTeacherCount = 0;
+    let totalIndividualMaxFreeDays = 0;
+    let totalSchoolSafeFreeDays = 0;
+
+    const rows = rawItems.map(it => {
+      const lockedDays = teacherLockedDaysMap.get(it.teacherId) || new Set();
+      const extraSafeDays = allocatedExtraDays.get(it.teacherId) || [];
+      const schoolSafeFree = it.load > 0
+        ? Math.min(it.teacherMaxFree, it.closedDays.length + extraSafeDays.length)
+        : 0;
+
+      // Tüm aday açık günleri uygunluk sırasına göre puanla (kullanıcı gün seçerken marjı görsün)
+      const av = (it.teacher && it.teacher.av) || {};
+      const dayOptions = [];
+      for (let d = 0; d < D; d++) {
+        const alreadyClosed = it.closedDays.includes(d);
+        const isLocked = lockedDays.has(d);
+        const remCap = it.openTotal - (alreadyClosed ? 0 : it.openPerDay[d]);
+        const capOk = alreadyClosed || (remCap >= it.load && !isLocked);
+        const isDuty = it.dutyDay === d;
+        let prefCnt = 0, partClosedCnt = 0;
+        for (let p = 0; p < P; p++) {
+          const v = av[d + '-' + p] || 0;
+          if (v === 1) partClosedCnt++;
+          else if (v === 2) prefCnt++;
+        }
+        const daySlack = baseSlack[d];
+        const score = (alreadyClosed ? -1000 : 0)
+          + (isDuty ? 500 : 0)
+          - daySlack * 2
+          - partClosedCnt * 12
+          - prefCnt * 8
+          + (schoolClosedByDay[d] || 0) * 10;
+        dayOptions.push({
+          d,
+          name: GUN[d] || `Gün ${d + 1}`,
+          alreadyClosed,
+          isLocked,
+          capOk,
+          isDuty,
+          daySlack,
+          score
+        });
+      }
+      const candidateOpenDays = dayOptions
+        .filter(x => !x.alreadyClosed && x.capOk)
+        .sort((a, b) => a.score - b.score);
+
+      const orderedRecDays = [];
+      const pushed = new Set();
+      for (const d0 of extraSafeDays) {
+        const found = dayOptions.find(x => x.d === d0);
+        if (found && !pushed.has(d0)) { orderedRecDays.push({ ...found, safe: true }); pushed.add(d0); }
+      }
+      for (const opt of candidateOpenDays) {
+        if (!pushed.has(opt.d)) { orderedRecDays.push({ ...opt, safe: false }); pushed.add(opt.d); }
+      }
+
+      const recommendedDays = orderedRecDays.slice(0, Math.max(0, it.teacherMaxFree - it.closedDays.length));
+      const hasExisting = it.closedDays.length > 0 || it.wantFreeDays > 0;
+      const defaultCount = it.teacherMaxFree > 0
+        ? Math.max(1, it.wantFreeDays > 0 ? Math.min(it.wantFreeDays, it.teacherMaxFree) : (schoolSafeFree > 0 ? schoolSafeFree : Math.min(1, it.teacherMaxFree)))
+        : 0;
+
+      let category = 'full';
+      let reason = '';
+      if (it.load <= 0) {
+        category = 'unassigned';
+        reason = 'Henüz atanmış ders yükü yok (önce ders görevlendirmesi yapın).';
+      } else if (!it.fitsCurrent) {
+        category = 'full';
+        fullTeacherCount++;
+        reason = `Mevcut kapalı saatlerle kapasite aşımı var (${it.load}/${it.openTotal} sa); boş gün verilemez.`;
+      } else if (it.teacherMaxFree <= 0) {
+        category = 'full';
+        fullTeacherCount++;
+        const chk = canTeacherHaveFreeDay(S, it.teacher, 1, fCtx);
+        reason = chk.reason || `Yük (${it.load} sa) ve sınıf/blok kuralları ${D} günün tamamında ders gerektiriyor (0 boş gün).`;
+      } else {
+        eligibleTeacherCount++;
+        totalIndividualMaxFreeDays += it.teacherMaxFree;
+        totalSchoolSafeFreeDays += Math.max(schoolSafeFree, Math.min(it.closedDays.length, it.teacherMaxFree));
+        if (hasExisting) {
+          alreadyActiveCount++;
+          category = 'active';
+          const parts = [];
+          if (it.closedDays.length) parts.push(`Kapalı: ${it.closedDays.map(d => GUN[d] || `Gün ${d + 1}`).join(', ')}`);
+          if (it.wantFreeDays > 0) parts.push(`Çözücü hedefi: ${it.wantFreeDays} boş gün`);
+          if (it.teacherMaxFree > Math.max(it.closedDays.length, it.wantFreeDays)) {
+            parts.push(`Kapasitesi ${it.teacherMaxFree} boş güne kadar uygun`);
+          }
+          reason = parts.join(' · ');
+        } else if (schoolSafeFree > 0) {
+          safeTeacherCount++;
+          category = 'safe';
+          const recNames = recommendedDays.slice(0, schoolSafeFree).map(x => x.name).join(', ');
+          reason = `${it.load} sa yük · ${it.classCount} şube · En az ${it.minWorkDays} çalışma günü yeterli → Okul dengeli ${schoolSafeFree} boş gün${it.teacherMaxFree > schoolSafeFree ? ` (bireysel tavan ${it.teacherMaxFree} gün)` : ''}${recNames ? ` · Önerilen: ${recNames}` : ''}.`;
+        } else {
+          category = 'solver_flex';
+          reason = `${it.load} sa yük bireysel olarak ${it.teacherMaxFree} boş güne sığıyor; ancak sınıf/okul günlük yoğunluğu nedeniyle sabit gün kapatmak yerine “Çözücü Seçsin (Esnek)” olarak aktarılması önerilir.`;
+        }
+      }
+
+      return {
+        ...it,
+        schoolSafeFree,
+        defaultCount,
+        recommendedDays,
+        dayOptions,
+        category,
+        eligible: it.load > 0 && it.teacherMaxFree > 0,
+        reason
+      };
+    });
+
+    const avgDailyTeacherLoad = activeTeacherCount > 0 ? Math.max(3, Math.round(totalTeacherLoad / (activeTeacherCount * Math.max(1, D - 1)))) : 4;
+    const dayStats = Array.from({ length: D }, (_, d) => ({
+      d,
+      name: GUN[d] || `Gün ${d + 1}`,
+      classDemand: classDemand[d],
+      teacherSupply: teacherSupply[d],
+      slack: baseSlack[d],
+      slackAfterSim: simSlack[d],
+      closedTeachers: schoolClosedByDay[d],
+      extraClosableTeachers: Math.max(0, Math.floor(Math.max(0, baseSlack[d]) / Math.max(1, avgDailyTeacherLoad)))
+    }));
+
+    return {
+      schoolSummary: {
+        daysPerWeek: D,
+        periodsPerDay: P,
+        maxPossibleFree,
+        classCount: classes.length,
+        totalClassAssignedHours,
+        totalClassOpenHours,
+        unassignedCardHours,
+        unassignedCardCount,
+        teacherCount: teachers.length,
+        activeTeacherCount,
+        totalTeacherLoad,
+        totalTeacherOpenHours,
+        schoolNetSlackHours: totalTeacherOpenHours - totalClassAssignedHours,
+        eligibleTeacherCount,
+        safeTeacherCount,
+        alreadyActiveCount,
+        fullTeacherCount,
+        totalIndividualMaxFreeDays,
+        totalSchoolSafeFreeDays
+      },
+      dayStats,
+      rows
+    };
+  }
+
+  /**
+   * 5. Ders Görevlendirmeleri > Boş Gün Hesaplama & Aktarma tablosundan seçilen öğretmenlerin
+   * boş gün hedeflerini veya sabit kapalı günlerini topluca ya da tekil olarak aktarır.
+   */
+  function transferSelectedFreeDays(S, selections, actionMode = 'respect_row') {
+    const GUN = (EP && EP.GUN) || ['Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi'];
+    const D = Math.max(1, +S.school.D || 5);
+    const P = Math.max(1, +S.school.P || 7);
+    const plan = calculateFreeDayPlan(S);
+    const rowMap = new Map(plan.rows.map(r => [r.teacherId, r]));
+    const placeKeysBefore = Object.keys(S.place || {});
+
+    let transferred = 0;
+    let solverTargetsCount = 0;
+    let closedDaysCount = 0;
+    let resetCount = 0;
+    const details = [];
+
+    for (const sel of (selections || [])) {
+      if (!sel || !sel.teacherId) continue;
+      const t = (S.teachers || []).find(x => x.id === sel.teacherId);
+      const row = rowMap.get(sel.teacherId);
+      if (!t || !row) continue;
+
+      const mode = actionMode === 'respect_row' ? (sel.mode || 'solver') : actionMode;
+      if (mode === 'reset') {
+        const prevWant = Number(t.wantFreeDays || 0);
+        t.wantFreeDays = 0;
+        let openedDays = 0;
+        if (sel.openClosedDays && t.av) {
+          for (const cd of row.closedDays) {
+            for (let p = 0; p < P; p++) delete t.av[cd + '-' + p];
+            openedDays++;
+          }
+        }
+        if (prevWant > 0 || openedDays > 0) {
+          resetCount++;
+          transferred++;
+          details.push({ teacherId: t.id, name: t.name, mode: 'reset', openedDays });
+        }
+        continue;
+      }
+
+      if (!row.eligible || row.teacherMaxFree <= 0) continue;
+      const targetCount = Math.max(1, Math.min(row.teacherMaxFree, Math.min(4, D - 1), Number(sel.count) || row.defaultCount || 1));
+
+      if (mode === 'solver') {
+        t.wantFreeDays = targetCount;
+        solverTargetsCount++;
+        transferred++;
+        details.push({ teacherId: t.id, name: t.name, mode: 'solver', wantFreeDays: targetCount });
+      } else if (mode === 'auto_close' || mode === 'close') {
+        const already = new Set(row.closedDays);
+        const closedNow = [];
+        // Seçili satırda özel bir gün ("day:3") belirtilmişse önce onu kapat
+        if (typeof sel.mode === 'string' && sel.mode.startsWith('day:')) {
+          const dPick = Number(sel.mode.slice(4));
+          if (Number.isInteger(dPick) && dPick >= 0 && dPick < D && !already.has(dPick)) {
+            const opt = row.dayOptions.find(x => x.d === dPick);
+            if (opt && opt.capOk && applyFreeDayClose(S, t, dPick)) {
+              already.add(dPick);
+              closedNow.push(dPick);
+            }
+          }
+        }
+        for (const rec of row.recommendedDays) {
+          if (already.size >= targetCount) break;
+          if (already.has(rec.d)) continue;
+          if (applyFreeDayClose(S, t, rec.d)) {
+            already.add(rec.d);
+            closedNow.push(rec.d);
+          }
+        }
+        // Eğer sabit kapatılabilen gün sayısı seçilen adetten azsa kalanını esnek çözücü hedefi olarak koru
+        t.wantFreeDays = already.size < targetCount ? targetCount : Math.max(Number(t.wantFreeDays || 0), 0);
+        reconcileTeacherFreeDayTarget(S, t);
+        if (closedNow.length > 0 || t.wantFreeDays > 0) {
+          closedDaysCount += closedNow.length;
+          if (t.wantFreeDays > 0) solverTargetsCount++;
+          transferred++;
+          details.push({
+            teacherId: t.id,
+            name: t.name,
+            mode: 'close',
+            closedDays: closedNow.map(d => GUN[d] || `Gün ${d + 1}`),
+            wantFreeDays: t.wantFreeDays
+          });
+        }
+      } else if (typeof mode === 'string' && mode.startsWith('day:')) {
+        const dPick = Number(mode.slice(4));
+        const closedNow = [];
+        if (Number.isInteger(dPick) && dPick >= 0 && dPick < D && !row.closedDays.includes(dPick)) {
+          if (applyFreeDayClose(S, t, dPick)) closedNow.push(dPick);
+        }
+        const totClosed = new Set([...row.closedDays, ...closedNow]).size;
+        t.wantFreeDays = targetCount > totClosed ? targetCount : Number(t.wantFreeDays || 0);
+        reconcileTeacherFreeDayTarget(S, t);
+        closedDaysCount += closedNow.length;
+        if (t.wantFreeDays > 0) solverTargetsCount++;
+        transferred++;
+        details.push({
+          teacherId: t.id,
+          name: t.name,
+          mode: 'day',
+          closedDays: closedNow.map(d => GUN[d] || `Gün ${d + 1}`),
+          wantFreeDays: t.wantFreeDays
+        });
+      }
+    }
+
+    if (solverTargetsCount > 0) {
+      S.ui = S.ui || {};
+      S.ui.autoFreeDays = true;
+    }
+    if (closedDaysCount > 0) evictClosedPlacements(S);
+    const evictedCount = closedDaysCount > 0
+      ? placeKeysBefore.filter(k => !S.place || !S.place[k]).length
+      : 0;
+
+    return {
+      transferred,
+      solverTargetsCount,
+      closedDaysCount,
+      resetCount,
+      evictedCount,
+      details
     };
   }
 
@@ -3574,6 +4264,8 @@
     const diffRule = (S.rules || []).find(r => r.type === 'diff' && isRuleHard(r)) || null;
     const tcDayHardRule = (S.rules || []).find(r => r.type === 'tc_day' && isRuleHard(r)) || null;
     const tcGapHardRule = (S.rules || []).find(r => r.type === 'tc_gap' && isRuleHard(r)) || null;
+    const tcMaxHardRule = (S.rules || []).find(r => r.type === 'tc_max_h' && isRuleHard(r)) || null;
+    const tcMaxHardLimit = tcMaxHardRule ? Math.max(1, Math.floor(Number(tcMaxHardRule.max || 2))) : 0;
     const lunchAfter = Number(S.school.lunchAfter || 0);
     const SK = Object.keys(S.subjects || {});
 
@@ -4378,6 +5070,14 @@
             if (nx && nx.id !== exclBid && nx.card && nx.card.classId === clsObj.id) return false;
           }
         }
+        if (!opts.ignoreTcMax && tcMaxHardLimit > 0) {
+          let curClsDayH = (opts.extraTeacherClassDayLoad && opts.extraTeacherClassDayLoad[d]) || 0;
+          for (let q = 0; q < P; q++) {
+            const cell = tg[d + '-' + q];
+            if (cell && cell.id !== exclBid && cell.card && cell.card.classId === clsObj.id) curClsDayH++;
+          }
+          if (curClsDayH + len > tcMaxHardLimit) return false;
+        }
       }
       return true;
     };
@@ -4587,6 +5287,7 @@
                     usedDays: uDays,
                     totalPieces: nextParts.length,
                     extraTeacherDayLoad: extraLoad,
+                    extraTeacherClassDayLoad: extraLoad,
                     extraTeacherSlots: extraSlots
                   })) {
                     found = { d, p, len: plen };
@@ -5014,7 +5715,7 @@
     schoolWeeklyMax, syncTeachersWithSchoolLimits, addMissingMandatoryForClasses, autoFillElectives, autoFillAndAssignElectives, collectClassGaps,
     schoolTypeKey, schoolTypeLabel, hasWorkspaceData, createCleanSchoolState, summarizeWorkspace,
     buildFreeDayContext, teacherClosedDays, teacherMinDistinctDays, canTeacherHaveFreeDay, teacherMaxFreeDays, reconcileTeacherFreeDayTarget, pickBestFreeDayForTeacher, applyFreeDayClose, assignFreeDaysToOpenTeachers,
-    recommendFreeDaysForSchedule, applyRecommendedFreeDays,
+    recommendFreeDaysForSchedule, applyRecommendedFreeDays, calculateFreeDayPlan, transferSelectedFreeDays,
     analyzeUnplacedSuggestions, analyzeRuleCompliance
   });
 })(typeof window !== 'undefined' ? window : globalThis);

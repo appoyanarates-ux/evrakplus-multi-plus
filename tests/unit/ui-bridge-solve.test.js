@@ -1552,3 +1552,159 @@ test('Dağıtımdan sonra Öğretmenler (veya Sınıflar/Derslikler) menüsünde
   assert.equal(ev4.length, 1);
   assert.equal(EP.occ(S).un.length, 4);
 });
+
+test('Bir öğretmen bir sınıfa günde en fazla X saat (tc_max_h) kuralı: X değeri ayarlanabilir, v3 dönüşümü, CORE doğrulaması ve Detaylı Kural Uyum Raporu', () => {
+  const EP = loadUiNamespace();
+  const S = EP.blank();
+  S.school.D = 5; S.school.P = 7;
+
+  // 1) Varsayılan kural kontrolü ve X değerinin değiştirilmesi
+  const rMax = S.rules.find(r => r.type === 'tc_max_h');
+  assert.ok(rMax && rMax.on && rMax.level === 'HIGH' && rMax.max === 2, 'blank() içinde tc_max_h varsayılan X=2 ve HIGH olarak gelmeli');
+
+  rMax.max = 3;
+  rMax.level = 'HARD';
+  const v3 = EP.stateToV3Project(S);
+  const cV3 = v3.constraints.find(c => c.type === 'teacher_class_daily_max_hours');
+  assert.ok(cV3 && cV3.level === 'HARD' && cV3.params.maxHours === 3, 'stateToV3Project maxHours=3 taşımalı');
+
+  // Saf v3 JSON üzerinden geri dönüşüm (uiFullState olmadan)
+  const v3Bare = JSON.parse(JSON.stringify(v3));
+  delete v3Bare.meta;
+  const round = EP.v3ToState(v3Bare);
+  const rRound = round.rules.find(r => r.type === 'tc_max_h');
+  assert.ok(rRound && rRound.level === 'HARD' && rRound.max === 3, 'v3ToState maxHours=3 değerini eksiksiz geri yüklemeli');
+
+  // 2) EP.CORE ve teacherMinDistinctDays kontrolü (X = 2, HARD)
+  rMax.max = 2;
+  rMax.level = 'HARD';
+  S.teachers = [{ id: 't1', name: 'Zeynep Öğr', branch: 'Matematik', dmax: 7, wmax: 35, av: {} }];
+  S.classes = [{ id: 'c1', name: '8/A', grade: 8, closed: [] }];
+  S.subjects = {
+    MAT: ['Matematik', 'MAT', 'Matematik'],
+    SECM: ['Matematik Uygulamaları', 'MUY', 'Matematik'],
+    REH: ['Rehberlik', 'REH', 'Rehberlik']
+  };
+  // Toplam 2 + 2 + 1 = 5 saat -> X=2 HARD ile en az ceil(5/2) = 3 ayrı gün gerekir!
+  S.cards = [
+    { id: 'k1', classId: 'c1', subj: 'MAT', hours: 2, pattern: '2', teacherId: 't1', kind: 'zorunlu' },
+    { id: 'k2', classId: 'c1', subj: 'SECM', hours: 2, pattern: '2', teacherId: 't1', kind: 'secmeli' },
+    { id: 'k3', classId: 'c1', subj: 'REH', hours: 1, pattern: '1', teacherId: 't1', kind: 'zorunlu' }
+  ];
+  assert.equal(EP.teacherMinDistinctDays(S, S.teachers[0]), 3, '5 saat / günde en fazla 2 saat => en az 3 gün gerekli');
+
+  // Aynı güne 2 + 1 = 3 saat konduğunda HARD modda placedCore bunu bad olarak yakalamalı
+  S.place = {
+    'k1:0': { d: 0, p: 0, lock: false },
+    'k3:0': { d: 0, p: 3, lock: false },
+    'k2:0': { d: 1, p: 0, lock: false }
+  };
+  assert.equal(EP.placedCore(S).bad.length, 1, 'X=2 HARD iken aynı günde 2+1=3 saat placedCore tarafından reddedilmeli');
+
+  // X = 3 yapıldığında aynı günde 2 + 1 = 3 saat geçerli olmalı
+  rMax.max = 3;
+  assert.equal(EP.placedCore(S).bad.length, 0, 'X=3 HARD iken aynı günde 2+1=3 saat geçerli olmalı');
+
+  // 3) Detaylı Kural Uyum Raporu (EP.analyzeRuleCompliance + ruleComplianceCardHtml + PDF Kalite Raporu)
+  rMax.max = 2;
+  rMax.level = 'HIGH'; // Esnek modda 3 saatlik gün raporda "esnetildi" olarak görünmeli
+  const R1 = EP.analyzeRuleCompliance(S);
+  const row1 = R1.rules.find(r => r.key === 'tc_max_h');
+  assert.ok(row1, 'analyzeRuleCompliance tc_max_h satırı içermeli');
+  assert.ok(row1.title.includes('En Fazla 2 Saat'), `Başlık X değerini göstermeli: ${row1.title}`);
+  assert.equal(row1.checked, 1);
+  assert.equal(row1.satisfied, 0);
+  assert.equal(row1.forced, 0);
+  assert.equal(row1.status, 'warn');
+  assert.ok(row1.items[0].text.includes('Zeynep Öğr → 8/A') && row1.items[0].text.includes('3 saat') && row1.items[0].text.includes('en fazla 2 saat'));
+
+  // Eğer öğretmenin 3 günü kapalıysa (yalnızca 2 ortak açık gün -> 2*2=4 < 5 saat), 1 saatlik aşım "mecburi" sayılmalı!
+  for (const d of [2, 3, 4]) for (let p = 0; p < 7; p++) S.teachers[0].av[`${d}-${p}`] = 1;
+  const RForced = EP.analyzeRuleCompliance(S);
+  const rowForced = RForced.rules.find(r => r.key === 'tc_max_h');
+  assert.equal(rowForced.forced, 1, 'Kapalı günler nedeniyle kaçınılmaz aşım mecburi sayılmalı');
+  assert.equal(rowForced.status, 'ok');
+
+  // Açık günleri geri açıp k3:0'ı ayrı güne taşıdığımızda (günlük [2, 2, 1] <= 2) %100 tam uyum olmalı
+  S.teachers[0].av = {};
+  S.place['k3:0'] = { d: 2, p: 1, lock: false };
+  const ROk = EP.analyzeRuleCompliance(S);
+  const rowOk = ROk.rules.find(r => r.key === 'tc_max_h');
+  assert.equal(rowOk.satisfied, 1);
+  assert.equal(rowOk.pct, 100);
+  assert.equal(rowOk.status, 'ok');
+
+  // UI HTML kartında ve PDF raporunda görünürlük doğrulaması
+  const ops = EP.createUiOps({ $: () => null, esc: s => String(s), uid: () => 'x', GUN: ['Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma'], GK: [], get S() { return S; }, H: a => a });
+  const fullHtml = ops.ruleComplianceCardHtml(true);
+  assert.ok(fullHtml.includes('Bir Öğretmenin Bir Sınıfta Günlük Azami Ders Saati (En Fazla 2 Saat)'));
+  const pdfHtml = EP.docsFor(S, 'kq', '', { watermark: false });
+  assert.ok(pdfHtml.includes('Bir Öğretmenin Bir Sınıfta Günlük Azami Ders Saati (En Fazla 2 Saat)'));
+});
+
+test('5. Ders Görevlendirmeleri: calculateFreeDayPlan ve transferSelectedFreeDays okul, sınıf ve öğretmen yüklerine göre boş gün hesaplar, seçer ve aktarır', () => {
+  const EP = loadUiNamespace();
+  const S = EP.blank();
+  S.school.D = 5;
+  S.school.P = 7;
+  S.classes = [
+    { id: 'c5a', name: '5/A', grade: 5, closed: [] },
+    { id: 'c6a', name: '6/A', grade: 6, closed: [] }
+  ];
+  S.teachers = [
+    { id: 't_light', name: 'Az Yüklü Öğr', branch: 'Görsel Sanatlar', dmax: 7, wmax: 30, av: {} },
+    { id: 't_med', name: 'Orta Yüklü Öğr', branch: 'Fen Bilimleri', dmax: 7, wmax: 30, av: {} },
+    { id: 't_full', name: 'Tam Dolu Öğr', branch: 'Matematik', dmax: 7, wmax: 35, av: {} }
+  ];
+  S.subjects = {
+    GOR: ['Görsel Sanatlar', 'GÖR', 'Görsel Sanatlar'],
+    FEN: ['Fen Bilimleri', 'FEN', 'Fen Bilimleri'],
+    MAT: ['Matematik', 'MAT', 'Matematik']
+  };
+  S.cards = [
+    // Az yüklü öğretmen: 2 şubede toplam 4 saat (1+1 değil, iki ayrı şubede 2+2 -> en az 1 gün bile yeter, maks 4 boş gün!)
+    { id: 'k1', classId: 'c5a', subj: 'GOR', hours: 2, pattern: '2', teacherId: 't_light', kind: 'zorunlu' },
+    { id: 'k2', classId: 'c6a', subj: 'GOR', hours: 2, pattern: '2', teacherId: 't_light', kind: 'zorunlu' },
+    // Orta yüklü öğretmen: 2 şubede 2+2 = 4'er saatten toplam 8 saat (Farklı gün HARD nedeniyle her şubede en az 2 ayrı gün -> minWorkDays >= 2, maks <= 3 boş gün)
+    { id: 'k3', classId: 'c5a', subj: 'FEN', hours: 4, pattern: '2+2', teacherId: 't_med', kind: 'zorunlu' },
+    { id: 'k4', classId: 'c6a', subj: 'FEN', hours: 4, pattern: '2+2', teacherId: 't_med', kind: 'zorunlu' },
+    // Tam dolu öğretmen: 5 ayrı güne yayılan 2+2+2+2+1 (5 blok, Farklı gün HARD -> 5 gün gerekli -> 0 boş gün!)
+    { id: 'k5', classId: 'c5a', subj: 'MAT', hours: 9, pattern: '2+2+2+2+1', teacherId: 't_full', kind: 'zorunlu' }
+  ];
+
+  const plan = EP.calculateFreeDayPlan(S);
+  assert.equal(plan.schoolSummary.classCount, 2);
+  assert.equal(plan.schoolSummary.totalClassAssignedHours, 21);
+  assert.equal(plan.schoolSummary.teacherCount, 3);
+  assert.equal(plan.schoolSummary.eligibleTeacherCount, 2, 't_light ve t_med boş gün alabilmeli, t_full 0 olmalı');
+
+  const rLight = plan.rows.find(r => r.teacherId === 't_light');
+  const rMed = plan.rows.find(r => r.teacherId === 't_med');
+  const rFull = plan.rows.find(r => r.teacherId === 't_full');
+
+  assert.equal(rLight.classCount, 2);
+  assert.equal(rLight.teacherMaxFree, 4, '4 saat (2+2 ayrı sınıflarda) dmax=7 ile 1 güne sığar -> en fazla 4 boş gün');
+  assert.ok(rMed.teacherMaxFree <= 3 && rMed.teacherMaxFree >= 2, `2+2 blok kuralıyla en az 2 gün çalışmalı -> tavan 3 boş gün (bulunan=${rMed.teacherMaxFree})`);
+  assert.equal(rFull.teacherMaxFree, 0, '5 ayrı blok + Farklı gün HARD ile 0 boş gün olmalı');
+  assert.equal(rFull.eligible, false);
+
+  // 1) Esnek çözücü hedefi olarak seçmeli aktarma (t_light -> 2 boş gün, t_med -> 1 boş gün)
+  const trSolver = EP.transferSelectedFreeDays(S, [
+    { teacherId: 't_light', count: 2, mode: 'solver' },
+    { teacherId: 't_med', count: 1, mode: 'solver' }
+  ], 'solver');
+  assert.equal(trSolver.solverTargetsCount, 2);
+  assert.equal(S.teachers.find(t => t.id === 't_light').wantFreeDays, 2);
+  assert.equal(S.teachers.find(t => t.id === 't_med').wantFreeDays, 1);
+  assert.equal(S.ui.autoFreeDays, true);
+
+  // 2) Sabit gün kapatarak müsaitliğe aktarma + kapatılan gündeki yerleşik dersin boşa düşmesi
+  S.place = { 'k1:0': { d: 4, p: 0, lock: false } }; // Cuma 1. saate ders koy
+  const trClose = EP.transferSelectedFreeDays(S, [
+    { teacherId: 't_light', count: 1, mode: 'day:4' }
+  ], 'respect_row');
+  assert.equal(trClose.closedDaysCount, 1);
+  assert.equal(S.teachers.find(t => t.id === 't_light').av['4-0'], 1, 'Cuma günü müsaitlikte kapatılmalı');
+  assert.equal(trClose.evictedCount, 1, 'Kapatılan Cuma günündeki ders otomatik olarak boşa alınmalı');
+  assert.equal(S.place['k1:0'], undefined);
+});

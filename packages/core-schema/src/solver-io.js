@@ -13,9 +13,13 @@ export function expandAssignments(project) {
     const parts = parseBlockPattern(a.pattern, a.hours);
     const subj = (project.subjects || {})[a.subjectKey] || {};
 
+    const plMap = (project.placements && Object.keys(project.placements).length > 0)
+      ? project.placements
+      : (project.schedule?.placements || project.placements || {});
+
     parts.forEach((len, idx) => {
       const blockId = `${a.id}:${idx}`;
-      const existing = (project.placements || {})[blockId];
+      const existing = plMap[blockId];
       blocks.push({
         blockId,
         assignmentId: a.id,

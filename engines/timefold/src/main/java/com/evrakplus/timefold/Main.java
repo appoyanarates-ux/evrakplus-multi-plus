@@ -88,6 +88,9 @@ public class Main {
         int tcDiffSoftWeight = 0;
         boolean tcGapHard = false;
         int tcGapSoftWeight = 0;
+        boolean tcMaxHard = false;
+        int tcMaxHours = 0;
+        int tcMaxSoftWeight = 0;
         boolean heavyHard = false;
         int heavySoftWeight = 0;
         int heavyLateStart = Math.max(1, P - 2);
@@ -136,6 +139,15 @@ public class Main {
             } else if ("teacher_class_no_adjacent".equals(type)) {
                 if ("HARD".equals(level)) tcGapHard = true;
                 else tcGapSoftWeight = Math.max(tcGapSoftWeight, softWeight(level, 65, 30, 12));
+            } else if ("teacher_class_daily_max_hours".equals(type)) {
+                int mh = Math.max(1, c.path("params").path("maxHours").asInt(2));
+                if ("HARD".equals(level)) {
+                    tcMaxHard = true;
+                    tcMaxHours = tcMaxHours > 0 ? Math.min(tcMaxHours, mh) : mh;
+                } else {
+                    if (!tcMaxHard) tcMaxHours = tcMaxHours > 0 ? Math.min(tcMaxHours, mh) : mh;
+                    tcMaxSoftWeight = Math.max(tcMaxSoftWeight, softWeight(level, 32, 15, 6));
+                }
             } else if ("heavy_subjects_morning".equals(type) && P >= 5) {
                 for (JsonNode sk : c.path("params").path("subjectKeys")) heavySubjects.add(sk.asText());
                 int ls = c.path("params").path("lateStartPeriod").asInt(P - 2);
@@ -147,15 +159,21 @@ public class Main {
         if (diffDaysHard) diffDaysSoftWeight = 0;
         if (tcDiffHard) tcDiffSoftWeight = 0;
         if (tcGapHard) tcGapSoftWeight = 0;
+        if (tcMaxHard) tcMaxSoftWeight = 0;
 
         Map<String, Integer> tcBlockTotals = new HashMap<>();
+        Map<String, Integer> tcHourTotals = new HashMap<>();
         Map<String, Integer> classHeavyHours = new HashMap<>();
         for (JsonNode bNode : root.path("blocks")) {
             String tid = bNode.path("teacherId").isNull() ? "" : bNode.path("teacherId").asText("");
             String cid = bNode.get("classId").asText();
-            if (!tid.isEmpty()) tcBlockTotals.merge(tid + "|" + cid, 1, Integer::sum);
+            int blen = bNode.path("length").asInt(1);
+            if (!tid.isEmpty()) {
+                tcBlockTotals.merge(tid + "|" + cid, 1, Integer::sum);
+                tcHourTotals.merge(tid + "|" + cid, blen, Integer::sum);
+            }
             String sk = bNode.get("subjectKey").asText();
-            if (heavySubjects.contains(sk)) classHeavyHours.merge(cid, bNode.path("length").asInt(1), Integer::sum);
+            if (heavySubjects.contains(sk)) classHeavyHours.merge(cid, blen, Integer::sum);
         }
         Set<String> classHeavyFitHard = new HashSet<>();
         if (heavyHard && !heavySubjects.isEmpty()) {
@@ -207,6 +225,10 @@ public class Main {
             lb.setTcHardCap(Math.max(1, (tcTot + D - 1) / D));
             lb.setTcGapHard(tcGapHard && tcTot >= 2);
             lb.setTcGapSoftWeight(tcTot >= 2 ? tcGapSoftWeight : 0);
+            int tcHrs = lb.getTeacherId() != null ? tcHourTotals.getOrDefault(lb.getTeacherId() + "|" + lb.getClassId(), 0) : 0;
+            lb.setTcMaxHard(tcMaxHard && tcMaxHours > 0 && tcHrs > tcMaxHours);
+            lb.setTcMaxHours(tcMaxHours);
+            lb.setTcMaxSoftWeight(!tcMaxHard && tcMaxHours > 0 && tcHrs > tcMaxHours ? tcMaxSoftWeight : 0);
             boolean isHeavy = heavySubjects.contains(lb.getSubjectKey());
             lb.setHeavySubject(isHeavy);
             lb.setHeavySoftWeight(isHeavy ? heavySoftWeight : 0);

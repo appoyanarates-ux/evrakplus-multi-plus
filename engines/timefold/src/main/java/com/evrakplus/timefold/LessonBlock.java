@@ -37,6 +37,9 @@ public class LessonBlock {
     private int tcHardCap = 1;
     private boolean tcGapHard;
     private int tcGapSoftWeight;
+    private boolean tcMaxHard;
+    private int tcMaxHours;
+    private int tcMaxSoftWeight;
     private int teacherDmax;
     private int teacherCmax;
     private int teacherWantFreeDays;
@@ -127,6 +130,15 @@ public class LessonBlock {
 
     public int getTcGapSoftWeight() { return tcGapSoftWeight; }
     public void setTcGapSoftWeight(int tcGapSoftWeight) { this.tcGapSoftWeight = tcGapSoftWeight; }
+
+    public boolean isTcMaxHard() { return tcMaxHard; }
+    public void setTcMaxHard(boolean tcMaxHard) { this.tcMaxHard = tcMaxHard; }
+
+    public int getTcMaxHours() { return tcMaxHours; }
+    public void setTcMaxHours(int tcMaxHours) { this.tcMaxHours = tcMaxHours; }
+
+    public int getTcMaxSoftWeight() { return tcMaxSoftWeight; }
+    public void setTcMaxSoftWeight(int tcMaxSoftWeight) { this.tcMaxSoftWeight = tcMaxSoftWeight; }
 
     public int getTeacherDmax() { return teacherDmax; }
     public void setTeacherDmax(int teacherDmax) { this.teacherDmax = teacherDmax; }

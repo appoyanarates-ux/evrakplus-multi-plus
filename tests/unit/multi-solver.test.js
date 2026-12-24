@@ -172,3 +172,82 @@ test('MultiSolverEngine: 6 motorun tamamı (OR-Tools, Timefold, Choco, MiniZinc,
   }
 });
 
+test('MultiSolverEngine: 6 motorun tamamı HARD teacher_class_daily_max_hours (günde en fazla X saat) kuralını zorunlu olarak sağlamalı', async () => {
+  const engine = new MultiSolverEngine();
+  for (const cap of engine.listEngines()) {
+    assert.ok(cap.supportedConstraints.includes('teacher_class_daily_max_hours'), `${cap.id} teacher_class_daily_max_hours kısıtını ilan etmeli`);
+  }
+
+  const { createBlankProject, createConstraint, ConstraintLevel } = await import('../../packages/core-schema/src/index.js');
+  // 3 gün x 5 saat, aynı öğretmenin 7/A sınıfında 3 farklı dersi var: MAT (2), SEÇ1 (2), REH (1) -> toplam 5 saat.
+  // tc_diff KAPALI olsa bile teacher_class_daily_max_hours (X = 2, HARD) nedeniyle 3 güne en fazla [2, 2, 1] şeklinde dağılmak zorunda!
+  const p = createBlankProject({ school: { name: 'Günlük Azami X Saat Lisesi', daysPerWeek: 3, periodsPerDay: 5 } });
+  p.teachers.push(
+    { id: 't1', revision: 1, updatedAt: '', deletedAt: null, name: 'Ali Öğr', branch: 'Matematik', dmax: 5, wmax: 15, av: {} }
+  );
+  p.classes.push({ id: 'c1', revision: 1, updatedAt: '', deletedAt: null, name: '7/A', grade: 7, dmax: 5, closed: [] });
+  p.subjects = {
+    MAT: { key: 'MAT', name: 'Matematik', short: 'MAT', branch: 'Matematik' },
+    ZKA: { key: 'ZKA', name: 'Zeka Oyunları', short: 'ZKA', branch: 'Matematik' },
+    REH: { key: 'REH', name: 'Rehberlik', short: 'REH', branch: 'Rehberlik' }
+  };
+  p.assignments.push(
+    { id: 'a1', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'MAT', hours: 2, pattern: '2', teacherId: 't1', kind: 'zorunlu' },
+    { id: 'a2', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'ZKA', hours: 2, pattern: '1+1', teacherId: 't1', kind: 'secmeli' },
+    { id: 'a3', revision: 1, updatedAt: '', deletedAt: null, classId: 'c1', subjectKey: 'REH', hours: 1, pattern: '1', teacherId: 't1', kind: 'zorunlu' }
+  );
+  p.constraints = [
+    createConstraint({ id: 'c_tcm', type: 'teacher_class_daily_max_hours', level: ConstraintLevel.HARD, enabled: true, params: { maxHours: 2 } })
+  ];
+
+  for (const eid of ['ortools', 'timefold', 'choco', 'minizinc', 'scip', 'highs']) {
+    const r = await engine.solve(p, { mode: SolverMode.SINGLE, engine: eid, timeLimitSeconds: 8 });
+    assert.equal(r.bestResult?.evaluation?.validation?.isValid, true, `${eid} motoru X=2 HARD günlük azami ders saati kuralıyla geçerli çözüm üretmeliydi (durum=${r.status})`);
+    const byDay = [0, 0, 0];
+    for (const [bid, pl] of Object.entries(r.bestResult.placements)) {
+      const len = bid === 'a1:0' ? 2 : 1;
+      byDay[pl.day] += len;
+    }
+    assert.ok(byDay.every(h => h <= 2), `${eid} motoru hiçbir günde 2 saati aşmamalıydı: ${JSON.stringify(byDay)}`);
+  }
+});
+
+test('MultiSolverEngine: Öğle arası (lunch) ve Ana dersler sabah (heavy_morning) kapalıyken tam dolu 35/35 okul hızla dağılmalı ve IMPROVE kaliteyi asla düşürmemeli', async () => {
+  const engine = new MultiSolverEngine();
+  const proj = generateRealisticSchool('very_small', { withClosedDays: false });
+  // Öğle arası blok korumasını ve Ana dersleri sabah önceliklendirmeyi tamamen kapat
+  proj.constraints = proj.constraints.filter(c => c.type !== 'block_no_across_lunch' && c.type !== 'heavy_subjects_morning');
+
+  const t0 = Date.now();
+  const solved = await engine.solve(proj, {
+    mode: SolverMode.ULTIMATE,
+    timeLimitSeconds: 20,
+    stopWhenComplete: true,
+    autoStopGraceSeconds: 0.4
+  });
+  const solveMs = Date.now() - t0;
+
+  assert.equal(solved.bestResult?.evaluation?.validation?.isValid, true, 'Esnek kurallar kapalıyken program %100 eksiksiz dağılmalı');
+  assert.ok(solveMs < 12000, `Esnek kurallar kapalıyken hızlı çözülmeliydi, süren: ${solveMs}ms`);
+
+  // Şimdi bulunan tam çözümü başlangıç olarak verip autoFreeDayForOpenTeachers=false ile IMPROVE çalıştır: kalite puanı ASLA düşmemeli!
+  proj.placements = solved.bestResult.placements;
+  const imp = await engine.solve(proj, {
+    mode: SolverMode.IMPROVE,
+    improveMode: true,
+    autoImproveStop: true,
+    autoFreeDayForOpenTeachers: false,
+    timeLimitSeconds: 10
+  });
+
+  assert.ok(imp.baselineQualityScore != null && imp.baselineQualityScore > 0, 'Başlangıç kalite puanı hesaplanmalı');
+  assert.equal(imp.bestResult?.evaluation?.validation?.isValid, true);
+  assert.ok(
+    imp.bestResult.evaluation.qualityScore >= imp.baselineQualityScore,
+    `İyileştir modu kalite puanını asla düşürmemeli (${imp.baselineQualityScore} -> ${imp.bestResult.evaluation.qualityScore})`
+  );
+  if (imp.improved) {
+    assert.ok(imp.bestResult.evaluation.qualityScore >= imp.baselineQualityScore);
+  }
+});
+

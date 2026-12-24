@@ -208,6 +208,31 @@ export function migrateProject(raw) {
         params: { subjectA: r.a, subjectB: r.b },
         description: 'İki ders aynı sınıfta aynı güne düşmesin'
       }));
+    } else if (r.type === 'tc_day') {
+      base.constraints.push(createConstraint({
+        id: r.id,
+        type: 'teacher_class_diff_days',
+        level: r.level || ConstraintLevel.HIGH,
+        enabled: Boolean(r.on),
+        description: 'Aynı sınıfa günde tek giriş'
+      }));
+    } else if (r.type === 'tc_gap') {
+      base.constraints.push(createConstraint({
+        id: r.id,
+        type: 'teacher_class_no_adjacent',
+        level: r.level || ConstraintLevel.HIGH,
+        enabled: Boolean(r.on),
+        description: 'Aynı sınıfta iki ayrı ders art arda gelmesin'
+      }));
+    } else if (r.type === 'tc_max_h') {
+      base.constraints.push(createConstraint({
+        id: r.id,
+        type: 'teacher_class_daily_max_hours',
+        level: r.level || ConstraintLevel.HIGH,
+        enabled: Boolean(r.on),
+        params: { maxHours: Math.max(1, Math.floor(Number(r.max || 2))) },
+        description: 'Bir öğretmenin bir sınıfta günlük azami ders saati'
+      }));
     } else if (r.type === 'tclass') {
       base.constraints.push(createConstraint({
         id: r.id,

@@ -54,6 +54,7 @@ export class ChocoAdapter extends BaseSolverAdapter {
         'teacher_class_limit',
         'teacher_class_diff_days',
         'teacher_class_no_adjacent',
+        'teacher_class_daily_max_hours',
         'heavy_subjects_morning',
         'parallel_group_sync',
         'teacher_building_transition'

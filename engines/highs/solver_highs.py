@@ -40,6 +40,9 @@ def solve_instance(data):
     tc_diff_soft_w = 0.0
     tc_gap_hard = False
     tc_gap_soft_w = 0.0
+    tc_max_hard = 0
+    tc_max_lim = 0
+    tc_max_soft_w = 0.0
     heavy_set = set()
     heavy_hard = False
     heavy_soft_w = 0.0
@@ -65,6 +68,13 @@ def solve_instance(data):
                 tc_gap_hard = True
             else:
                 tc_gap_soft_w = max(tc_gap_soft_w, 60.0 if lvl == "HIGH" else 30.0 if lvl == "NORMAL" else 12.0)
+        elif c["type"] == "teacher_class_daily_max_hours":
+            mh = max(1, int(c.get("params", {}).get("maxHours") or 2))
+            if lvl == "HARD":
+                tc_max_hard = mh if tc_max_hard == 0 else min(tc_max_hard, mh)
+            else:
+                tc_max_lim = mh if tc_max_lim == 0 else min(tc_max_lim, mh)
+                tc_max_soft_w = max(tc_max_soft_w, 40.0 if lvl == "HIGH" else 20.0 if lvl == "NORMAL" else 8.0)
         elif c["type"] == "heavy_subjects_morning" and P >= 5:
             for sk in c.get("params", {}).get("subjectKeys", []):
                 heavy_set.add(str(sk))
@@ -174,6 +184,13 @@ def solve_instance(data):
                         "placements": {}
                     }
 
+        if tc_max_hard > 0 and t_ids and length > tc_max_hard:
+            return {
+                "status": "INFEASIBLE",
+                "rawStatus": "BLOCK_EXCEEDS_TC_MAX_HOURS",
+                "elapsedMs": int((time.time() - t0) * 1000),
+                "placements": {}
+            }
         b_vars = {}
         for d in range(D):
             for p in range(P - length + 1):
@@ -310,13 +327,31 @@ def solve_instance(data):
                     add_row(-kHighsInf, 0.0, [(c, 1.0) for c in vb] + [(hb, -float(len(vb)))])
                     add_row(-kHighsInf, 1.0, [(ha, 1.0), (hb, 1.0)])
 
-    # 7b. Ayni ogretmen - ayni sinif gun ici tekrar azaltma ve art arda gelmeme
-    if tc_diff_hard or tc_diff_soft_w > 0 or tc_gap_hard or tc_gap_soft_w > 0:
+    # 7b. Ayni ogretmen - ayni sinif gun ici tekrar azaltma, art arda gelmeme ve gunluk azami ders saati
+    if tc_max_hard > 0:
+        tc_max_soft_w = 0.0
+    if tc_diff_hard or tc_diff_soft_w > 0 or tc_gap_hard or tc_gap_soft_w > 0 or tc_max_hard > 0 or (tc_max_soft_w > 0 and tc_max_lim > 0):
         tc_blocks = defaultdict(list)
         for bi, b in enumerate(blocks):
             for tid in [t for t in ([b.get("teacherId")] + list(b.get("coTeacherIds", []))) if t]:
                 tc_blocks[(tid, b["classId"])].append(bi)
         for (_tid, _cid), bi_list in tc_blocks.items():
+            tot_pair_hrs = sum(int(blocks[bi]["length"]) for bi in bi_list)
+            eff_lim = tc_max_hard if tc_max_hard > 0 else tc_max_lim
+            if (tc_max_hard > 0 or (tc_max_soft_w > 0 and tc_max_lim > 0)) and eff_lim > 0 and tot_pair_hrs > eff_lim:
+                for d in range(D):
+                    dterms = [
+                        (col, float(blocks[bi]["length"]))
+                        for bi in bi_list
+                        for (dd, _pp, _rr), col in x_vars[bi].items()
+                        if dd == d
+                    ]
+                    if dterms:
+                        if tc_max_hard > 0:
+                            add_row(-kHighsInf, float(tc_max_hard), dterms)
+                        else:
+                            ex_h_col = add_cont(0.0, float(tot_pair_hrs - tc_max_lim), cost=tc_max_soft_w)
+                            add_row(-kHighsInf, float(tc_max_lim), dterms + [(ex_h_col, -1.0)])
             if len(bi_list) < 2:
                 continue
             if tc_diff_hard or tc_diff_soft_w > 0:

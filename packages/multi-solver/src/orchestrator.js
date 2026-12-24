@@ -362,47 +362,67 @@ export class MultiSolverEngine {
         ? racers.filter(id => id === 'ortools' || id === 'choco' || id === 'highs')
         : racers;
       const concurrency = this.computeSafeConcurrency(options.maxConcurrency || 3);
-      const queue = [...(activeRacers.length ? activeRacers : ['ortools'])];
       let autoStopped = false;
-      const wave1Share = hasTimefold && !stopWhenComplete ? Math.max(4, totalBudgetSec * 0.74) : totalBudgetSec;
-      const perRacerSec = stopWhenComplete
-        ? totalBudgetSec
-        : Math.max(4, Math.min(wave1Share, (wave1Share * concurrency) / Math.max(1, queue.length)));
+      let provenInfeasible = false;
+      const wave1Share = hasTimefold && !stopWhenComplete ? Math.max(4, totalBudgetSec * 0.78) : totalBudgetSec;
 
-      const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
-        while (queue.length > 0 && !this.cancelled && !autoStopped && remainingSec() >= 2) {
-          const eid = queue.shift();
-          const adapter = this.adapters.get(eid);
-          let runInput = solverInput;
-          if (eid !== 'ortools' && this.bestValid?.evaluation?.validation?.isValid && adapter?.getCapabilities().supportsHints) {
-            runInput = {
-              ...solverInput,
-              blocks: solverInput.blocks.map(b => ({
-                ...b,
-                hintPlacement: this.bestValid.placements[b.blockId] || b.hintPlacement
-              })),
-              options: { ...(solverInput.options || {}), useHints: true }
-            };
-          }
-          const budget = eid === 'ortools' && !stopWhenComplete
-            ? Math.min(remainingSec(), Math.max(perRacerSec, totalBudgetSec * 0.5))
-            : Math.min(remainingSec(), perRacerSec);
-          const r = await this._runEngine(eid, runInput, budget, callbacks);
-          if (r) allResults.push(r);
-          if (stopWhenComplete && r?.evaluation?.validation?.isValid) {
-            autoStopped = true;
-            for (const runningAd of [...this.runningAdapters]) {
-              runningAd.cancel().catch(() => {});
-            }
-            break;
-          }
+      // Faz 1A: Ana çok çekirdekli OR-Tools CP-SAT motoruna diğer JVM/MIP süreçleriyle CPU çekişmesi olmadan tam öncelik ver
+      if (activeRacers.includes('ortools') && !this.cancelled && remainingSec() >= 2) {
+        const ortBudget = stopWhenComplete
+          ? remainingSec()
+          : Math.min(remainingSec(), Math.max(5, wave1Share * 0.68));
+        const rOrt = await this._runEngine('ortools', solverInput, ortBudget, callbacks);
+        if (rOrt) allResults.push(rOrt);
+        if (stopWhenComplete && rOrt?.evaluation?.validation?.isValid) {
+          autoStopped = true;
+        } else if (rOrt?.status === SolverStatus.INFEASIBLE) {
+          provenInfeasible = true;
         }
-      });
-      await Promise.all(workers);
+      }
+
+      // Faz 1B: Otomatik bitmediyse ve kesin çözümsüzlük kanıtlanmadıysa diğer portföy motorlarını çalıştır
+      const otherRacers = activeRacers.filter(id => id !== 'ortools');
+      if (!autoStopped && !provenInfeasible && otherRacers.length > 0 && !this.cancelled && remainingSec() >= 2) {
+        const queue = [...otherRacers];
+        const remWave1 = Math.max(2, Math.min(remainingSec(), hasTimefold && !stopWhenComplete ? Math.max(3, remainingSec() - 4) : remainingSec()));
+        const perRacerSec = stopWhenComplete
+          ? remainingSec()
+          : Math.max(3, Math.min(remWave1, (remWave1 * concurrency) / Math.max(1, queue.length)));
+
+        const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+          while (queue.length > 0 && !this.cancelled && !autoStopped && remainingSec() >= 2) {
+            const eid = queue.shift();
+            const adapter = this.adapters.get(eid);
+            let runInput = solverInput;
+            if (this.bestValid?.evaluation?.validation?.isValid && adapter?.getCapabilities().supportsHints) {
+              const baseForHint = this.bestValid.effectiveInput || solverInput;
+              runInput = {
+                ...baseForHint,
+                blocks: baseForHint.blocks.map(b => ({
+                  ...b,
+                  hintPlacement: this.bestValid.placements[b.blockId] || b.hintPlacement
+                })),
+                options: { ...(baseForHint.options || {}), useHints: true }
+              };
+            }
+            const budget = Math.min(remainingSec(), perRacerSec);
+            const r = await this._runEngine(eid, runInput, budget, callbacks);
+            if (r) allResults.push(r);
+            if (stopWhenComplete && r?.evaluation?.validation?.isValid) {
+              autoStopped = true;
+              for (const runningAd of [...this.runningAdapters]) {
+                runningAd.cancel().catch(() => {});
+              }
+              break;
+            }
+          }
+        });
+        await Promise.all(workers);
+      }
 
       // Faz 2: Timefold metaheuristik kalite cilası (sabit süreli modda veya henüz tam çözüm bulunamadıysa)
       const provenOptimal = this.bestValid?.status === SolverStatus.OPTIMAL && (this.bestValid?.evaluation?.qualityScore ?? 0) >= 99.2;
-      if (hasTimefold && !this.cancelled && !autoStopped && !provenOptimal && remainingSec() >= 3) {
+      if (hasTimefold && !this.cancelled && !autoStopped && !provenInfeasible && !provenOptimal && remainingSec() >= 3) {
         const tfAdapter = this.adapters.get('timefold');
         let tfInput = solverInput;
         if (this.bestValid?.placements && tfAdapter?.getCapabilities().supportsHints) {
@@ -428,12 +448,42 @@ export class MultiSolverEngine {
 
     // PASS 7: Tüm sonuçları bağımsız doğrulayıcı ve 100 puan kalite sistemiyle sırala
     const ranked = [...allResults].sort((a, b) => compareEvaluations(b.evaluation, a.evaluation));
-    const best = this.bestValid || ranked[0] || null;
+    let best = this.bestValid || ranked[0] || null;
+    // İyileştirme modunda mevcut tam ve geçerli programın kalite puanı ASLA düşürülemez (kesin monoton kalite koruması)
+    if (
+      isImprove &&
+      baselineEval &&
+      baselineEval.validation.isValid &&
+      best &&
+      !best.isBaseline &&
+      best.evaluation.qualityScore < baselineEval.qualityScore
+    ) {
+      best = {
+        engine: 'mevcut',
+        status: baselineEval.validation.verifiedStatus,
+        placements: (() => {
+          const bp = {};
+          for (const b of solverInput.blocks) {
+            const src = b.lockedPlacement || b.hintPlacement;
+            if (src && Number.isInteger(src.day) && Number.isInteger(src.period)) {
+              bp[b.blockId] = { day: src.day, period: src.period, roomId: src.roomId || null };
+            }
+          }
+          return bp;
+        })(),
+        evaluation: baselineEval,
+        isBaseline: true
+      };
+      this.bestValid = best;
+    }
     const improved = Boolean(
       isImprove &&
       best &&
       !best.isBaseline &&
-      (!baselineEval || compareEvaluations(best.evaluation, baselineEval) > 0)
+      (!baselineEval || (
+        best.evaluation.qualityScore >= baselineEval.qualityScore &&
+        compareEvaluations(best.evaluation, baselineEval) > 0
+      ))
     );
 
     // Süre dolduysa ve çözüm yoksa kesinlikle çözümsüz iddia etme -> TIME_LIMIT

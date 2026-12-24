@@ -31,6 +31,10 @@ array[1..numTcDiffPairs, 1..2] of int: tcDiffPairs;
 int: numTcGapPairs;
 array[1..numTcGapPairs, 1..2] of int: tcGapPairs;
 
+int: tcMaxHard;
+int: numTcMaxGroups;
+array[1..numTcMaxGroups] of set of int: tcMaxGroups;
+
 % Karar degiskenleri: her blok icin baslangic slotu (d*P + p)
 array[1..B] of var 0..(D * P - 1): start;
 array[1..B] of var 0..(D - 1): day;
@@ -79,6 +83,11 @@ constraint forall(k in 1..numTcGapPairs)(
     (start[tcGapPairs[k, 1]] + lengths[tcGapPairs[k, 1]] < start[tcGapPairs[k, 2]] \/
      start[tcGapPairs[k, 2]] + lengths[tcGapPairs[k, 2]] < start[tcGapPairs[k, 1]])
 );
+constraint if tcMaxHard > 0 then
+    forall(g in 1..numTcMaxGroups, d in 0..(D - 1))(
+        sum(b in tcMaxGroups[g])(lengths[b] * bool2int(day[b] = d)) <= tcMaxHard
+    )
+else true endif;
 
 % 7. Ogretmen gunluk maks ders (dmax)
 constraint forall(t in 1..numTeachers where teacherDmax[t] < P)(

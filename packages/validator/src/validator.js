@@ -54,6 +54,8 @@ export function validateSchedule(solverInput, placements = {}, rawStatus = Solve
   const pairRules = constraints.filter(c => c.type === 'subject_pair_diff_day');
   const tcDiffRule = constraints.find(c => c.type === 'teacher_class_diff_days');
   const tcGapRule = constraints.find(c => c.type === 'teacher_class_no_adjacent');
+  const tcMaxRule = constraints.find(c => c.type === 'teacher_class_daily_max_hours');
+  const tcMaxHours = tcMaxRule ? Math.max(1, Math.floor(Number(tcMaxRule.params?.maxHours || 2))) : 0;
   const heavyRule = constraints.find(c => c.type === 'heavy_subjects_morning');
   const heavySet = new Set(heavyRule && P >= 5 ? (heavyRule.params?.subjectKeys || []).map(String) : []);
   const heavyLateStart = heavyRule && P >= 5 ? Math.max(1, Math.min(P - 1, Number(heavyRule.params?.lateStartPeriod ?? (P - 2)))) : P;
@@ -85,6 +87,12 @@ export function validateSchedule(solverInput, placements = {}, rawStatus = Solve
   let assignedBlocks = 0;
   let assignedHours = 0;
   let totalHours = 0;
+  const isEmptyTerminal = (!placements || Object.keys(placements).length === 0) && (
+    rawStatus === SolverStatus.INFEASIBLE ||
+    rawStatus === SolverStatus.TIME_LIMIT ||
+    rawStatus === SolverStatus.CANCELLED ||
+    rawStatus === SolverStatus.UNKNOWN
+  );
 
   for (const b of solverInput.blocks) {
     totalHours += b.length;
@@ -92,7 +100,7 @@ export function validateSchedule(solverInput, placements = {}, rawStatus = Solve
 
     if (!pl || !Number.isInteger(pl.day) || !Number.isInteger(pl.period)) {
       unassignedBlocks.push(b.blockId);
-      if (b.locked && b.lockedPlacement) {
+      if (!isEmptyTerminal && b.locked && b.lockedPlacement) {
         addViolation(ConstraintLevel.HARD, 'LOCKED_VIOLATION', `Kilitli blok yerleştirilmemiş: ${b.blockId}`, { blockId: b.blockId });
       }
       continue;
@@ -233,7 +241,7 @@ export function validateSchedule(solverInput, placements = {}, rawStatus = Solve
       teacherWeekHours.set(tid, (teacherWeekHours.get(tid) || 0) + b.length);
       const tcKey = `${tid}|${b.classId}|${d}`;
       const tcList = tcDayBlocks.get(tcKey) || [];
-      tcList.push({ blockId: b.blockId, start: p, end: p + b.length, subjectKey: b.subjectKey });
+      tcList.push({ blockId: b.blockId, start: p, end: p + b.length, length: b.length, subjectKey: b.subjectKey });
       tcDayBlocks.set(tcKey, tcList);
     }
     if (cls && !b.studentGroupId) {
@@ -283,14 +291,28 @@ export function validateSchedule(solverInput, placements = {}, rawStatus = Solve
     }
   }
 
-  // 4b. Aynı öğretmen - aynı sınıf gün içi tekrar ve art arda gelmeme kuralları
-  if (tcDiffRule || tcGapRule) {
+  // 4b. Aynı öğretmen - aynı sınıf gün içi tekrar, art arda gelmeme ve günlük azami ders saati kuralları
+  if (tcDiffRule || tcGapRule || tcMaxRule) {
     for (const [tcKey, list] of tcDayBlocks.entries()) {
-      if (list.length < 2) continue;
       const [tid, cid, dStr] = tcKey.split('|');
       const d = Number(dStr);
       const tName = teacherMap.get(tid)?.name || tid;
       const cName = classMap.get(cid)?.name || cid;
+
+      if (tcMaxRule && tcMaxHours > 0) {
+        const dayHrs = list.reduce((s, item) => s + (item.length || (item.end - item.start)), 0);
+        if (dayHrs > tcMaxHours) {
+          if (tcMaxRule.level === ConstraintLevel.HARD) {
+            addViolation(ConstraintLevel.HARD, 'TEACHER_CLASS_DAILY_MAX_HOURS', `${tName} öğretmeni ${cName} sınıfına aynı gün (${d}) ${dayHrs} saat derse giriyor (izin verilen en fazla: ${tcMaxHours} saat).`, { teacherId: tid, classId: cid, day: d, hours: dayHrs, maxHours: tcMaxHours });
+          } else {
+            for (let ex = 0; ex < dayHrs - tcMaxHours; ex++) {
+              addViolation(tcMaxRule.level, 'TEACHER_CLASS_DAILY_MAX_HOURS', `${tName} öğretmeni ${cName} sınıfına aynı gün (${d}) ${dayHrs} saat derse giriyor (hedef en fazla: ${tcMaxHours} saat).`, { teacherId: tid, classId: cid, day: d, hours: dayHrs, maxHours: tcMaxHours });
+            }
+          }
+        }
+      }
+
+      if (list.length < 2) continue;
 
       if (tcDiffRule) {
         const totBlk = tcTotalBlocks.get(`${tid}|${cid}`) || list.length;
